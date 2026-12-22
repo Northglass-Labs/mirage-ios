@@ -5,7 +5,7 @@ import Synchronization
 import SignalKit
 
 enum SyntheticScenario: String {
-    case welcome, denied, capture, received, blocked, chats, mixed, replays, history
+    case welcome, setupRetry, denied, capture, received, blocked, chats, mixed, replays, history
     case groupCreator, groupMember, groupOffline, groupNames
     case friendOpen, friendExpired, friendChanged, friendDraft, friendInvites, friendRequests, groupLinked
     case friendSelf, friendUnenrolled, friendViewer, friendWhileAdding, friendVideo
@@ -42,6 +42,14 @@ enum SyntheticScenario: String {
         let retryKey = try self == .friendRetry ? SignalEngine(id: retryID, records: .init(), pins: [:]).bootstrap() : nil
         let failOnce = Mutex(true)
         let relay = try Relay(base: URL(string: "https://fixture.invalid")!) { request in
+            if request.url?.lastPathComponent == "enroll" {
+                if self == .setupRetry, failOnce.withLock({ value in
+                    defer { value = false }
+                    return value
+                }) { return (429, Data()) }
+                let enrollment = try JSONDecoder().decode(Pairing.Enrollment.self, from: request.httpBody ?? Data())
+                return (201, try JSONEncoder().encode(Pairing.Device(id: enrollment.id)))
+            }
             if request.url?.lastPathComponent == "claim", let retryKey {
                 let interrupted = failOnce.withLock { value in
                     defer { value = false }
@@ -61,13 +69,13 @@ enum SyntheticScenario: String {
                 }
             }
             return switch request.url?.lastPathComponent {
-            case "send": (204, Data())
+            case "send", "publish": (204, Data())
             case "list": (200, Data(#"{"entries":[]}"#.utf8))
             case "count": (200, Data(#"{"count":20}"#.utf8))
             default: try await groups.handle(request, offline: self == .groupOffline)
             }
         }
-        if self != .welcome && self != .friendUnenrolled {
+        if ![.welcome, .setupRetry, .friendUnenrolled].contains(self) {
             let me = UUID()
             let names = withGroup ?
                 ["Maya Chen", "River", "Zoe Kim", "Alex Morgan", "Leo Park"] +

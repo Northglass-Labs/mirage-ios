@@ -350,14 +350,35 @@ final class FlowTests: XCTestCase {
         XCTAssertFalse(photo.exists)
     }
 
-    func testPrivateCaptureFlow() {
+    func testGetStartedOpensCameraWithoutEnteringACode() {
         let app = XCUIApplication()
         app.launchArguments = ["-mirage-ui", "welcome"]
         app.launch()
-        XCTAssertTrue(app.secureTextFields["Invite code"].waitForExistence(timeout: 6))
-        XCTAssertFalse(app.buttons["Continue"].isEnabled)
+        let start = app.buttons["Get started"]
+        XCTAssertTrue(start.waitForExistence(timeout: 6))
+        XCTAssertFalse(app.secureTextFields.firstMatch.exists)
+        XCTAssertFalse(app.buttons["Paste"].exists)
         snapshot("Welcome")
+        start.tap()
+        XCTAssertTrue(app.buttons["Take photo"].waitForExistence(timeout: 6))
+    }
 
+    func testRetrySetupAfterTemporaryCapacityLimit() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-mirage-ui", "setupRetry"]
+        app.launch()
+        let start = app.buttons["Get started"]
+        XCTAssertTrue(start.waitForExistence(timeout: 6))
+        start.tap()
+        let retry = app.buttons["Retry setup"]
+        XCTAssertTrue(retry.waitForExistence(timeout: 6))
+        XCTAssertFalse(app.buttons["Chats"].exists)
+        retry.tap()
+        XCTAssertTrue(app.buttons["Take photo"].waitForExistence(timeout: 6))
+    }
+
+    func testPrivateCaptureFlow() {
+        let app = XCUIApplication()
         app.launchArguments = ["-mirage-ui", "denied"]
         app.launch()
         XCTAssertTrue(app.buttons["Open Settings"].waitForExistence(timeout: 6))

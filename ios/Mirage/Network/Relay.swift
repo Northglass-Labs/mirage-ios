@@ -93,7 +93,7 @@ struct Relay: Sendable {
         http.httpMethod = "POST"
         http.setValue(contentType, forHTTPHeaderField: "Content-Type")
         if route != .enroll {
-            guard let account, account.invite == nil else { throw Failure.unauthorized }
+            guard let account, !account.enrollmentPending else { throw Failure.unauthorized }
             http.setValue(account.card.id.uuidString.lowercased(), forHTTPHeaderField: "X-Mirage-Device")
             http.setValue("Bearer " + account.credential.base64EncodedString(), forHTTPHeaderField: "Authorization")
         }

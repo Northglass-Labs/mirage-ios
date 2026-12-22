@@ -9,10 +9,6 @@ final class IntegrationTests: XCTestCase {
     private struct Fixture: Decodable {
         let endpoint: URL
         let linkOrigin: URL
-        let aliceInvite: Data
-        let bobInvite: Data
-        let caseyInvite: Data
-        let drewInvite: Data
     }
 
     private struct Client {
@@ -92,7 +88,7 @@ final class IntegrationTests: XCTestCase {
         let file = root.appending(path: "fixture.json")
         let bytes = try XCTUnwrap(try? Data(contentsOf: file), "Missing isolated exchange fixture")
         let fixture = try XCTUnwrap(try? JSONDecoder().decode(Fixture.self, from: bytes),
-                                    "Expected local Wrangler and four disposable invitations")
+                                    "Expected local Wrangler endpoint and link origin")
         try FileManager.default.removeItem(at: file)
         let endpoint = fixture.endpoint
         guard endpoint.scheme == "http", endpoint.host == "127.0.0.1", endpoint.port != nil else {
@@ -106,7 +102,6 @@ final class IntegrationTests: XCTestCase {
             XCTAssertFalse(log.isEmpty)
             evidence.append(log)
         }
-        sensitive += [fixture.aliceInvite, fixture.bobInvite, fixture.caseyInvite, fixture.drewInvite]
         for id in namespaces {
             let device = try XCTUnwrap(DeviceKey(account: id.uuidString).load())
             sensitive.append(device.withUnsafeBytes { Data($0) })
@@ -306,8 +301,8 @@ final class IntegrationTests: XCTestCase {
             let alice = try Client(aliceNamespace, endpoint)
             do {
                 let bob = try Client(bobNamespace, endpoint)
-                a = try await alice.pairing.enroll(invite: fixture.aliceInvite)
-                b = try await bob.pairing.enroll(invite: fixture.bobInvite)
+                a = try await alice.pairing.enroll()
+                b = try await bob.pairing.enroll()
                 try await alice.verify(bob)
                 try await alice.sync()
                 try await bob.sync()
@@ -397,8 +392,8 @@ final class IntegrationTests: XCTestCase {
         let size = CGSize(width: 47, height: 51)
         let shared = try photo(.purple, size: size), stale = try photo(.orange, size: size)
         let casey = try Client(caseyNamespace, endpoint), drew = try Client(drewNamespace, endpoint)
-        let caseyID = try await casey.pairing.enroll(invite: fixture.caseyInvite).id
-        let drewID = try await drew.pairing.enroll(invite: fixture.drewInvite).id
+        let caseyID = try await casey.pairing.enroll().id
+        let drewID = try await drew.pairing.enroll().id
         let creator: UUID, sender: UUID, id: UUID
         do {
             let alice = try Client(aliceNamespace, endpoint)

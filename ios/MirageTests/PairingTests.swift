@@ -7,8 +7,12 @@ private actor Directory {
     var batches: [[PublicBundle]] = []
     var enrollments: [Data] = []
     var failures: Set<String>
+    var rejection: Int?
 
-    init(failures: Set<String> = []) { self.failures = failures }
+    init(failures: Set<String> = [], rejection: Int? = nil) {
+        self.failures = failures
+        self.rejection = rejection
+    }
 
     func respond(_ request: URLRequest) throws -> (Int, Data) {
         let body = try XCTUnwrap(request.httpBody)
@@ -21,12 +25,17 @@ private actor Directory {
         switch path {
         case "/v1/enroll":
             enrollments.append(body)
-            if failures.remove("expired") != nil { return (401, Data()) }
-            if failures.remove(path) != nil { throw URLError(.timedOut) }
+            XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
+            XCTAssertNil(request.value(forHTTPHeaderField: "X-Mirage-Device"))
             let fields = try JSONDecoder().decode([String: String].self, from: body)
+            XCTAssertEqual(Set(fields.keys), ["id", "credential", "identityKey"])
             let id = try XCTUnwrap(fields["id"])
             XCTAssertEqual(id, id.lowercased())
-            XCTAssertNotEqual(fields["credential"], fields["invite"])
+            if let rejection {
+                self.rejection = nil
+                return (rejection, Data())
+            }
+            if failures.remove(path) != nil { throw URLError(.timedOut) }
             return (201, try JSONEncoder().encode(["id": id]))
         case "/v1/publish":
             let values = try JSONDecoder().decode([String: [PublicBundle]].self, from: body)
@@ -96,8 +105,8 @@ final class PairingTests: XCTestCase {
         try checkPublicExamples()
         let directory = Directory()
         let alice = try phone(directory), bob = try phone(directory)
-        let a = try await alice.enroll(invite: Data(repeating: 1, count: 32))
-        let b = try await bob.enroll(invite: Data(repeating: 2, count: 32))
+        let a = try await alice.enroll()
+        let b = try await bob.enroll()
         let left = try await alice.fingerprint(for: b)
         try await bob.addFriend(a, name: "Alice")
         let right = try await bob.fingerprint(for: a)
@@ -148,8 +157,8 @@ final class PairingTests: XCTestCase {
     func testResendCannotReverifySuspendedContact() async throws {
         let directory = Directory()
         let alice = try phone(directory), bob = try phone(directory)
-        let a = try await alice.enroll(invite: Data(repeating: 1, count: 32))
-        let b = try await bob.enroll(invite: Data(repeating: 2, count: 32))
+        let a = try await alice.enroll()
+        let b = try await bob.enroll()
         try await bob.addFriend(a, name: "Alice")
         let number = try await bob.fingerprint(for: a).number
         try await alice.verify(b, proof: .number(number))
@@ -182,8 +191,8 @@ final class PairingTests: XCTestCase {
     func testSuspensionDuringDirectClaimRequiresAnotherVerification() async throws {
         let directory = Directory()
         let alice = try phone(directory), bob = try phone(directory)
-        let a = try await alice.enroll(invite: Data(repeating: 1, count: 32))
-        let b = try await bob.enroll(invite: Data(repeating: 2, count: 32))
+        let a = try await alice.enroll()
+        let b = try await bob.enroll()
         try await alice.addFriend(b, name: "Bob")
         let proof = try await bob.fingerprint(for: a).scannable
         let relay = try Relay(base: URL(string: "https://test.invalid")!) { request in
@@ -210,8 +219,8 @@ final class PairingTests: XCTestCase {
     func testRelayCannotReplaceCardDuringClaim() async throws {
         let directory = Directory()
         let alice = try phone(directory), bob = try phone(directory)
-        _ = try await alice.enroll(invite: Data(repeating: 1, count: 32))
-        let b = try await bob.enroll(invite: Data(repeating: 2, count: 32))
+        _ = try await alice.enroll()
+        let b = try await bob.enroll()
         let other = try SignalEngine(id: b.id, records: SignalRecords(), pins: [:]).bootstrap()
         let card = Card(id: b.id, identityKey: other.identityKey)
         let view = try await alice.fingerprint(for: card)
@@ -239,24 +248,131 @@ final class PairingTests: XCTestCase {
         } catch Relay.Failure.invalidResponse {}
     }
 
-    func testCanCorrectRejectedInvite() async throws {
-        let alice = try phone(Directory(failures: ["expired"]))
+    func testConflictRetriesWithFreshIdentity() async throws {
+        let directory = Directory(rejection: 409)
+        let alice = try phone(directory)
         do {
-            _ = try await alice.enroll(invite: Data(repeating: 0, count: 32))
+            _ = try await alice.enroll()
             XCTFail()
-        } catch Relay.Failure.status(401) {}
-        _ = try await alice.enroll(invite: Data(repeating: 1, count: 32))
+        } catch Relay.Failure.status(409) {}
+        _ = try await alice.enroll()
+        let requests = try await directory.enrollments.map { try JSONDecoder().decode(Pairing.Enrollment.self, from: $0) }
+        XCTAssertEqual(requests.count, 2)
+        XCTAssertNotEqual(requests.first?.id, requests.last?.id)
+        XCTAssertNotEqual(requests.first?.identityKey, requests.last?.identityKey)
+    }
+
+    func testEnrollmentResponseCannotCompleteOrEraseAReplacementAccount() async throws {
+        for status in [201, 409] {
+            let vault = try phone(Directory()).vault
+            let replacement = Data(repeating: 4, count: 32)
+            let relay = try Relay(base: URL(string: "https://test.invalid")!) { request in
+                guard request.url?.lastPathComponent == "enroll" else {
+                    XCTFail("Published for an unregistered credential")
+                    return (204, Data())
+                }
+                let id = try await vault.transaction { state in
+                    let old = try XCTUnwrap(state.account)
+                    state.account = Account(card: old.card, credential: replacement, enrollmentPending: true,
+                                            pending: old.pending)
+                    return old.card.id.uuidString.lowercased()
+                }
+                return (status, try JSONEncoder().encode(["id": id]))
+            }
+            do {
+                _ = try await Pairing(vault: vault, relay: relay).enroll()
+                XCTFail("Accepted response for an obsolete credential")
+            } catch Pairing.Failure.notReady where status == 201 {}
+            catch Relay.Failure.status(409) where status == 409 {}
+            try await vault.inspect { state, _ in
+                XCTAssertTrue(state.account?.credential == replacement)
+                XCTAssertThrowsError(try state.enrolled())
+            }
+        }
+    }
+
+    func testCapacityAndRevocationLeaveSameUnauthenticatedAccountPending() async throws {
+        for status in [429, 401] {
+            let directory = Directory(rejection: status)
+            let alice = try phone(directory)
+            do {
+                _ = try await alice.enroll()
+                XCTFail("Rejection treated as success")
+            } catch Relay.Failure.status(let code) { XCTAssertEqual(code, status) }
+            let pending = try await alice.vault.inspect { state, _ in
+                XCTAssertThrowsError(try state.enrolled())
+                XCTAssertNil(Inbox(state).card)
+                return try XCTUnwrap(state.account)
+            }
+            do {
+                _ = try await alice.relay.authenticated(pending).post(.count, Empty(), as: Pairing.Count.self)
+                XCTFail("Pending account authenticated")
+            } catch Relay.Failure.unauthorized {}
+            let restarted = Pairing(vault: try Vault(namespace: XCTUnwrap(namespaces.last)), relay: alice.relay)
+            let card = try await restarted.enroll()
+            XCTAssertEqual(card, pending.card)
+            let requests = await directory.enrollments
+            XCTAssertEqual(requests.count, 2)
+            XCTAssertTrue(requests.first == requests.last)
+            let batches = await directory.batches
+            XCTAssertTrue(batches == [pending.pending])
+        }
+    }
+
+    func testBuildTwoAccountsResumeOnlyUnfinishedEnrollmentAndDiscardOldCode() async throws {
+        struct LegacyAccount: Encodable {
+            let card: Card
+            let credential: Data
+            let invite: Data?
+            let pending: [PublicBundle]
+            let generation: Int
+        }
+        let code = Data(repeating: 3, count: 32)
+        for unfinished in [true, false] {
+            let directory = Directory()
+            let alice = try phone(directory)
+            let id = UUID()
+            let engine = SignalEngine(id: id, records: SignalRecords(), pins: [:])
+            let key = try engine.bootstrap()
+            let records = try engine.records()
+            let card = Card(id: id, identityKey: key.identityKey)
+            let credential = Data(repeating: 5, count: 32)
+            let legacy = LegacyAccount(card: card, credential: credential, invite: unfinished ? code : nil,
+                                       pending: [key], generation: 7)
+            let bytes = try PropertyListEncoder().encode(legacy)
+            try await alice.vault.transaction { state in
+                state.records = records
+                state.account = try PropertyListDecoder().decode(Account.self, from: bytes)
+                XCTAssertNil(try PropertyListEncoder().encode(state).range(of: code))
+                XCTAssertEqual(Inbox(state).card, unfinished ? nil : card)
+            }
+            let resumed = try await alice.enroll()
+            XCTAssertEqual(resumed, card)
+            let active = try await alice.vault.inspect { state, _ in try state.enrolled() }
+            XCTAssertTrue(active.credential == credential)
+            XCTAssertEqual(active.generation, 7)
+            XCTAssertTrue(active.pending.isEmpty)
+            let requests = await directory.enrollments
+            XCTAssertEqual(requests.count, unfinished ? 1 : 0)
+            if unfinished {
+                let body = try JSONDecoder().decode(Pairing.Enrollment.self, from: XCTUnwrap(requests.first))
+                XCTAssertTrue(body.credential == credential)
+                XCTAssertEqual(body.identityKey, card.identityKey)
+                XCTAssertEqual(body.id, card.id.uuidString.lowercased())
+            }
+            let batches = await directory.batches
+            XCTAssertTrue(batches == [[key]])
+        }
     }
 
     func testEnrollmentAndPublicationSurviveLostResponses() async throws {
         let directory = Directory(failures: ["/v1/enroll", "/v1/publish"])
         let alice = try phone(directory)
-        let invite = Data(repeating: 1, count: 32)
         for _ in 0..<2 {
-            do { _ = try await alice.enroll(invite: invite); XCTFail() }
+            do { _ = try await alice.enroll(); XCTFail() }
             catch URLError.timedOut {}
         }
-        _ = try await alice.enroll(invite: invite)
+        _ = try await alice.enroll()
         try await alice.replenish()
         let requests = await directory.enrollments
         XCTAssertEqual(requests.count, 2)

@@ -33,7 +33,7 @@ struct Inbox: Sendable {
     let activity: [UUID: ChatActivity]
     let groupActivity: [UUID: ChatActivity]
     let card: Card?
-    let pendingInvite: Bool
+    let enrollmentPending: Bool
     let requests: FriendRequests
     let friends: [Friend]
     let groups: [GroupSummary]
@@ -42,8 +42,8 @@ struct Inbox: Sendable {
 
     init(_ state: LocalState) {
         videoQuality = state.videoQuality
-        pendingInvite = state.account?.invite != nil
-        card = pendingInvite ? nil : state.account?.card
+        enrollmentPending = state.account?.enrollmentPending == true
+        card = try? state.enrolled().card
         requests = FriendRequests(state)
         var visible: [ConversationID: [ChatItem]] = [:]
         var blocked: [ConversationID: [BlockedCopy]] = [:]
@@ -304,7 +304,7 @@ final class Session {
         guard let event = linkEvent, readyFriendLinkID == event.id else { return }
         guard let owner = inbox.card else {
             linkEvent = nil
-            alert = "Finish setup with your account invite, then reopen your friend’s link."
+            alert = "Finish setup, then reopen your friend’s link."
             return
         }
         var link: FriendLink?

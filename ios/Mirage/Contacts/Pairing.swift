@@ -30,7 +30,6 @@ struct Pairing: Sendable {
 
     struct Enrollment: Codable {
         let id: String
-        let invite: Data
         let credential: Data
         let identityKey: Data
     }
@@ -38,57 +37,50 @@ struct Pairing: Sendable {
     struct Count: Codable { let count: Int }
     struct Publish: Codable { let keys: [PublicBundle] }
 
-    func enroll(invite: Data) async throws -> Card {
-        guard invite.count == 32 else { throw Failure.invalidInvite }
-        var account = try await vault.transaction { state in
-            if let account = state.account {
-                guard account.invite == nil || account.invite == invite else { throw Failure.invalidInvite }
-                return account
-            }
+    func enroll() async throws -> Card {
+        let account = try await vault.transaction { state in
+            if let account = state.account { return account }
             let id = UUID()
             let keys = try state.generate(20, id: id)
             let card = Card(id: id, identityKey: keys[0].identityKey)
             let secret = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
-            let account = Account(card: card, credential: secret, invite: invite, pending: keys)
+            let account = Account(card: card, credential: secret, enrollmentPending: true, pending: keys)
             state.account = account
             return account
         }
-        if let pending = account.invite {
-            let request = Enrollment(id: account.card.id.uuidString.lowercased(), invite: pending,
-                                     credential: account.credential, identityKey: account.card.identityKey)
-            let device: Device
-            do {
-                device = try await relay.post(.enroll, request, as: Device.self)
-            } catch Relay.Failure.status(let code) where code == 401 || code == 409 {
-                // Only definitive rejection releases the pending invite. Timeouts retry unchanged.
-                try await vault.transaction { state in
-                    if state.account?.card.id.uuidString.lowercased() == request.id,
-                       state.account?.invite == pending {
-                        state.account = nil
-                        state.records = SignalRecords()
-                    }
-                }
-                throw Relay.Failure.status(code)
-            }
+        let active = account.enrollmentPending ? try await register(account) : account
+        try await publish(active)
+        return active.card
+    }
+
+    private func register(_ account: Account) async throws -> Account {
+        let request = Enrollment(id: account.card.id.uuidString.lowercased(),
+                                 credential: account.credential, identityKey: account.card.identityKey)
+        do {
+            let device = try await relay.post(.enroll, request, as: Device.self)
             guard device.id == request.id else { throw Relay.Failure.invalidResponse }
-            account = try await vault.transaction { state in
-                guard var current = state.account, current.card.id.uuidString.lowercased() == device.id else {
-                    throw Failure.notReady
-                }
-                current.invite = nil
-                state.account = current
-                return current
+        } catch Relay.Failure.status(409) {
+            // Only a conflicting ID needs a new identity. Never reset a
+            // replacement or an account completed by a concurrent retry.
+            try await vault.transaction { state in
+                guard state.account == account else { return }
+                state.account = nil
+                state.records = SignalRecords()
             }
+            throw Relay.Failure.status(409)
         }
-        try await publish(account)
-        return account.card
+        return try await vault.transaction { state in
+            guard state.account == account else { throw Failure.notReady }
+            state.account?.enrollmentPending = false
+            return try state.enrolled()
+        }
     }
 
     private func publish(_ account: Account) async throws {
         guard !account.pending.isEmpty else { return }
         _ = try await relay.authenticated(account).post(.publish, Publish(keys: account.pending), as: Empty.self)
         try await vault.transaction { state in
-            if state.account?.pending == account.pending { state.account?.pending = [] }
+            if state.account == account { state.account?.pending = [] }
         }
     }
 
@@ -252,7 +244,7 @@ struct Pairing: Sendable {
 
 extension LocalState {
     func enrolled() throws -> Account {
-        guard let account, account.invite == nil else { throw Pairing.Failure.notReady }
+        guard let account, !account.enrollmentPending else { throw Pairing.Failure.notReady }
         return account
     }
 

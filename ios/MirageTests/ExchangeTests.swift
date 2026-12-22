@@ -110,8 +110,8 @@ final class ExchangeTests: XCTestCase {
     private func pair() async throws -> (UUID, UUID) {
         let a = Pairing(vault: try Vault(namespace: alice), relay: try relay)
         let b = Pairing(vault: try Vault(namespace: bob), relay: try relay)
-        let first = try await a.enroll(invite: Data(repeating: 1, count: 32))
-        let second = try await b.enroll(invite: Data(repeating: 2, count: 32))
+        let first = try await a.enroll()
+        let second = try await b.enroll()
         let number = try await a.fingerprint(for: second).number
         try await a.verify(second, proof: .number(number))
         try await b.verify(first, proof: .number(number))

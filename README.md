@@ -4,7 +4,7 @@
 
 Mirage is a SwiftUI messenger for a small circle of friends. Tap the shutter for a photo, hold it for up to 60 seconds of video, or swipe right to catch up on chats. Text and media messages use end-to-end encryption through [libsignal](https://github.com/signalapp/libsignal/tree/v0.110.0).
 
-This repository contains the iOS client, tests and relay protocol. You can explore the app offline using the simulator. Live messaging requires an invitation and a compatible relay, which is operated separately.
+This repository contains the iOS client, tests and relay protocol. You can explore the app offline using the simulator. Live messaging requires a compatible relay, which is operated separately.
 
 ## Try the app offline
 
@@ -19,7 +19,7 @@ Try `-mirage-ui capture` to record and review a synthetic clip or `-mirage-ui fr
 
 Select your own team and a unique bundle identifier in **Signing & Capabilities**. In the Mirage target’s **Build Settings**, add the user-defined setting `MIRAGE_RELAY_URL` with the HTTPS base URL of your test relay. Every relay URL must omit credentials, queries and fragments. For friend links, also omit the port and path. Use a bare HTTPS origin such as `https://relay.example`. The value is embedded in the app. Keep signing settings local.
 
-Enable a device passcode, install the app from Xcode and enroll with a single-use invitation from the operator. To connect in person, choose **Chats → Add a friend → Add in person**, exchange cards and verify each other’s codes. A group supports up to 16 people, including the creator. Members can verify each other for the group without becoming direct contacts.
+Enable a device passcode, install the app from Xcode and tap **Get started**. Mirage creates a new device account without a code. If setup is interrupted, tap **Retry setup** on the same phone. Updating an existing account preserves its identity. To connect in person, choose **Chats → Add a friend → Add in person**, exchange cards and verify each other’s codes. A group supports up to 16 people, including the creator. Members can verify each other for the group without becoming direct contacts.
 
 To connect remotely, choose **Add a friend → Share a link** and send the single-use link privately. The other person uses **Paste link** to review the link and send a request. You can approve or decline it in **Chats**. Both the request and your approval must happen within 24 hours of link creation. Anyone with the link can request a connection, and names are self-reported. After connecting you can compare codes separately to verify identity.
 

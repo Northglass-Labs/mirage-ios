@@ -6,7 +6,7 @@ struct LocalState: Codable, Sendable {
     var account: Account? {
         didSet {
             if account?.card != oldValue?.card || account?.credential != oldValue?.credential
-                || account?.invite != nil {
+                || account?.enrollmentPending == true {
                 friendInvites = nil
                 friendScanCursor = nil
                 pendingFriendRequests = nil
@@ -97,12 +97,30 @@ struct Card: Codable, Sendable, Hashable {
     let identityKey: Data
 }
 
-struct Account: Codable, Sendable {
+struct Account: Codable, Sendable, Equatable {
     let card: Card
     let credential: Data
-    var invite: Data?
+    var enrollmentPending = false
     var pending: [PublicBundle]
     var generation = 0
+}
+
+extension Account {
+    private enum LegacyKeys: CodingKey { case invite }
+
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        card = try fields.decode(Card.self, forKey: .card)
+        credential = try fields.decode(Data.self, forKey: .credential)
+        pending = try fields.decode([PublicBundle].self, forKey: .pending)
+        generation = try fields.decode(Int.self, forKey: .generation)
+
+        // Build 2 kept a code only until enrollment succeeded. Unpublished
+        // bundles can also belong to an already enrolled account.
+        let legacy = try decoder.container(keyedBy: LegacyKeys.self)
+        enrollmentPending = try (legacy.contains(.invite) && !legacy.decodeNil(forKey: .invite))
+            || fields.decodeIfPresent(Bool.self, forKey: .enrollmentPending) == true
+    }
 }
 
 struct Outgoing: Codable, Sendable, Equatable {

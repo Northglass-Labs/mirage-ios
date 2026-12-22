@@ -135,7 +135,7 @@ final class FriendLinkTests: XCTestCase {
             XCTAssertTrue(state.contacts.isEmpty)
             XCTAssertEqual(state.friendInvites?.count, 1)
             XCTAssertNil(state.pendingFriendRequests)
-            state.account?.invite = Data(repeating: 1, count: 32)
+            state.account?.enrollmentPending = true
         }
         do {
             _ = try await pairing.previewLink(url, now: issued)

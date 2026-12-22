@@ -1,7 +1,7 @@
 {
   "version": 1,
   "transport": "HTTPS POST with application/json. Use lowercase UUIDs, padded standard Base64 and integer Unix milliseconds. Examples contain synthetic bytes for shape only. Phones verify signatures with libsignal.",
-  "operator": "Issue single-use invitations containing 32 random bytes. Keep only SHA-256 digests of the decoded bytes and 24-hour expiry times on the relay. Enforce device revocation. Keep packet and attachment storage private and enforce delivery deadlines.",
+  "operator": "Enrollment is open. Store only a digest of each device credential. Enforce device revocation. Keep packet and attachment storage private and enforce delivery deadlines.",
   "headersExceptEnrollment": {
     "X-Mirage-Device": "11111111-1111-4111-8111-111111111111",
     "Authorization": "Bearer AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI="
@@ -10,7 +10,6 @@
     "/v1/enroll": {
       "request": {
         "id": "11111111-1111-4111-8111-111111111111",
-        "invite": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
         "credential": "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=",
         "identityKey": "BQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUF"
       },
@@ -18,7 +17,7 @@
       "response": {
         "id": "11111111-1111-4111-8111-111111111111"
       },
-      "notes": "Generate a separate random 32-byte credential. Retry unchanged after a lost response."
+      "notes": "Generate a new UUID, random 32-byte credential and Signal identity on the phone. The relay accepts 30 new accounts per rolling hour across all callers. Retry unchanged after an interrupted request or a 429. An identical retry succeeds without spending another enrollment slot. A different credential or identity key for the same UUID returns 409."
     },
     "/v1/publish": {
       "request": {
@@ -131,11 +130,11 @@
   },
   "errors": {
     "400": "Malformed request",
-    "401": "Invalid credentials, revocation or invalid invite",
+    "401": "Invalid credentials or revoked device",
     "404": "Unknown route, version or unavailable delivery",
     "405": "Expected POST",
     "409": "Enrollment conflict, invalid replenishment, unavailable keys or delivery conflict or expiry",
-    "429": "Claim, send or pending inbox limit reached",
+    "429": "Enrollment, claim, send or pending inbox limit reached",
     "413": "Request or payload too large",
     "500": "Internal failure",
     "503": "Cleanup pending, retry later"

@@ -175,8 +175,8 @@ final class FriendLinkFlowTests: XCTestCase {
         let app = launch("friendUnenrolled")
         XCTAssertTrue(app.alerts["Mirage"].waitForExistence(timeout: 6))
         app.alerts.buttons["OK"].tap()
-        XCTAssertTrue(app.secureTextFields["Invite code"].exists)
-        XCTAssertFalse(app.buttons["Continue"].isEnabled)
+        XCTAssertTrue(app.buttons["Get started"].waitForExistence(timeout: 6))
+        XCTAssertFalse(app.buttons["Chats"].exists)
         XCTAssertFalse(app.buttons["Add"].exists)
     }
 
