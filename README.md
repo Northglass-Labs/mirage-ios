@@ -17,11 +17,11 @@ Try `-mirage-ui capture` to record and review a synthetic clip or `-mirage-ui fr
 
 ## Connect a test device
 
-Select your own team and a unique bundle identifier in **Signing & Capabilities**. In the Mirage target’s **Build Settings**, add the user-defined setting `MIRAGE_RELAY_URL` with the HTTPS base URL of your test relay. For friend links, use a bare HTTPS origin such as `https://relay.example`, without credentials, a port, path, query or fragment. The value is embedded in the app. Keep signing settings local.
+Select your own team and a unique bundle identifier in **Signing & Capabilities**. In the Mirage target’s **Build Settings**, add the user-defined setting `MIRAGE_RELAY_URL` with the HTTPS base URL of your test relay. Every relay URL must omit credentials, queries and fragments. For friend links, also omit the port and path. Use a bare HTTPS origin such as `https://relay.example`. The value is embedded in the app. Keep signing settings local.
 
 Enable a device passcode, install the app from Xcode and enroll with a single-use invitation from the operator. To connect in person, choose **Chats → Add a friend → Add in person**, exchange cards and verify each other’s codes. A group supports up to 16 people, including the creator. Members can verify each other for the group without becoming direct contacts.
 
-To connect remotely, choose **Add a friend → Share a link** and send the single-use link privately. The other person has 24 hours to use **Paste link**, review the link and send a request. Approve or decline it in **Chats**. Anyone with the link can request a connection, and names are self-reported. After connecting you can compare codes separately to verify identity.
+To connect remotely, choose **Add a friend → Share a link** and send the single-use link privately. The other person uses **Paste link** to review the link and send a request. You can approve or decline it in **Chats**. Both the request and your approval must happen within 24 hours of link creation. Anyone with the link can request a connection, and names are self-reported. After connecting you can compare codes separately to verify identity.
 
 **Paste link** works without Universal Links. To open links directly in the app, enable Associated Domains for your app ID, copy the [entitlements template](ios/Configuration/FriendLinks.entitlements.example) to a local `.entitlements` file and point `CODE_SIGN_ENTITLEMENTS` at that copy. Set `MIRAGE_FRIEND_LINK_HOST` to the matching hostname alone (for example, `relay.example`). The host must serve an `apple-app-site-association` file for your app and the `/add` path.
 
