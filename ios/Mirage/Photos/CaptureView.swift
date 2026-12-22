@@ -27,6 +27,7 @@ struct CaptureView: View {
     @State private var owner: UUID?
     @State private var generation: UUID?
     @State private var started: ContinuousClock.Instant?
+    @State private var travel: CGFloat = 0
     @State private var supported: Set<VideoQuality> = []
     @State private var choosingQuality = false
     @State private var savingQuality = false
@@ -96,7 +97,17 @@ struct CaptureView: View {
         owner = nil
         generation = nil
         started = nil
+        travel = 0
         capture = nil
+    }
+
+    private var settings: some View {
+        Button("Camera settings", systemImage: "gearshape") { choosingQuality = true }
+            .labelStyle(.iconOnly).buttonStyle(CircleControl())
+            .accessibilityValue(quality?.label ?? "Video unavailable")
+            .accessibilityHint("Choose video quality")
+            .disabled(owner != nil || savingQuality)
+            .opacity(owner == nil ? 1 : 0)
     }
 
     private var viewfinder: some View {
@@ -121,10 +132,16 @@ struct CaptureView: View {
                             .padding(.horizontal, 18).frame(minHeight: 44)
                             .background(.black.opacity(0.65), in: Capsule())
                         Spacer()
+                        if camera.state == .ready { settings }
                     }
                     .padding()
                 } else {
-                    Wordmark().scaleEffect(0.78).padding(.top, 16)
+                    Wordmark().scaleEffect(0.78)
+                        .frame(maxWidth: .infinity, minHeight: 52)
+                        .overlay(alignment: .trailing) {
+                            if camera.state == .ready { settings }
+                        }
+                        .padding(16)
                 }
                 if camera.state == .denied || camera.state == .unavailable {
                     unavailable
@@ -134,6 +151,25 @@ struct CaptureView: View {
                 }
             }
         }
+    }
+
+    private var captureButton: some View {
+        let busy = owner != nil
+        let recording = state.phase == .recording
+        var voiceOverAction: (() -> Void)?
+        if !busy, quality != nil { voiceOverAction = { accessibleRecord() } }
+        return CameraShutter(down: { recording ? owner : press() }, move: move, up: release, cancel: { id in
+            if id == owner { cancelCapture() }
+        }, activate: {
+            if let id = owner, recording { release(id) }
+            else if let id = press() { release(id) }
+        }, record: voiceOverAction)
+        .accessibilityLabel(recording ? "End video" : "Take photo")
+        .accessibilityHint(recording ? "Lift to finish or slide up to zoom." :
+            "Hold to record up to 60 seconds. Slide up to zoom.")
+        .overlay { VideoRing(started: started, preparing: busy && state.phase != .pressing) }
+        .frame(width: 86, height: 86)
+        .opacity(camera.state == .ready ? 1 : 0.35)
     }
 
     private var shutter: some View {
@@ -159,48 +195,29 @@ struct CaptureView: View {
                 .padding(10).background(.black.opacity(0.75), in: Capsule())
             }
             if let started {
-                VideoElapsed(started: started)
-            } else {
-                Button { choosingQuality = true } label: {
-                    HStack(spacing: 6) {
-                        Text(quality?.label ?? "Video unavailable")
-                        Image(systemName: "chevron.down").font(.caption2.bold())
-                    }
-                    .font(.subheadline.weight(.semibold))
-                    .padding(.horizontal, 14).frame(minHeight: 44)
-                    .background(.black.opacity(0.58), in: Capsule())
-                }
-                .accessibilityLabel("Video quality")
-                .accessibilityValue(quality?.label ?? "Unavailable")
-                .disabled(busy || savingQuality)
+                VideoElapsed(started: started, zoom: camera.zoom)
             }
             ZStack {
-                CameraShutter(down: { recording ? owner : press() }, up: release, cancel: { id in
-                    if id == owner { cancelCapture() }
-                }, activate: {
-                    if let id = owner, recording { release(id) }
-                    else if let id = press() { release(id) }
-                })
-                .accessibilityLabel(recording ? "End video" : "Take photo")
-                .accessibilityHint("Hold to record a video for up to 60 seconds.")
-                .overlay { VideoRing(started: started, preparing: busy && state.phase != .pressing) }
-                .frame(width: 86, height: 86)
-                .opacity(camera.state == .ready ? 1 : 0.35)
+                captureButton
                 HStack {
-                    Button(recording ? "Stop recording" : "Start recording",
-                           systemImage: recording ? "stop.fill" : "video.fill") {
-                        if let id = owner, recording { release(id) }
-                        else if let id = press() { hold(id) }
+                    if camera.flashAvailable {
+                        Button { camera.toggleFlash() } label: {
+                            Image(systemName: camera.flashEnabled ? "bolt.fill" : "bolt.slash")
+                                .foregroundStyle(camera.flashEnabled ? Color.glow : .white)
+                        }
+                        .accessibilityLabel("Flash")
+                        .accessibilityValue(camera.flashEnabled ? "On" : "Off")
+                        .accessibilityHint("Use flash for photos and continuous light while recording")
                     }
-                    .disabled(!recording && (busy || quality == nil))
                     Spacer()
                     Button("Flip camera", systemImage: "arrow.triangle.2.circlepath.camera") {
                         Task { if live, session.cameraIdle { await restart(flip: true) } }
                     }
                     .accessibilityValue(camera.front ? "Front" : "Back")
-                    .disabled(busy)
                 }
                 .labelStyle(.iconOnly).buttonStyle(CircleControl()).dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                .disabled(busy)
+                .opacity(recording ? 0 : 1)
             }
         }
         .disabled(camera.state != .ready || savingQuality)
@@ -281,6 +298,16 @@ struct CaptureView: View {
         live && session.captureID == id && owner == id && camera.generation == generation
     }
 
+    private func accessibleRecord() {
+        if let id = press() { hold(id) }
+    }
+
+    private func move(_ id: UUID, _ distance: CGFloat) {
+        guard current(id) else { return }
+        if state.phase == .recording { camera.zoomVideo(travel: distance) }
+        else { travel = distance }
+    }
+
     private func hold(_ id: UUID) {
         guard current(id), state.hold(id, elapsed: VideoCaptureState.threshold) else { return }
         guard let quality else { clear(id); choosingQuality = true; return }
@@ -304,6 +331,7 @@ struct CaptureView: View {
                     try await camera.beginVideo(quality: quality, audio: audio)
                     guard current(id), state.started(id) else { return }
                     started = .now
+                    camera.zoomVideo(travel: travel)
                 } catch { fail(id, error) }
             }
         default: break
@@ -334,6 +362,7 @@ struct CaptureView: View {
     }
 
     private func finish(_ id: UUID) {
+        camera.releaseVideo()
         started = nil
         capture = Task {
             guard current(id), let generation else { return }

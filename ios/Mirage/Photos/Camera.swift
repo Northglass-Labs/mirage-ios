@@ -11,6 +11,16 @@ struct Draft {
     }
 }
 
+enum RecordingZoom {
+    // Ignore a small amount of thumb movement. A constant finger speed
+    // then produces an approximately constant *relative* change in scale.
+    static func factor(travel: CGFloat, maximum: CGFloat) -> CGFloat {
+        let fraction = min(1, max(0, (travel - 8) / 260))
+        let limit = max(1, min(maximum, 6))
+        return min(limit, pow(limit, fraction))
+    }
+}
+
 @MainActor @Observable
 final class Camera {
     enum State { case starting, ready, denied, unavailable }
@@ -18,6 +28,10 @@ final class Camera {
     private(set) var generation = UUID()
     private(set) var state = State.starting
     private(set) var front = false
+    private(set) var flashAvailable = false
+    private(set) var flashEnabled = false
+    private(set) var zoom: CGFloat = 1
+    @ObservationIgnored private var maximumZoom: CGFloat = 1
     var reviewSize: CGSize = .zero
     fileprivate let surface = CameraSurface.Surface()
     @ObservationIgnored private var vault: Vault?
@@ -41,23 +55,43 @@ final class Camera {
 
     func start() async {
         cancelVideo()
+        flashAvailable = false
+        flashEnabled = false
         let request = UUID()
         generation = request
         state = .starting
         #if DEBUG
         if let synthetic {
             state = synthetic == .denied ? .denied : .ready
+            flashAvailable = state == .ready && !front
             return
         }
         #endif
         let authorized = await AVCaptureDevice.requestAccess(for: .video)
         guard request == generation, !Task.isCancelled else { return }
         guard authorized else { state = .denied; return }
-        let ready = await device.start(front: front) { [weak self] in
+        let setup = await device.start(front: front) { [weak self] in
             self?.photoUnavailable(for: request)
         }
         guard request == generation else { return }
-        state = ready ? .ready : .unavailable
+        flashAvailable = setup.flash
+        state = setup.ready ? .ready : .unavailable
+    }
+
+    func toggleFlash() {
+        guard flashAvailable, state == .ready, videoID == nil else { return }
+        flashEnabled.toggle()
+    }
+
+    func zoomVideo(travel: CGFloat) {
+        guard let id = videoID, finishing == nil else { return }
+        let factor = RecordingZoom.factor(travel: travel, maximum: maximumZoom)
+        guard factor != zoom else { return }
+        zoom = factor
+        #if DEBUG
+        if synthetic != nil { return }
+        #endif
+        device.zoomVideo(id: id, factor: factor)
     }
 
     func flip() async {
@@ -71,6 +105,8 @@ final class Camera {
         // a stopped session as part of recovery while leaving the camera.
         finishing?.cancel()
         clearVideo()
+        flashEnabled = false
+        flashAvailable = false
         generation = UUID()
         state = .starting
         device.stop()
@@ -87,7 +123,7 @@ final class Camera {
         if synthetic != nil { return try SyntheticScenario.jpeg() }
         #endif
         let request = generation
-        let bytes = try await device.capture()
+        let bytes = try await device.capture(flash: flashEnabled)
         guard request == generation else { throw CancellationError() }
         return bytes
     }
@@ -153,6 +189,7 @@ final class Camera {
             }
             #if DEBUG
             if let synthetic {
+                maximumZoom = 6
                 if synthetic == .videoMicrophoneFailure, audio {
                     self.synthetic = .capture
                     throw VideoCaptureError.microphone
@@ -172,8 +209,10 @@ final class Camera {
                 return
             }
             #endif
-            try await device.beginVideo(id: id, vault: vault, quality: quality, audio: audio, event: event)
+            let maximum = try await device.beginVideo(id: id, vault: vault, quality: quality, audio: audio,
+                                                      flash: flashEnabled, event: event)
             guard id == videoID, !Task.isCancelled else { throw CancellationError() }
+            maximumZoom = maximum
         } catch {
             if id == videoID { cancelVideo() }
             else { device.cancelVideo(id: id) }
@@ -181,8 +220,13 @@ final class Camera {
         }
     }
 
+    func releaseVideo() {
+        if let videoID { device.release.mark(videoID) }
+    }
+
     func endVideo() async throws -> VideoDraft {
         guard let id = videoID, finishing == nil else { throw CancellationError() }
+        releaseVideo()
         defer { if videoID == id { clearVideo() } }
         let task: Task<VideoDraft, Error>
         #if DEBUG
@@ -220,6 +264,8 @@ final class Camera {
         #endif
         videoID = nil
         finishing = nil
+        maximumZoom = 1
+        zoom = 1
         for observer in interruptions { NotificationCenter.default.removeObserver(observer) }
         interruptions.removeAll()
     }
@@ -263,6 +309,7 @@ struct PhotoSessionStatus {
 // After initial preview attachment, all session mutations run on queue.
 private final class CaptureDevice: NSObject, AVCapturePhotoCaptureDelegate, @unchecked Sendable {
     let session = AVCaptureSession()
+    let release = VideoRelease()
     private let queue = DispatchQueue(label: "mirage.camera")
     private let output = AVCapturePhotoOutput()
     private var rotation: AVCaptureDevice.RotationCoordinator?
@@ -270,7 +317,7 @@ private final class CaptureDevice: NSObject, AVCapturePhotoCaptureDelegate, @unc
     private var recording: Recording?
     private var unavailable: (@MainActor @Sendable () -> Void)?
 
-    func start(front: Bool, unavailable: @escaping @MainActor @Sendable () -> Void) async -> Bool {
+    func start(front: Bool, unavailable: @escaping @MainActor @Sendable () -> Void) async -> (ready: Bool, flash: Bool) {
         await withCheckedContinuation { continuation in
             queue.async { [self] in
                 self.unavailable = nil
@@ -279,7 +326,7 @@ private final class CaptureDevice: NSObject, AVCapturePhotoCaptureDelegate, @unc
                 guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video,
                                                            position: front ? .front : .back),
                       let input = try? AVCaptureDeviceInput(device: device) else {
-                    return continuation.resume(returning: false)
+                    return continuation.resume(returning: (false, false))
                 }
                 session.beginConfiguration()
                 session.sessionPreset = .photo
@@ -288,7 +335,7 @@ private final class CaptureDevice: NSObject, AVCapturePhotoCaptureDelegate, @unc
                 if session.outputs.isEmpty, session.canAddOutput(output) { session.addOutput(output) }
                 session.commitConfiguration()
                 guard !session.inputs.isEmpty, let connection = output.connection(with: .video) else {
-                    return continuation.resume(returning: false)
+                    return continuation.resume(returning: (false, false))
                 }
                 rotation = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: nil)
                 if connection.isVideoMirroringSupported {
@@ -296,7 +343,10 @@ private final class CaptureDevice: NSObject, AVCapturePhotoCaptureDelegate, @unc
                     connection.isVideoMirrored = front
                 }
                 self.unavailable = unavailable
-                continuation.resume(returning: checkPhotoSession())
+                let ready = checkPhotoSession()
+                let flash = ready && device.isFlashAvailable && output.supportedFlashModes.contains(.on)
+                    && device.isTorchAvailable && device.isTorchModeSupported(.on)
+                continuation.resume(returning: (ready, flash))
             }
         }
     }
@@ -337,7 +387,7 @@ private final class CaptureDevice: NSObject, AVCapturePhotoCaptureDelegate, @unc
         return true
     }
 
-    func capture() async throws -> Data {
+    func capture(flash: Bool) async throws -> Data {
         try await withCheckedThrowingContinuation { continuation in
             queue.async { [self] in
                 guard recording == nil, checkPhotoSession() else {
@@ -349,6 +399,9 @@ private final class CaptureDevice: NSObject, AVCapturePhotoCaptureDelegate, @unc
                     connection.videoRotationAngle = angle
                 }
                 let settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.jpeg])
+                if flash, lens?.isFlashAvailable == true, output.supportedFlashModes.contains(.on) {
+                    settings.flashMode = .on
+                }
                 pending[settings.uniqueID] = continuation
                 output.capturePhoto(with: settings, delegate: self)
             }
@@ -384,7 +437,9 @@ private final class Recording {
     let microphone: AVCaptureDeviceInput?
     let recorder: VideoRecorder
     let event: @MainActor @Sendable (VideoCaptureError?) -> Void
+    var finish: CheckedContinuation<VideoRecorder, Error>?
     var stopped = false
+    var changedLens = false
 
     init(id: UUID, audio: Bool, recorder: VideoRecorder,
          event: @escaping @MainActor @Sendable (VideoCaptureError?) -> Void) throws {
@@ -416,9 +471,9 @@ extension CaptureDevice: AVCaptureVideoDataOutputSampleBufferDelegate, AVCapture
         }
     }
 
-    func beginVideo(id: UUID, vault: Vault, quality: VideoQuality, audio: Bool,
-                    event: @escaping @MainActor @Sendable (VideoCaptureError?) -> Void) async throws {
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+    func beginVideo(id: UUID, vault: Vault, quality: VideoQuality, audio: Bool, flash: Bool,
+                    event: @escaping @MainActor @Sendable (VideoCaptureError?) -> Void) async throws -> CGFloat {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<CGFloat, Error>) in
             queue.async { [self] in
                 do {
                     guard recording == nil, pending.isEmpty, checkPhotoSession(),
@@ -434,13 +489,20 @@ extension CaptureDevice: AVCaptureVideoDataOutputSampleBufferDelegate, AVCapture
                           lens.activeVideoMinFrameDuration == quality.frameInterval,
                           lens.activeVideoMaxFrameDuration == quality.frameInterval
                     else { throw VideoCaptureError.unsupported }
+                    if flash, lens.isTorchAvailable, lens.isTorchModeSupported(.on) {
+                        try lens.lockForConfiguration()
+                        lens.torchMode = .on
+                        clip.changedLens = true
+                        lens.unlockForConfiguration()
+                    }
                     // A missing camera stream must also stop. Reject a partial
                     // minute if a hardware fault prevented the final frames.
                     queue.asyncAfter(deadline: .now() + .seconds(VideoCaptureLimit.seconds)) { [weak self] in
-                        guard let self, let clip = self.recording, clip.id == id, !clip.stopped else { return }
+                        guard let self, let clip = self.recording, clip.id == id, !clip.stopped,
+                              !clip.recorder.drainingAudio else { return }
                         self.stopRecording(clip.recorder.limit.deadlineError(at: .now))
                     }
-                    continuation.resume()
+                    continuation.resume(returning: min(format.videoMaxZoomFactor, lens.maxAvailableVideoZoomFactor))
                 } catch {
                     if recording?.id == id {
                         discardRecording()
@@ -495,10 +557,31 @@ extension CaptureDevice: AVCaptureVideoDataOutputSampleBufferDelegate, AVCapture
         }
     }
 
+    func zoomVideo(id: UUID, factor: CGFloat) {
+        queue.async { [self] in
+            guard let clip = recording, clip.id == id, !clip.stopped, !clip.recorder.drainingAudio, let lens,
+                  (try? lens.lockForConfiguration()) != nil else { return }
+            defer { lens.unlockForConfiguration() }
+            let maximum = min(lens.activeFormat.videoMaxZoomFactor, lens.maxAvailableVideoZoomFactor)
+            lens.videoZoomFactor = max(lens.minAvailableVideoZoomFactor, min(factor, maximum))
+            clip.changedLens = true
+        }
+    }
+
+    private func resetLens(_ clip: Recording) {
+        dispatchPrecondition(condition: .onQueue(queue))
+        guard clip.changedLens, let lens, (try? lens.lockForConfiguration()) != nil else { return }
+        defer { lens.unlockForConfiguration() }
+        if lens.hasTorch, lens.isTorchModeSupported(.off) { lens.torchMode = .off }
+        lens.videoZoomFactor = max(1, lens.minAvailableVideoZoomFactor)
+        clip.changedLens = false
+    }
+
     private func restorePhoto(_ clip: Recording) {
         dispatchPrecondition(condition: .onQueue(queue))
         guard !clip.stopped else { return }
         clip.stopped = true
+        resetLens(clip)
         clip.video.setSampleBufferDelegate(nil, queue: nil)
         clip.sound?.setSampleBufferDelegate(nil, queue: nil)
         session.beginConfiguration()
@@ -520,12 +603,17 @@ extension CaptureDevice: AVCaptureVideoDataOutputSampleBufferDelegate, AVCapture
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer,
                        from connection: AVCaptureConnection) {
-        guard let clip = recording, !clip.stopped else { return }
+        guard let clip = recording, !clip.stopped, output === clip.video || output === clip.sound else { return }
+        if !clip.recorder.drainingAudio, release.time(for: clip.id) != nil {
+            stopRecording(clip.recorder.limit.recent(at: .now) ? nil : .interrupted)
+            guard !clip.stopped else { return }
+        }
         do {
             if output === clip.video {
                 if try clip.recorder.appendVideo(sampleBuffer) { stopRecording(nil) }
             } else if output === clip.sound {
                 try clip.recorder.appendAudio(sampleBuffer)
+                if clip.recorder.drainingAudio && clip.recorder.audioComplete { stopRecording(nil) }
             }
         } catch {
             stopRecording(error as? VideoCaptureError ?? .invalid)
@@ -534,15 +622,40 @@ extension CaptureDevice: AVCaptureVideoDataOutputSampleBufferDelegate, AVCapture
 
     func captureOutput(_ output: AVCaptureOutput, didDrop sampleBuffer: CMSampleBuffer,
                        from connection: AVCaptureConnection) {
-        guard let clip = recording, output === clip.video, clip.recorder.hasStarted else { return }
+        guard let clip = recording, !clip.stopped, output === clip.video,
+              clip.recorder.hasStarted, !clip.recorder.drainingAudio, release.time(for: clip.id) == nil else { return }
         stopRecording(.interrupted)
     }
 
     private func stopRecording(_ failure: VideoCaptureError?) {
-        guard let clip = recording, !clip.stopped else { return }
+        guard let clip = recording else { return }
+        let lifted = release.time(for: clip.id)
+        if failure == nil, !clip.stopped, !clip.recorder.drainingAudio,
+           let clock = session.synchronizationClock,
+           clip.recorder.waitForAudio(until: lifted.map { CMClock.hostTimeClock.convertTime($0, to: clock) } ?? clock.time) {
+            resetLens(clip)
+            // Let the microphone callback run on this queue. A stalled mic
+            // still fails, and an old timeout cannot stop the next clip.
+            queue.asyncAfter(deadline: .now() + .milliseconds(150)) { [weak self, id = clip.id] in
+                guard let self, let current = self.recording, current.id == id, !current.stopped else { return }
+                self.stopRecording(.interrupted)
+            }
+            return
+        }
         restorePhoto(clip)
         let result = checkPhotoSession() ? failure : VideoCaptureError.interrupted
+        if let finish = clip.finish {
+            recording = nil
+            if let result {
+                clip.recorder.cancel()
+                finish.resume(throwing: result)
+            } else {
+                finish.resume(returning: clip.recorder)
+            }
+            return
+        }
         if result != nil { discardRecording() }
+        else if lifted != nil { return } // Wait for the already-requested endVideo handoff.
         Task { @MainActor [event = clip.event] in event(result) }
     }
 
@@ -551,6 +664,7 @@ extension CaptureDevice: AVCaptureVideoDataOutputSampleBufferDelegate, AVCapture
         restorePhoto(clip)
         recording = nil
         clip.recorder.cancel()
+        clip.finish?.resume(throwing: CancellationError())
     }
 
     func cancelVideo(id: UUID) {
@@ -564,18 +678,11 @@ extension CaptureDevice: AVCaptureVideoDataOutputSampleBufferDelegate, AVCapture
         let recorder: VideoRecorder = try await withCheckedThrowingContinuation { continuation in
             queue.async { [self] in
                 guard let clip = recording, clip.id == id else { return continuation.resume(throwing: CancellationError()) }
-                guard clip.stopped || clip.recorder.limit.recent(at: .now) else {
-                    discardRecording()
-                    checkPhotoSession()
-                    return continuation.resume(throwing: VideoCaptureError.interrupted)
-                }
-                restorePhoto(clip)
-                guard checkPhotoSession() else {
-                    discardRecording()
-                    return continuation.resume(throwing: VideoCaptureError.interrupted)
-                }
-                recording = nil
-                continuation.resume(returning: clip.recorder)
+                clip.finish = continuation
+                // The frame limit may already have started draining audio or
+                // restored the photo session before the finger was lifted.
+                if !clip.stopped && clip.recorder.drainingAudio { return }
+                stopRecording(clip.stopped || clip.recorder.limit.recent(at: .now) ? nil : .interrupted)
             }
         }
         return try await recorder.finish()

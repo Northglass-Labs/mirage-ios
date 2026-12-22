@@ -51,17 +51,28 @@ struct VideoQualityPicker: View {
 // press or late finger lift after auto-stop must never trigger a still photo.
 struct CameraShutter: UIViewRepresentable {
     var down: () -> UUID?
+    var move: (UUID, CGFloat) -> Void
     var up: (UUID) -> Void
     var cancel: (UUID) -> Void
     var activate: () -> Void
+    var record: (() -> Void)?
 
     final class Control: UIControl {
         var actions: CameraShutter?
-        var press: UUID?
+        private var press: UUID?
+        private var startY: CGFloat = 0
 
         override func beginTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
+            startY = touch.location(in: nil).y
             press = actions?.down()
             return press != nil
+        }
+
+        override func continueTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
+            guard let press else { return false }
+            // Window coordinates stay stable even when the recording UI changes.
+            actions?.move(press, startY - touch.location(in: nil).y)
+            return true
         }
 
         override func endTracking(_ touch: UITouch?, with event: UIEvent?) {
@@ -78,6 +89,17 @@ struct CameraShutter: UIViewRepresentable {
             actions?.activate()
             return true
         }
+
+        func install(_ actions: CameraShutter) {
+            self.actions = actions
+            accessibilityCustomActions = actions.record == nil ? nil : [
+                UIAccessibilityCustomAction(name: "Start recording") { [weak self] _ in
+                    guard let self, isEnabled, let start = self.actions?.record else { return false }
+                    start()
+                    return true
+                }
+            ]
+        }
     }
 
     func makeUIView(context: Context) -> Control {
@@ -88,7 +110,7 @@ struct CameraShutter: UIViewRepresentable {
     }
 
     func updateUIView(_ view: Control, context: Context) {
-        view.actions = self
+        view.install(self)
         view.isEnabled = context.environment.isEnabled
     }
 }
@@ -120,16 +142,24 @@ struct VideoRing: View {
 
 struct VideoElapsed: View {
     let started: ContinuousClock.Instant
+    let zoom: CGFloat
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 1)) { _ in
             let seconds = min(60, Int(started.duration(to: .now).components.seconds))
             let time = String(format: "%d:%02d", seconds / 60, seconds % 60)
-            Text(time)
+            let magnification = String(format: "%.1f×", zoom)
+            HStack(spacing: 10) {
+                Circle().fill(.red).frame(width: 8, height: 8)
+                Text(time)
+                if zoom > 1 { Text(magnification).foregroundStyle(Color.glow) }
+            }
                 .font(.headline.monospacedDigit()).fixedSize()
                 .padding(.vertical, 5).padding(.horizontal, 12).frame(minHeight: 44)
                 .background(.black.opacity(0.72), in: Capsule())
-                .accessibilityLabel("Recording time").accessibilityValue(time)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("Recording time")
+                .accessibilityValue(zoom > 1 ? "\(time), \(magnification)" : time)
         }
     }
 }

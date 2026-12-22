@@ -15,6 +15,8 @@ This repository contains the iOS client, tests and relay protocol. You can explo
 
 Try `-mirage-ui capture` to record and review a synthetic clip or `-mirage-ui friendRequests` to review requests in **Chats**. The [simulator scenarios](ios/Mirage/SyntheticScenario.swift) use a test transport. Disable the launch argument before connecting to a relay. Use a physical iPhone for camera testing.
 
+Hold the shutter and slide up to zoom in, slide down to zoom out, and release to review. On supported cameras, the lightning bolt toggles photo flash and video light. Choose 4K at 30 fps or 1080p at 60 fps under **Camera settings**. Videos default to **Loop**. Tap the repeat icon to switch to **Play once**. Saving a photo in chat shows it inline and applies the conversation’s deletion timer.
+
 ## Connect a test device
 
 Select your own team and a unique bundle identifier in **Signing & Capabilities**. In the Mirage target’s **Build Settings**, add the user-defined setting `MIRAGE_RELAY_URL` with the HTTPS base URL of your test relay. Every relay URL must omit credentials, queries and fragments. For friend links, also omit the port and path. Use a bare HTTPS origin such as `https://relay.example`. The value is embedded in the app. Keep signing settings local.
@@ -44,12 +46,12 @@ xcodebuild test -project ios/Mirage.xcodeproj -scheme Mirage \
   -parallel-testing-enabled NO
 ```
 
-For an unsigned device build of Mirage 0.1.0 (3), override the template’s build number on the command line.
+To build Mirage 0.1.1 (4) for a device without signing, run this command.
 
 ```sh
 xcodebuild build -project ios/Mirage.xcodeproj -scheme Mirage \
   -configuration Release -destination 'generic/platform=iOS' \
-  CODE_SIGNING_ALLOWED=NO CURRENT_PROJECT_VERSION=3 COMPILER_INDEX_STORE_ENABLE=NO
+  CODE_SIGNING_ALLOWED=NO COMPILER_INDEX_STORE_ENABLE=NO
 ```
 
 The offline exchange integration test skips unless a separate local test harness provides `MIRAGE_EXCHANGE`. It requires an isolated loopback relay, disposable accounts and test-only storage inspection. Keep that inspection interface off any shared service.

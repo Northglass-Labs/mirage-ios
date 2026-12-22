@@ -7,7 +7,7 @@ struct ReviewView: View {
     @State private var policy = Retention.once
     @State private var seconds: Int? = 10
     @State private var selection: ConversationID?
-    @State private var inspecting = false
+    @State private var inspecting: GroupDestination?
     @State private var sending = false
     @State private var hint: Retention?
     @State private var choosingRecipient = false
@@ -73,19 +73,29 @@ struct ReviewView: View {
     private var empty: Bool { replyTo == nil && friends.isEmpty && groups.isEmpty }
 
     var body: some View {
-        if session.canReviewPhoto {
-            review
-        } else {
-            ContentUnavailableView {
-                Label(video == nil ? "Photo review paused" : "Video review paused", systemImage: "lock")
-            } description: {
-                Text("Mirage needs to check your group before showing this snap.")
-            } actions: {
-                Button("Try again") { Task { await session.refresh() } }
-                Button(discard, role: .destructive) { session.discardReview() }
+        ZStack {
+            if session.canReviewPhoto {
+                review
+            } else {
+                ContentUnavailableView {
+                    Label(video == nil ? "Photo review paused" : "Video review paused", systemImage: "lock")
+                } description: {
+                    Text("Mirage needs to check your group before showing this snap.")
+                } actions: {
+                    Button("Try again") { Task { await session.refresh() } }
+                    Button(discard, role: .destructive) { session.discardReview() }
+                }
+                .background(Color.ink.ignoresSafeArea())
+                .onAppear { choosingRecipient = false }
             }
-            .background(Color.ink.ignoresSafeArea())
-            .onAppear { inspecting = false }
+        }
+        // A membership change pauses the preview before refresh replaces the
+        // old access grant. Keep the comparison open across that transition.
+        .sheet(item: $inspecting) { prior in
+            GroupRecipients(reviewed: prior) { updated in
+                guard session.photoReview?.id == updated.id else { return }
+                session.photoReview = updated
+            }
         }
     }
 
@@ -106,7 +116,8 @@ struct ReviewView: View {
                     ForEach(Retention.allCases, id: \.self) { item in
                         option(item)
                     }
-                    if let video { videoOptions(video) } else { timerMenu }
+                    if let video { videoOptions(video) }
+                    else if policy != .saved { timerMenu }
                 }
             }
             .padding(.horizontal, 6)
@@ -151,9 +162,15 @@ struct ReviewView: View {
             .ignoresSafeArea()
         }
         .disabled(sending)
-        .sheet(isPresented: $inspecting) {
-            if let prior = session.photoReview {
-                GroupRecipients(reviewed: prior) { session.photoReview = $0 }
+        .sheet(isPresented: $choosingRecipient) {
+            RecipientPicker(groups: groups, friends: friends, selection: selection) { group in
+                selection = .group(group.id)
+                session.photoReview = group
+            } chooseFriend: { friend in
+                selection = .direct(friend.id)
+                approvedTimer = friend.policy
+                session.photoReview = nil
+                retry += 1
             }
         }
         .onAppear { if approvedTimer == nil { approvedTimer = friend?.policy } }
@@ -192,7 +209,7 @@ struct ReviewView: View {
                     } else if !group.canSend {
                         Text("Sending paused. Check group details.").notice()
                     }
-                    RecipientCount(target: group) { inspecting = true }
+                    RecipientCount(target: group) { inspecting = session.photoReview }
                         .foregroundStyle(.white)
                         .padding(.horizontal, 14)
                         .background(.black.opacity(0.58), in: Capsule())
@@ -205,10 +222,7 @@ struct ReviewView: View {
                 }
                 if target != nil, checked != target || video?.capabilityError != nil {
                     if let capabilityError = video?.capabilityError {
-                        VStack(alignment: .leading) {
-                            Text(capabilityError)
-                            Button("Try again") { retry += 1 }.frame(minHeight: 44)
-                        }.notice()
+                        videoNotice(capabilityError)
                     } else {
                         ProgressView("Checking video support…").tint(.white)
                     }
@@ -217,7 +231,7 @@ struct ReviewView: View {
                     Button("Chat timer changed. Confirm new timer") { approvedTimer = savedTimer }.notice()
                 }
                 if let savedTimer {
-                    Label("Chat timer · \(savedTimer.duration.label)", systemImage: "timer")
+                    Text("Chat timer · \(savedTimer.duration.label)")
                         .font(.subheadline.weight(.medium))
                         .padding(.horizontal, 12).padding(.vertical, 7)
                         .background(.black.opacity(0.62), in: RoundedRectangle(cornerRadius: 18))
@@ -229,6 +243,28 @@ struct ReviewView: View {
                 }
             }
         }
+    }
+
+    private func videoNotice(_ issue: VideoReview.CapabilityError) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: issue == .updateRequired ? "arrow.up.circle.fill" : "exclamationmark.circle")
+                .font(.title2).foregroundStyle(Color.glow).accessibilityHidden(true)
+            Text(verbatim: issue.message(friend: friend?.groupName))
+                .font(.subheadline.weight(.medium))
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Button { retry += 1 } label: {
+                Image(systemName: "arrow.clockwise")
+                    .font(.body.bold()).foregroundStyle(Color.glow)
+                    .frame(width: 44, height: 44)
+                    .background(Color.glow.opacity(0.14), in: Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Check again")
+        }
+        .padding(.leading, 14).padding(.trailing, 8).padding(.vertical, 8)
+        .background(Color.ink.opacity(0.92), in: RoundedRectangle(cornerRadius: 21))
+        .overlay(RoundedRectangle(cornerRadius: 21).strokeBorder(Color.glow.opacity(0.22)))
     }
 
     private var sendButton: some View {
@@ -262,45 +298,6 @@ struct ReviewView: View {
             Button { choosingRecipient = true } label: { recipientLabel }
                 .buttonStyle(.plain)
                 .accessibilityLabel(pickerLabel)
-                .popover(isPresented: $choosingRecipient) {
-                    List {
-                        if !groups.isEmpty {
-                            Section("Groups") {
-                                ForEach(groups) { target in
-                                    Button {
-                                        choosingRecipient = false
-                                        selection = .group(target.id)
-                                        session.photoReview = target
-                                    } label: {
-                                        Label {
-                                            VStack(alignment: .leading) {
-                                                Text(target.title)
-                                                Text(target.count).font(.caption).foregroundStyle(.secondary)
-                                            }
-                                        } icon: { Image(systemName: "person.2.fill") }
-                                    }
-                                    .accessibilityLabel(target.title).accessibilityValue(target.count)
-                                }
-                            }
-                        }
-                        if !friends.isEmpty {
-                            Section("Friends") {
-                                ForEach(friends) { friend in
-                                    Button(friend.groupName) {
-                                        choosingRecipient = false
-                                        selection = .direct(friend.id)
-                                        approvedTimer = friend.policy
-                                        session.photoReview = nil
-                                        retry += 1
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    .listStyle(.plain)
-                    .frame(width: 280, height: min(420, choiceHeight * CGFloat(friends.count + groups.count * 2 + 2)))
-                    .presentationCompactAdaptation(.popover)
-                }
         } else {
             recipientLabel
         }
@@ -413,10 +410,10 @@ struct ReviewView: View {
             let supported = try await session.exchange.supportsVideo(to: request.thread, audience: request.audience)
             guard !Task.isCancelled, request == target else { return }
             if supported { checked = request }
-            else { video.capabilityError = VideoReview.updatePrompt }
+            else { video.capabilityError = .updateRequired }
         } catch {
             guard !Task.isCancelled, request == target else { return }
-            video.capabilityError = "Couldn’t check video support. Check verification and your connection."
+            video.capabilityError = .checkFailed
             await session.refresh()
         }
     }
@@ -462,17 +459,19 @@ struct ReviewView: View {
     private func send() {
         guard ready, !sending else { return }
         sending = true
-        Task { [friend, group, policy, seconds, savedTimer, video, thread] in
+        // Saved photos use the chat timer. Keep the chosen viewing time for switching back.
+        let viewingSeconds = policy == .saved ? nil : seconds
+        Task { [friend, group, policy, savedTimer, video, thread] in
             defer { sending = false }
             if let video, let thread, session.videoReview === video {
                 await session.sendVideo(playback: video.playback, retention: policy, to: thread,
                                         audience: group?.roster, policy: savedTimer)
                 if video.capabilityError != nil { checked = nil }
             } else if case .photo(let draft) = draft, let group {
-                await session.sendGroup(.photo(draft.photo, seconds: seconds, retention: policy),
+                await session.sendGroup(.photo(draft.photo, seconds: viewingSeconds, retention: policy),
                                         expected: group.roster)
             } else if video == nil, let friend {
-                await session.sendPhoto(to: friend.id, seconds: seconds, retention: policy, expectedPolicy: savedTimer)
+                await session.sendPhoto(to: friend.id, seconds: viewingSeconds, retention: policy, expectedPolicy: savedTimer)
             }
         }
     }

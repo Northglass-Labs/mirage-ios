@@ -31,7 +31,7 @@ final class VideoFlowTests: XCTestCase {
         XCTAssertTrue(app.buttons["Discard video"].isHittable)
         XCTAssertFalse(app.buttons["Send"].isEnabled)
         XCTAssertTrue(app.buttons["View once"].isSelected)
-        XCTAssertTrue(app.buttons["Play once"].exists)
+        XCTAssertTrue(app.buttons["Loop"].exists)
         XCTAssertFalse(app.buttons["Timer"].exists)
         snapshot("Video4K")
         app.buttons["Discard video"].tap()
@@ -40,6 +40,23 @@ final class VideoFlowTests: XCTestCase {
         XCTAssertTrue(app.images["Snap preview"].waitForExistence(timeout: 4))
         XCTAssertFalse(app.buttons["Discard video"].exists)
         snapshot("PhotoAfterVideo")
+    }
+
+    func testShutterOnlyWithFlashAndSettings() {
+        let app = camera()
+        XCTAssertFalse(app.buttons["Start recording"].exists)
+        XCTAssertFalse(app.staticTexts["4K · 30 fps"].exists)
+        let flash = app.buttons["Flash"]
+        XCTAssertEqual(flash.value as? String, "Off")
+        flash.tap()
+        XCTAssertEqual(flash.value as? String, "On")
+        snapshot("CameraControls")
+        app.buttons["Flip camera"].tap()
+        XCTAssertFalse(flash.exists)
+        app.buttons["Flip camera"].tap()
+        XCTAssertEqual(flash.value as? String, "Off")
+        app.buttons["Camera settings"].tap()
+        XCTAssertTrue(app.buttons["4K · 30 fps"].waitForExistence(timeout: 4))
     }
 
     func testLinkArrivingDuringHoldWaitsForVideoDiscard() {
@@ -69,7 +86,7 @@ final class VideoFlowTests: XCTestCase {
 
     func testPersistBothFormatsAndUnsupportedLens() {
         let app = camera("videoLens")
-        let quality = app.buttons["Video quality"]
+        let quality = app.buttons["Camera settings"]
         XCTAssertEqual(quality.value as? String, "4K · 30 fps")
         quality.tap()
         let hd = app.buttons["1080p · 60 fps"]
@@ -88,7 +105,7 @@ final class VideoFlowTests: XCTestCase {
         uhd.tap()
         app.buttons["Flip camera"].tap()
         XCTAssertTrue(app.staticTexts["4K · 30 fps is unavailable on this camera."].waitForExistence(timeout: 4))
-        XCTAssertFalse(app.buttons["Start recording"].isEnabled)
+        XCTAssertFalse(app.buttons["Start recording"].exists)
         quality.tap()
         XCTAssertFalse(uhd.exists)
         XCTAssertTrue(hd.isEnabled)
@@ -100,34 +117,24 @@ final class VideoFlowTests: XCTestCase {
 
     func testPhotosRemainAvailableAndHDIsTheDefaultOnAnHDOnlyLens() {
         let app = camera("videoPhotoOnly")
-        XCTAssertFalse(app.buttons["Start recording"].isEnabled)
+        XCTAssertFalse(app.buttons["Start recording"].exists)
         app.buttons["Take photo"].tap()
         XCTAssertTrue(app.images["Snap preview"].waitForExistence(timeout: 5))
         app.buttons["Discard photo"].tap()
         app.buttons["Flip camera"].tap()
-        XCTAssertEqual(app.buttons["Video quality"].value as? String, "1080p · 60 fps")
-        XCTAssertTrue(app.buttons["Start recording"].isEnabled)
+        XCTAssertEqual(app.buttons["Camera settings"].value as? String, "1080p · 60 fps")
         record(app)
         XCTAssertTrue(app.buttons["Mute video"].exists)
     }
 
-    func testAccessibleStartStopAndSilentRecording() {
+    func testHoldAfterMicrophoneDenialAndSilentRecording() {
         let app = camera("videoDenied", large: true)
-        app.buttons["Start recording"].tap()
+        app.buttons["Take photo"].press(forDuration: 0.85)
         XCTAssertTrue(app.buttons["Open Settings"].waitForExistence(timeout: 5))
         app.buttons["Record without sound"].tap()
-        XCTAssertFalse(app.buttons["Stop recording"].exists)
-        app.buttons["Start recording"].tap()
-        let stop = app.buttons["Stop recording"]
-        XCTAssertTrue(stop.waitForExistence(timeout: 4))
-        XCTAssertTrue(app.staticTexts["Recording without sound"].exists)
-        let elapsed = app.staticTexts["Recording time"]
-        XCTAssertTrue(elapsed.exists)
-        XCTAssertTrue((elapsed.value as? String)?.contains(":") == true)
-        XCTAssertFalse(app.buttons["Flip camera"].isEnabled)
-        snapshot("VideoSilentRecording")
-        stop.tap()
-        XCTAssertTrue(app.buttons["Discard video"].waitForExistence(timeout: 12))
+        XCTAssertTrue(app.buttons["Video without sound"].waitForExistence(timeout: 4))
+        snapshot("SilentCamera")
+        record(app)
         XCTAssertFalse(app.buttons["No audio"].isEnabled)
         XCTAssertTrue(app.buttons["Choose friend"].isHittable)
         snapshot("VideoLargeReview")
@@ -135,14 +142,11 @@ final class VideoFlowTests: XCTestCase {
 
     func testAuthorizedMicrophoneFailureHonorsSilentRetry() {
         let app = camera("videoMicrophoneFailure")
-        app.buttons["Start recording"].tap()
+        app.buttons["Take photo"].press(forDuration: 0.85)
         XCTAssertTrue(app.buttons["Record without sound"].waitForExistence(timeout: 5))
         app.buttons["Record without sound"].tap()
-        app.buttons["Start recording"].tap()
-        XCTAssertTrue(app.buttons["Stop recording"].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.staticTexts["Recording without sound"].exists)
-        app.buttons["Stop recording"].tap()
-        XCTAssertTrue(app.buttons["Discard video"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["Video without sound"].waitForExistence(timeout: 4))
+        record(app)
         XCTAssertTrue(app.buttons["No audio"].exists)
         XCTAssertFalse(app.buttons["Mute video"].exists)
     }
@@ -155,24 +159,24 @@ final class VideoFlowTests: XCTestCase {
         let send = app.buttons["Send"]
         XCTAssertTrue(send.wait(for: \.isEnabled, toEqual: true, timeout: 5))
         send.tap()
-        let prompt = app.staticTexts["Everyone needs the latest Mirage to receive video."]
+        let prompt = app.staticTexts["Ask River to update and open Mirage."]
         XCTAssertTrue(prompt.waitForExistence(timeout: 5))
-        if app.alerts.buttons["OK"].exists { app.alerts.buttons["OK"].tap() }
+        XCTAssertFalse(app.alerts.firstMatch.exists)
         XCTAssertFalse(send.isEnabled)
         XCTAssertTrue(app.buttons["Discard video"].isHittable)
         XCTAssertTrue(prompt.exists)
-        app.buttons["Try again"].tap()
+        app.buttons["Check again"].tap()
         XCTAssertTrue(send.wait(for: \.isEnabled, toEqual: true, timeout: 5))
         XCTAssertFalse(prompt.exists)
         send.tap()
         XCTAssertTrue(app.staticTexts["Sent"].waitForExistence(timeout: 6))
     }
 
-    func testLimitEndsHoldOnce() {
+    func testMinuteClipOpensExactlyOneReviewOnRelease() {
         let app = camera("videoLimit")
-        app.buttons["Start recording"].tap()
+        app.buttons["Take photo"].press(forDuration: 0.85)
         XCTAssertTrue(app.buttons["Discard video"].waitForExistence(timeout: 240))
-        XCTAssertEqual(app.buttons["Play once"].value as? String, "60 seconds")
+        XCTAssertEqual(app.buttons["Loop"].value as? String, "60 seconds")
         XCTAssertEqual(app.buttons.matching(identifier: "Discard video").count, 1)
         app.buttons["Discard video"].tap()
         XCTAssertTrue(app.buttons["Take photo"].waitForExistence(timeout: 4))
@@ -180,25 +184,27 @@ final class VideoFlowTests: XCTestCase {
         XCTAssertFalse(app.buttons["Discard video"].exists)
     }
 
-    func testCentralStopControlFinishesButtonStartedRecording() {
+    func testSlideUpDuringHoldReleasesOneClip() {
         let app = camera()
-        app.buttons["Start recording"].tap()
-        let center = app.buttons["End video"]
-        XCTAssertTrue(center.waitForExistence(timeout: 4))
-        center.tap()
-        XCTAssertTrue(app.buttons["Discard video"].waitForExistence(timeout: 8))
+        let start = app.buttons["Take photo"].coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        start.press(forDuration: 0.7, thenDragTo: start.withOffset(CGVector(dx: 0, dy: -240)),
+                    withVelocity: .slow, thenHoldForDuration: 0.3)
+        XCTAssertTrue(app.buttons["Discard video"].waitForExistence(timeout: 12))
         XCTAssertFalse(app.images["Snap preview"].exists)
+        app.buttons["Discard video"].tap()
+        XCTAssertTrue(app.buttons["Take photo"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.staticTexts["Recording time"].exists)
     }
 
-    func testBackgroundCancelsRecordingAndDiscardsReview() {
-        let app = camera()
-        app.buttons["Start recording"].tap()
-        XCTAssertTrue(app.buttons["Stop recording"].waitForExistence(timeout: 4))
-        snapshot("VideoRecording")
+    func testBackgroundCancelsFinishingAndDiscardsReview() {
+        let app = camera("videoLimit")
+        app.buttons["Take photo"].press(forDuration: 0.85)
         XCUIDevice.shared.press(.home)
         app.activate()
-        XCTAssertTrue(app.buttons["Start recording"].waitForExistence(timeout: 6))
+        XCTAssertTrue(app.buttons["Take photo"].waitForExistence(timeout: 6))
         XCTAssertFalse(app.buttons["Discard video"].exists)
+        app.launchArguments = ["-mirage-ui", "capture"]
+        app.launch()
         snapshot("VideoInterrupted")
         record(app)
         XCUIDevice.shared.press(.home)
@@ -212,6 +218,8 @@ final class VideoFlowTests: XCTestCase {
         record(app)
         app.buttons["Mute video"].tap()
         XCTAssertTrue(app.buttons["Unmute video"].exists)
+        app.buttons["Loop"].tap()
+        XCTAssertTrue(app.buttons["Play once"].exists)
         app.buttons["Play once"].tap()
         XCTAssertTrue(app.buttons["Loop"].exists)
         app.buttons["Save in chat"].tap()
@@ -229,6 +237,35 @@ final class VideoFlowTests: XCTestCase {
         XCTAssertTrue(app.buttons["Close"].waitForExistence(timeout: 5))
         app.buttons["Close"].tap()
         XCTAssertTrue(saved.waitForExistence(timeout: 5))
+        app.buttons["Chat timer"].tap()
+        app.buttons["5 minutes"].tap()
+        XCTAssertTrue(app.staticTexts["You set the chat timer to 5 minutes"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Saved · 24 hours"].exists, "Saved video keeps its original chat lifetime.")
+    }
+
+    func testPhotoAndVideoArrowsWithOpenedSnap() {
+        let app = camera("replays")
+        app.buttons["Chats"].tap()
+        app.buttons["River"].tap()
+        app.buttons.matching(identifier: "Open replayable snap").firstMatch.tap()
+        app.buttons["Close"].tap()
+        app.buttons["Replay"].tap()
+        app.buttons["Close"].tap()
+        XCTAssertTrue(app.staticTexts["Opened"].waitForExistence(timeout: 5))
+        app.buttons["Camera"].tap()
+        app.buttons["Take photo"].tap()
+        app.buttons["Send"].tap()
+        XCTAssertTrue(app.staticTexts["Sent"].waitForExistence(timeout: 5))
+        app.buttons["Camera"].tap()
+        record(app)
+        app.buttons["Send"].tap()
+        let sent = app.staticTexts.matching(identifier: "Sent")
+        XCTAssertTrue(sent.element(boundBy: 1).waitForExistence(timeout: 8))
+        XCTAssertEqual(sent.element(boundBy: 0).value as? String, "Photo")
+        XCTAssertEqual(sent.element(boundBy: 1).value as? String, "Video")
+        XCTAssertFalse(app.staticTexts["View once"].exists)
+        XCTAssertFalse(app.staticTexts["10 s"].exists)
+        snapshot("MediaArrows")
     }
 
     func testChangedAudienceBlocksVideoSend() {
@@ -240,6 +277,8 @@ final class VideoFlowTests: XCTestCase {
         app.buttons["Allow one replay"].tap()
         app.buttons["2 recipients"].tap()
         XCTAssertTrue(app.staticTexts["Group members changed"].waitForExistence(timeout: 6))
+        XCTAssertTrue(app.buttons["Confirm changes"].isHittable)
+        snapshot("VideoRecipients")
         app.navigationBars["Recipients"].buttons["Cancel"].tap()
         let send = app.buttons["Send to Lake trip"]
         XCTAssertFalse(send.isEnabled)
@@ -257,8 +296,10 @@ final class VideoFlowTests: XCTestCase {
         record(app)
         app.buttons["Choose friend"].tap()
         app.buttons["River"].tap()
-        XCTAssertTrue(app.staticTexts["Everyone needs the latest Mirage to receive video."].waitForExistence(timeout: 6))
+        XCTAssertTrue(app.staticTexts["Ask River to update and open Mirage."].waitForExistence(timeout: 6))
         XCTAssertFalse(app.buttons["Send"].isEnabled)
+        XCTAssertTrue(app.buttons["Check again"].isHittable)
+        snapshot("VideoUpdate")
         XCTAssertTrue(app.buttons["Discard video"].isHittable)
     }
 

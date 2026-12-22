@@ -1,5 +1,20 @@
 @preconcurrency import AVFoundation
+import Synchronization
 import VideoToolbox
+
+/// Publish the finger lift synchronously to callbacks that were already
+/// queued before the main actor scheduled the finishing task.
+final class VideoRelease: Sendable {
+    private let latest = Mutex<(id: UUID, time: CMTime)?>(nil)
+
+    func mark(_ id: UUID, at time: CMTime = CMClock.hostTimeClock.time) {
+        latest.withLock { if $0?.id != id { $0 = (id, time) } }
+    }
+
+    func time(for id: UUID) -> CMTime? {
+        latest.withLock { $0?.id == id ? $0?.time : nil }
+    }
+}
 
 enum VideoAudioTiming {
     // Only the first microphone callback gets time to start up. A release
@@ -88,11 +103,37 @@ final class VideoRecorder {
     private let audio: AVAssetWriterInput?
     private var first: CMTime?
     private var audioEnd: CMTime?
+    private var audioCutoff: CMTime?
     private(set) var limit: VideoCaptureLimit
     private var ownsFile = true
     var hasStarted: Bool { first != nil }
     var videoReady: Bool { writer.status == .writing && video.isReadyForMoreMediaData }
     var audioReady: Bool { audio?.isReadyForMoreMediaData ?? true }
+    var drainingAudio: Bool { audioCutoff != nil }
+
+    private var duration: CMTime {
+        guard let first, let audioCutoff, first + limit.duration - audioCutoff > VideoAudioTiming.packet
+        else { return limit.duration }
+        // A release near the start of the last frame can only use the
+        // portion before the finger lifted. Keep the frame timestamps.
+        return audioCutoff - first
+    }
+
+    var audioComplete: Bool {
+        guard audio != nil else { return true }
+        guard let first, let audioEnd else { return false }
+        return first + duration - audioEnd <= VideoAudioTiming.packet
+    }
+
+    // A 30 fps frame extends 33 ms past its timestamp, longer than the
+    // allowed AAC tail. Freeze video while in-flight microphone data arrives.
+    func waitForAudio(until release: CMTime) -> Bool {
+        guard !audioComplete, let first, release.isNumeric else { return false }
+        let end = first + limit.duration
+        guard release > end - quality.frameInterval else { return false }
+        audioCutoff = min(end, release)
+        return !audioComplete
+    }
 
     init(files: VideoFiles, quality: VideoQuality, audio: Bool, angle: CGFloat, front: Bool) throws {
         self.files = files
@@ -177,6 +218,7 @@ final class VideoRecorder {
 
     @discardableResult
     func appendVideo(_ sample: CMSampleBuffer) throws -> Bool {
+        guard !drainingAudio else { return false }
         guard !limit.atLimit, writer.status == .writing, sample.dataReadiness == .ready,
               let image = sample.imageBuffer, CVPixelBufferGetWidth(image) == quality.width,
               CVPixelBufferGetHeight(image) == quality.height,
@@ -210,7 +252,8 @@ final class VideoRecorder {
         guard start.isNumeric, sample.duration.isNumeric, sample.duration > .zero, sample.numSamples > 0
         else { throw invalidate() }
         if audioEnd == nil, start < first { return }
-        guard start < first + CMTime(value: Int64(VideoCaptureLimit.seconds), timescale: 1) else { return }
+        let cutoff = audioCutoff ?? first + CMTime(value: Int64(VideoCaptureLimit.seconds), timescale: 1)
+        guard start < cutoff else { return }
         if let audioEnd {
             // Allow one input PCM sample of timestamp rounding, never a lost buffer.
             let period = sample.duration.seconds / Double(sample.numSamples)
@@ -218,20 +261,27 @@ final class VideoRecorder {
         } else if start - first > VideoAudioTiming.startup {
             throw invalidate()
         }
-        guard writer.status == .writing, sample.dataReadiness == .ready, sample.duration > .zero,
-              audioReady, audio.append(sample) else { throw invalidate() }
-        audioEnd = start + sample.duration
+        // Trim the PCM itself so the file never contains post-release sound,
+        // even in an AAC packet straddling the end of the session.
+        var input = sample
+        if start + sample.duration > cutoff {
+            let fraction = (cutoff - start).seconds / sample.duration.seconds
+            let count = Int(Double(sample.numSamples) * fraction)
+            guard count > 0 else { return }
+            do { input = try CMSampleBuffer(copying: sample, forRange: 0..<count) }
+            catch { throw invalidate() }
+        }
+        guard writer.status == .writing, input.dataReadiness == .ready,
+              audioReady, audio.append(input) else { throw invalidate() }
+        audioEnd = start + input.duration
     }
 
     func finish() async throws -> VideoDraft {
         defer { if ownsFile { cancel() } }
         try Task.checkCancellation()
         guard let first, limit.frames > 0, writer.status == .writing else { throw VideoCaptureError.invalid }
-        let duration = limit.duration
         let end = first + duration
-        if audio != nil {
-            guard let audioEnd, end - audioEnd <= VideoAudioTiming.packet else { throw VideoCaptureError.invalid }
-        }
+        guard audioComplete else { throw VideoCaptureError.invalid }
         writer.endSession(atSourceTime: end)
         video.markAsFinished()
         audio?.markAsFinished()

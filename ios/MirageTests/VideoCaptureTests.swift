@@ -223,18 +223,19 @@ final class VideoCaptureTests: XCTestCase {
         var format: CMVideoFormatDescription?
         XCTAssertEqual(CMVideoFormatDescriptionCreateForImageBuffer(allocator: nil, imageBuffer: image,
                                                                     formatDescriptionOut: &format), noErr)
+        let start = CMTime(value: 150, timescale: 1)
         let timing = CMSampleTimingInfo(duration: CMTime(value: 1, timescale: fps),
-                                        presentationTimeStamp: CMTime(value: Int64(index + 9000), timescale: fps),
+                                        presentationTimeStamp: start + CMTime(value: Int64(index), timescale: fps),
                                         decodeTimeStamp: .invalid)
         return try CMSampleBuffer(imageBuffer: image, formatDescription: XCTUnwrap(format), sampleTiming: timing)
     }
 
-    private func audio(_ index: Int) throws -> CMSampleBuffer {
+    private func audio(_ index: Int, count: Int = 800) throws -> CMSampleBuffer {
         let format = try XCTUnwrap(AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 48_000,
                                                  channels: 1, interleaved: true))
-        let pcm = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 800))
-        pcm.frameLength = 800
-        memset(try XCTUnwrap(pcm.int16ChannelData)[0], 0, 1600)
+        let pcm = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(count)))
+        pcm.frameLength = AVAudioFrameCount(count)
+        memset(try XCTUnwrap(pcm.int16ChannelData)[0], 0, count * 2)
         var sample: CMSampleBuffer?
         var timing = CMSampleTimingInfo(duration: CMTime(value: 1, timescale: 48_000),
                                         presentationTimeStamp: CMTime(value: Int64(index + 9000), timescale: 60),
@@ -242,7 +243,7 @@ final class VideoCaptureTests: XCTestCase {
         var size = 2
         XCTAssertEqual(CMSampleBufferCreate(allocator: nil, dataBuffer: nil, dataReady: false,
                                             makeDataReadyCallback: nil, refcon: nil,
-                                            formatDescription: format.formatDescription, sampleCount: 800,
+                                            formatDescription: format.formatDescription, sampleCount: count,
                                             sampleTimingEntryCount: 1, sampleTimingArray: &timing,
                                             sampleSizeEntryCount: 1, sampleSizeArray: &size,
                                             sampleBufferOut: &sample), noErr)
@@ -353,6 +354,58 @@ final class VideoCaptureTests: XCTestCase {
         let transform = try await XCTUnwrap(tracks.first).load(.preferredTransform)
         XCTAssertGreaterThan(transform.a * transform.d - transform.b * transform.c, 0)
         clip.discard()
+    }
+
+    func test4KReleaseBetweenFinalVideoFrameAndMicrophoneCallback() async throws {
+        try files.prepare()
+        let writer = try VideoRecorder(files: files, quality: .uhd30, audio: true, angle: 90, front: false)
+        for i in 0..<6 {
+            try writer.appendVideo(frame(i, width: 3840, height: 2160, fps: 30))
+            if i < 5 {
+                try writer.appendAudio(audio(i * 2))
+                try writer.appendAudio(audio(i * 2 + 1))
+            }
+            try await Task.sleep(for: .milliseconds(34))
+        }
+        // Release at 190 ms. Audio has reached the last frame's start
+        // (167 ms). The next callback crosses the release boundary.
+        let release = VideoRelease()
+        let id = UUID()
+        release.mark(id, at: CMTime(value: 150_190, timescale: 1_000))
+        // The finishing task can start later than the physical release.
+        release.mark(id, at: CMTime(value: 150_220, timescale: 1_000))
+        XCTAssertNil(release.time(for: UUID()))
+        XCTAssertTrue(writer.waitForAudio(until: try XCTUnwrap(release.time(for: id))))
+        try writer.appendVideo(frame(6, width: 3840, height: 2160, fps: 30))
+        try writer.appendAudio(audio(10, count: 1_600))
+        XCTAssertTrue(writer.audioComplete)
+        let draft = try await writer.finish()
+        XCTAssertEqual(draft.quality, .uhd30)
+        XCTAssertEqual(draft.durationMS, 200)
+        XCTAssertTrue(draft.hasAudio)
+        let tracks = try await AVURLAsset(url: draft.url).loadTracks(withMediaType: .audio)
+        let timing = try await XCTUnwrap(tracks.first).load(.timeRange)
+        XCTAssertEqual(timing.end.seconds, 0.190, accuracy: 0.002)
+    }
+
+    func test4KReleaseAtStartOfLastFramePreservesRateWithoutPostReleaseSound() async throws {
+        try files.prepare()
+        let writer = try VideoRecorder(files: files, quality: .uhd30, audio: true, angle: 90, front: false)
+        for i in 0..<6 {
+            try writer.appendVideo(frame(i, width: 3840, height: 2160, fps: 30))
+            if i < 5 { try writer.appendAudio(audio(i * 2, count: 1_600)) }
+            try await Task.sleep(for: .milliseconds(34))
+        }
+        if writer.waitForAudio(until: CMTime(value: 150_170, timescale: 1_000)) {
+            try writer.appendAudio(audio(10, count: 1_600))
+        }
+        let draft = try await writer.finish()
+        XCTAssertEqual(draft.quality, .uhd30)
+        XCTAssertEqual(draft.durationMS, 170, accuracy: 1)
+        let asset = AVURLAsset(url: draft.url)
+        let tracks = try await asset.loadTracks(withMediaType: .audio)
+        let timing = try await XCTUnwrap(tracks.first).load(.timeRange)
+        XCTAssertLessThanOrEqual(timing.end.seconds, 0.171)
     }
 
     func testCancellationAndFailureRemovePartialFiles() async throws {

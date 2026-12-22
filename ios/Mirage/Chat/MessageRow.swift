@@ -3,6 +3,7 @@ import SwiftUI
 struct MessageRow: View {
     @Environment(Session.self) private var session
     @Environment(ThreadControls.self) private var controls
+    @Environment(\.dynamicTypeSize) private var typeSize
     let item: ChatItem
     @State private var visible = false
     @State private var preview: CGImage?
@@ -48,7 +49,12 @@ struct MessageRow: View {
                     }
                     .font(.footnote).frame(minHeight: 44)
                 }
-                metadata
+                if item.inline {
+                    metadata
+                } else if let savedLifetime {
+                    savedLifetime
+                        .font(.caption).foregroundStyle(Color.muted)
+                }
                 if let progress = session.videoProgress(for: item) {
                     Text(progress).font(.footnote).foregroundStyle(Color.muted)
                 } else if case .video = item.content, item.status == .failed,
@@ -102,7 +108,7 @@ struct MessageRow: View {
             .deletable { controls.deletion = item.id }
             .accessibilityHidden(!revealed)
         case let .video(retention, playback, durationMS):
-            videoMarker(retention, playback: playback, seconds: Int(ceil(Double(durationMS) / 1000)))
+            mediaRow(retention, seconds: Int(ceil(Double(durationMS) / 1000)), playback: playback)
         case .photo(.saved, nil):
             let revealed = session.canReveal(item)
             inlinePhoto(revealed: revealed)
@@ -111,69 +117,58 @@ struct MessageRow: View {
                 .allowsHitTesting(failed || revealed)
                 .accessibilityHidden(!failed && !revealed)
                 .task(id: session.viewer.generation) { await loadPreview() }
-        case let .photo(.saved, seconds):
-            marker("Saved photo", icon: "timer", seconds: seconds, opens: true)
-                .contentShape(bubble)
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel("Open saved photo")
-                .accessibilityValue(viewingTime(seconds))
-                .accessibilityAddTraits(.isButton)
-                .accessibilityAction { openSnap() }
-                .savedMediaGestures(open: openSnap) { controls.deletion = item.id }
         case let .photo(retention, seconds):
-            let once = retention == .once
-            if item.isUnread {
-                Button(action: openSnap) {
-                    marker(once ? "View once" : "One replay", icon: retention.icon, seconds: seconds, opens: true)
-                }
-                .accessibilityLabel(once ? "Open view once" : "Open replayable snap")
-                .accessibilityValue(viewingTime(seconds))
-                .disabled(session.viewer.isOpening || session.viewer.isPresenting)
-            } else if item.outgoing {
-                marker(once ? "View once" : "One replay", icon: retention.icon, seconds: seconds, opens: false)
-            } else if session.viewer.replayID == item.id {
-                Button("Replay", systemImage: "arrow.counterclockwise") {
-                    do { _ = try session.viewer.replay() }
-                    catch { session.alert = "That replay is no longer available." }
-                }
-                .font(.headline).padding(.horizontal, 16).frame(minHeight: 46)
-                .background(Color.lagoon, in: bubble)
-            } else {
-                Label("Opened", systemImage: "camera").foregroundStyle(Color.muted)
-            }
+            mediaRow(retention, seconds: seconds)
         }
     }
 
-    @ViewBuilder private func videoMarker(_ retention: Retention, playback: VideoPlayback, seconds: Int) -> some View {
-        let icon = playback == .loop ? "repeat" : "play.fill"
-        let mode = playback == .loop ? "Loop" : "Play once"
-        if retention == .saved {
-            marker("Saved video", icon: icon, seconds: seconds, opens: true)
-                .contentShape(bubble)
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel("Open saved video")
-                .accessibilityValue("\(mode), \(viewingTime(seconds))")
-                .accessibilityAddTraits(.isButton)
-                .accessibilityAction { openSnap() }
-                .savedMediaGestures(open: openSnap) { controls.deletion = item.id }
-        } else if item.isUnread {
-            let title = retention == .once ? "View once" : "One replay"
-            Button(action: openSnap) { marker(title, icon: icon, seconds: seconds, opens: true) }
-                .accessibilityLabel("Open video, \(title)")
-                .accessibilityValue("\(mode), \(viewingTime(seconds))")
+    private func mediaRow(_ retention: Retention, seconds: Int?, playback: VideoPlayback? = nil) -> some View {
+        let layout = typeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: alignment, spacing: 2))
+            : AnyLayout(HStackLayout(spacing: 9))
+        let video = playback != nil
+        let kind = video ? "Video" : "Photo"
+        let time = viewingTime(seconds)
+        let value = playback.map { ($0 == .loop ? "Loop, " : "Play once, ") + time } ?? time
+        return layout {
+            if retention == .saved {
+                let status = item.status.map(delivery)
+                marker(status ?? "Open \(kind.lowercased())", video: video, accessory: "bookmark.fill",
+                       seconds: seconds)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("Open saved \(kind.lowercased())")
+                    .accessibilityValue(status.map { "\($0), \(value)" } ?? value)
+                    .accessibilityAddTraits(.isButton)
+                    .accessibilityAction { openSnap() }
+                    .savedMediaGestures(open: openSnap) { controls.deletion = item.id }
+            } else if let status = item.status {
+                marker(delivery(status), video: video)
+            } else if item.isUnread {
+                let once = retention == .once
+                Button(action: openSnap) {
+                    marker("Open \(kind.lowercased())", video: video,
+                           accessory: once ? nil : "arrow.counterclockwise", seconds: seconds)
+                }
+                .accessibilityLabel(video ? (once ? "Open video, View once" : "Open video, One replay")
+                                          : (once ? "Open view once" : "Open replayable snap"))
+                .accessibilityValue(video ? value : "Photo, \(value)")
                 .disabled(session.viewer.isOpening || session.viewer.isPresenting)
-        } else if item.outgoing {
-            marker("Video", icon: "video", seconds: seconds, opens: false)
-        } else if session.viewer.replayID == item.id {
-            Button("Replay video", systemImage: "arrow.counterclockwise") {
-                do { try session.viewer.replayVideo() }
-                catch { session.alert = "That replay is no longer available." }
+            } else if session.viewer.replayID == item.id {
+                Button {
+                    do {
+                        if video { try session.viewer.replayVideo() }
+                        else { _ = try session.viewer.replay() }
+                    } catch { session.alert = "That replay is no longer available." }
+                } label: {
+                    marker(video ? "Replay video" : "Replay", video: video, accessory: "arrow.counterclockwise")
+                }
+                .accessibilityLabel(video ? "Replay video" : "Replay")
+            } else {
+                marker("Opened", video: video)
             }
-            .font(.headline).padding(.horizontal, 16).frame(minHeight: 46)
-            .background(Color.lagoon, in: bubble)
-        } else {
-            Label("Opened", systemImage: "video").foregroundStyle(Color.muted)
+            Text(item.sent, style: .time).font(.caption).foregroundStyle(Color.muted).fixedSize()
         }
+        .buttonStyle(.plain)
     }
 
     private func timerNotice(_ name: String, _ duration: ChatDuration) -> String {
@@ -227,9 +222,27 @@ struct MessageRow: View {
             Text(delivery(status))
                 .foregroundStyle(status == .failed ? .orange : Color.muted)
         }
-        if item.content != .setting, let duration = item.policy?.duration,
-           duration != session.policy(for: item.conversation).duration {
+        if case .text = item.content, let duration = priorDuration {
             Label(duration.label, systemImage: "timer")
+        } else if savedImage, let savedLifetime {
+            savedLifetime
+        }
+    }
+
+    private var priorDuration: ChatDuration? {
+        guard let duration = item.policy?.duration,
+              duration != session.policy(for: item.conversation).duration else { return nil }
+        return duration
+    }
+
+    // The chat's deletion policy can change after a photo or video was saved.
+    private var savedLifetime: Text? {
+        switch item.content {
+        case .photo(.saved, _), .video(.saved, _, _):
+            guard let duration = priorDuration else { return nil }
+            return Text("Saved · \(duration.label)")
+        default:
+            return nil
         }
     }
 
@@ -251,10 +264,12 @@ struct MessageRow: View {
         }
         .frame(width: 168, height: 218)
         .overlay(alignment: .bottomTrailing) {
-            Text("∞").font(.headline).accessibilityLabel("Unlimited viewing time")
-                .padding(.horizontal, 9).padding(.vertical, 2)
-                .background(.black.opacity(0.66), in: Capsule()).padding(10)
-                .allowsHitTesting(false)
+            if !item.outgoing {
+                Text("∞").font(.headline).accessibilityLabel("Unlimited viewing time")
+                    .padding(.horizontal, 9).padding(.vertical, 2)
+                    .background(.black.opacity(0.66), in: Capsule()).padding(10)
+                    .allowsHitTesting(false)
+            }
         }
         .clipShape(bubble)
         .overlay { bubble.stroke(.white.opacity(0.15)) }
@@ -273,16 +288,31 @@ struct MessageRow: View {
         }
     }
 
-    private func marker(_ title: String, icon: String, seconds: Int?, opens: Bool) -> some View {
-        HStack(spacing: 10) {
-            Image(systemName: icon).font(.title3)
-            Text(title).font(.subheadline.weight(.semibold))
-            Text(seconds.map { "\($0) s" } ?? "∞").font(.subheadline)
-            if opens { Image(systemName: "chevron.right").font(.caption.bold()) }
+    private func marker(_ title: String, video: Bool, accessory: String? = nil, seconds: Int? = nil) -> some View {
+        let accent = video ? Color.glow : Color(red: 1, green: 0.42, blue: 0.59)
+        return HStack(spacing: 7) {
+            MediaGlyph(outgoing: item.outgoing, unopened: item.isUnread, video: video)
+                .foregroundStyle(accent)
+            Text(title)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(item.status == .failed ? .orange : accent)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityValue(video ? "Video" : "Photo")
+            if let accessory {
+                Image(systemName: accessory).font(.caption.bold()).foregroundStyle(accent)
+                    .accessibilityHidden(true)
+            }
+            if !item.outgoing, let seconds {
+                if case .video(_, .loop, _) = item.content {
+                    Image(systemName: "repeat").font(.caption.bold()).foregroundStyle(accent)
+                        .accessibilityHidden(true)
+                }
+                Text("\(seconds)s").font(.caption.monospacedDigit()).foregroundStyle(Color.muted)
+                    .fixedSize()
+            }
         }
-        .padding(.horizontal, 15).frame(minHeight: 48)
-        .foregroundStyle(opens ? Color.glow : .muted)
-        .background(opens ? Color.lagoon : .white.opacity(0.08), in: bubble)
+        .frame(minHeight: 44)
+        .contentShape(Rectangle())
     }
 
     private func viewingTime(_ seconds: Int?) -> String {
@@ -300,6 +330,38 @@ struct MessageRow: View {
             }
         }
         session.openSnap(item.id, in: item.conversation)
+    }
+}
+
+private struct MediaGlyph: View {
+    let outgoing: Bool
+    let unopened: Bool
+    let video: Bool
+    @ScaledMetric(relativeTo: .body) private var size = 20.0
+
+    var body: some View {
+        ZStack {
+            if outgoing {
+                Path { path in
+                    path.move(to: CGPoint(x: 0, y: 0))
+                    path.addLine(to: CGPoint(x: size * 1.15, y: size / 2))
+                    path.addLine(to: CGPoint(x: 0, y: size))
+                    path.addLine(to: CGPoint(x: size * 0.17, y: size / 2))
+                    path.closeSubpath()
+                }
+                .flipsForRightToLeftLayoutDirection(true)
+            } else if unopened {
+                RoundedRectangle(cornerRadius: size * 0.22).fill()
+            } else {
+                RoundedRectangle(cornerRadius: size * 0.22).strokeBorder(lineWidth: size * 0.12)
+            }
+            if video {
+                Image(systemName: "play.fill").font(.system(size: size * 0.39))
+                    .foregroundStyle(outgoing || unopened ? Color.ink : Color.glow)
+            }
+        }
+        .frame(width: outgoing ? size * 1.15 : size, height: size)
+        .accessibilityHidden(true)
     }
 }
 

@@ -617,8 +617,8 @@ final class Session {
                 }
                 switch error {
                 case VideoTransfer.Failure.unsupported:
-                    if consuming { alert = VideoReview.updatePrompt }
-                    else { video.capabilityError = VideoReview.updatePrompt }
+                    if consuming { alert = VideoReview.CapabilityError.updateRequired.message(friend: friend?.groupName) }
+                    else { video.capabilityError = .updateRequired }
                 case Exchange.Failure.policyChanged, GroupService.Failure.conflict:
                     alert = "The recipients or chat timer changed. Review them before sending again."
                 case is Pairing.Failure:

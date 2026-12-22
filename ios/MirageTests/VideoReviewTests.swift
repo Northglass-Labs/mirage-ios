@@ -20,7 +20,7 @@ final class VideoReviewTests: XCTestCase {
         return (session, try XCTUnwrap(session.videoReview))
     }
 
-    func testMuteRemovesAudio() async throws {
+    func testMuteRemovesAudioAndSendsWithDefaultLoop() async throws {
         let (session, review) = try await review()
         defer { session.setActive(false) }
         let vault = session.pairing.vault
@@ -28,7 +28,7 @@ final class VideoReviewTests: XCTestCase {
         let sourceAudio = try await AVURLAsset(url: review.draft.url).loadTracks(withMediaType: .audio)
         XCTAssertEqual(sourceAudio.count, 1)
         review.toggleMute()
-        await session.sendVideo(playback: .loop, retention: .saved, to: .direct(peer.id),
+        await session.sendVideo(playback: review.playback, retention: .saved, to: .direct(peer.id),
                                 audience: nil, policy: peer.policy)
         XCTAssertTrue(session.cameraIdle)
         XCTAssertFalse(FileManager.default.fileExists(atPath: review.draft.url.path))

@@ -1,5 +1,6 @@
 import Security
 import SignalKit
+import SwiftUI
 import XCTest
 @testable import Mirage
 
@@ -143,6 +144,28 @@ final class HistoryTests: XCTestCase {
         XCTAssertEqual(state.sweepPhotos(at: sent + 86_399), sent + 86_400)
         XCTAssertNil(state.sweepPhotos(at: sent + 86_400))
         XCTAssertTrue(state.history.isEmpty)
+    }
+
+    func testSentMediaFitsOneRowAndOmitsViewingRules() throws {
+        let relay = try Relay(base: URL(string: "https://fixture.invalid")!) { _ in
+            throw Relay.Failure.invalidEndpoint
+        }
+        let session = try Session(vault: Vault(namespace: namespace), relay: relay, camera: Camera())
+        func sentMarker(_ content: ChatItem.Content) throws -> Data {
+            let item = ChatItem(id: UUID(), peer: peer, issuedAt: 1_000_000, content: content,
+                                policy: nil, temporaryExpiry: nil, status: .sent)
+            let row = MessageRow(item: item).environment(session).environment(ThreadControls())
+                .dynamicTypeSize(.large).frame(width: 300)
+            let image = try XCTUnwrap(ImageRenderer(content: row).uiImage)
+            XCTAssertLessThanOrEqual(image.size.height, 44, "Delivery and timestamp should fit on one line")
+            return try XCTUnwrap(image.pngData())
+        }
+
+        let photo = try sentMarker(.photo(retention: .once, seconds: 10))
+        XCTAssertEqual(photo, try sentMarker(.photo(retention: .replay, seconds: nil)))
+        let video = try sentMarker(.video(retention: .once, playback: .once, durationMS: 8_000))
+        XCTAssertEqual(video, try sentMarker(.video(retention: .replay, playback: .loop, durationMS: 23_000)))
+        XCTAssertNotEqual(photo, video)
     }
 
     func testQueuedSavedCopyLosesKeyBeforeDelivery() async throws {

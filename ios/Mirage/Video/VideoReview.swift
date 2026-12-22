@@ -6,11 +6,23 @@ import Synchronization
 /// viewer or acquires a replay grant. Each interruption retires one AVPlayer.
 @MainActor @Observable
 final class VideoReview {
-    static let updatePrompt = "Everyone needs the latest Mirage to receive video."
-    var capabilityError: String?
+    enum CapabilityError {
+        case updateRequired, checkFailed
+
+        func message(friend: String?) -> String {
+            switch self {
+            case .updateRequired:
+                if let friend { return "Ask \(friend) to update and open Mirage." }
+                return "Ask the group to update and open Mirage."
+            case .checkFailed:
+                return "Can’t check video support. Check your connection and verification."
+            }
+        }
+    }
+    var capabilityError: CapabilityError?
     let draft: VideoDraft
     let layer = AVPlayerLayer()
-    var playback = VideoPlayback.once
+    var playback = VideoPlayback.loop
     private(set) var muted: Bool
     private(set) var playing = false
     private(set) var failed = false
