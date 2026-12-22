@@ -5,8 +5,8 @@ struct Draft {
     let photo: SealedPhoto
     let image: CGImage
 
-    nonisolated static func prepare(_ bytes: Data) async throws -> Draft {
-        let photo = try PhotoCodec.prepare(bytes)
+    nonisolated static func prepare(_ bytes: Data, framing: CGSize) async throws -> Draft {
+        let photo = try PhotoCodec.prepare(bytes, framing: framing)
         return try Draft(photo: photo, image: PhotoCodec.render(photo))
     }
 }
@@ -18,7 +18,15 @@ final class Camera {
     private(set) var generation = UUID()
     private(set) var state = State.starting
     private(set) var front = false
-    var session: AVCaptureSession { device.session }
+    var reviewSize: CGSize = .zero
+    fileprivate let surface = CameraSurface.Surface()
+
+    init() {
+        // Setting the preview session reconfigures AVFoundation. Do this once,
+        // before start() can run, even if SwiftUI later replaces the host view.
+        surface.preview.videoGravity = .resizeAspectFill
+        surface.preview.session = device.session
+    }
 
     #if DEBUG
     var synthetic: SyntheticScenario?
@@ -65,8 +73,7 @@ final class Camera {
     }
 }
 
-// Session mutations and capture continuations are confined to queue. UIKit only
-// attaches the session to its preview layer, before startRunning.
+// After initial preview attachment, all session mutations run on queue.
 private final class CaptureDevice: NSObject, AVCapturePhotoCaptureDelegate, @unchecked Sendable {
     let session = AVCaptureSession()
     private let queue = DispatchQueue(label: "mirage.camera")
@@ -157,12 +164,16 @@ struct CameraSurface: UIViewRepresentable {
         var preview: AVCaptureVideoPreviewLayer { layer as! AVCaptureVideoPreviewLayer }
     }
 
-    func makeUIView(context: Context) -> Surface {
-        let surface = Surface()
-        surface.preview.videoGravity = .resizeAspectFill
-        surface.preview.session = camera.session
-        return surface
+    func makeUIView(context: Context) -> UIView {
+        // Each representable owns a new container. Only the live camera moves
+        // the preview, so teardown of a departing host cannot disconnect it.
+        let host = UIView()
+        let surface = camera.surface
+        surface.frame = host.bounds
+        surface.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        host.addSubview(surface)
+        return host
     }
 
-    func updateUIView(_ surface: Surface, context: Context) {}
+    func updateUIView(_ host: UIView, context: Context) {}
 }

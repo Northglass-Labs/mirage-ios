@@ -12,7 +12,11 @@ final class GroupFlowTests: XCTestCase {
         XCTAssertTrue(app.buttons["Chats"].waitForExistence(timeout: 6))
         app.buttons["Chats"].tap()
         XCTAssertTrue(app.buttons["Add a friend"].exists)
-        XCTAssertTrue(app.buttons["New group"].exists)
+        let newGroup = app.buttons["New group"]
+        XCTAssertTrue(newGroup.exists)
+        XCTAssertEqual(newGroup.label, "New group")
+        XCTAssertEqual(newGroup.frame.width, 44, accuracy: 1)
+        XCTAssertEqual(newGroup.frame.height, 44, accuracy: 1)
         return app
     }
 

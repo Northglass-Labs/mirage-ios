@@ -60,6 +60,10 @@ private struct RootView: View {
 
     var body: some View {
         ZStack {
+            // The camera tab reserves space for its controls. Review uses the full window.
+            Color.clear
+                .onGeometryChange(for: CGSize.self) { $0.size } action: { session.camera.reviewSize = $0 }
+                .ignoresSafeArea()
             if session.inbox.card == nil {
                 SetupView()
             } else {

@@ -24,10 +24,10 @@ enum PhotoCodec {
         case encodingFailed
     }
 
-    static func prepare(_ source: Data) throws -> SealedPhoto {
+    static func prepare(_ source: Data, framing: CGSize? = nil) throws -> SealedPhoto {
         let image = try jpegSource(source, limit: maximumCaptureBytes)
         _ = try dimensions(of: image)
-        let upright = try downsample(image, edge: maximumEdge)
+        let upright = try framed(downsample(image, edge: maximumEdge), to: framing)
 
         guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
               let context = CGContext(data: nil, width: upright.width, height: upright.height,
@@ -78,6 +78,24 @@ enum PhotoCodec {
     nonisolated static func preview(_ photo: SealedPhoto) async throws -> CGImage {
         try Task.checkCancellation()
         return try downsample(authenticatedSource(photo), edge: 768)
+    }
+
+    // Crop before encoding so pixels outside the edge-to-edge review never leave this phone.
+    private static func framed(_ image: CGImage, to size: CGSize?) throws -> CGImage {
+        guard let size else { return image }
+        guard size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0 else {
+            throw Failure.invalidSize
+        }
+        let scale = min(CGFloat(image.width) / size.width, CGFloat(image.height) / size.height)
+        let width = (size.width * scale).rounded(.down)
+        let height = (size.height * scale).rounded(.down)
+        let rect = CGRect(x: ((CGFloat(image.width) - width) / 2).rounded(.down),
+                          y: ((CGFloat(image.height) - height) / 2).rounded(.down),
+                          width: width, height: height)
+        guard scale.isFinite, width >= 1, height >= 1, let crop = image.cropping(to: rect) else {
+            throw Failure.invalidSize
+        }
+        return crop
     }
 
     // ImageIO downsamples without first creating a full-sized CGImage.

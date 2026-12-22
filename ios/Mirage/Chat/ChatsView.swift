@@ -94,9 +94,11 @@ struct ChatsView: View {
     @ViewBuilder private var actions: some View {
         Button { session.path.append(.newGroup) } label: {
             Label("New group", systemImage: "person.2.badge.plus")
-                .font(.subheadline.bold()).foregroundStyle(Color.glow)
-                .padding(.horizontal, 10).frame(minHeight: 44)
-                .background(Color.lagoon, in: Capsule())
+                .labelStyle(.iconOnly)
+                .font(.system(size: 19, weight: .semibold)).foregroundStyle(Color.glow)
+                .frame(width: 44, height: 44)
+                .background(Color.lagoon, in: Circle())
+                .contentShape(Rectangle())
         }
         Button { session.path.append(.add) } label: {
             Label("Add friend", systemImage: "person.badge.plus")

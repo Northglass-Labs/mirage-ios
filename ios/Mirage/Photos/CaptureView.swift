@@ -158,7 +158,7 @@ struct CaptureView: View {
         capture = Task {
             defer { if !Task.isCancelled { capture = nil } }
             do {
-                let draft = try await Draft.prepare(camera.capture())
+                let draft = try await Draft.prepare(camera.capture(), framing: camera.reviewSize)
                 guard !Task.isCancelled, live else { return }
                 session.finishCapture(draft, generation: request)
             } catch {

@@ -2,8 +2,6 @@ import SwiftUI
 
 struct ReviewView: View {
     @Environment(Session.self) private var session
-    @Environment(\.dismiss) private var dismiss
-    @Environment(\.dynamicTypeSize) private var typeSize
     let draft: Draft
     let replyTo: ConversationID?
     @State private var policy = Retention.once
@@ -11,6 +9,10 @@ struct ReviewView: View {
     @State private var selection: ConversationID?
     @State private var inspecting = false
     @State private var sending = false
+    @State private var hint: Retention?
+    @State private var choosingRecipient = false
+    @State private var choosingTime = false
+    @ScaledMetric private var choiceHeight: CGFloat = 48
 
     private var friends: [Friend] { session.inbox.friends.filter(\.verified) }
 
@@ -43,15 +45,6 @@ struct ReviewView: View {
     }
     private var pickerLabel: String { title ?? (groups.isEmpty ? "Choose friend" : "Choose recipient") }
     private var empty: Bool { replyTo == nil && friends.isEmpty && groups.isEmpty }
-    private var layout: AnyLayout {
-        typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(HStackLayout(spacing: 8))
-    }
-    private var panelHeight: CGFloat {
-        if typeSize.isAccessibilitySize { return 500 }
-        if empty { return 154 }
-        let base: CGFloat = group == nil ? 236 : 294
-        return base + (savedTimer == nil ? 0 : 36) + (change == nil ? 0 : 60)
-    }
 
     var body: some View {
         if session.canReviewPhoto {
@@ -71,77 +64,56 @@ struct ReviewView: View {
     }
 
     private var review: some View {
-        VStack(spacing: 16) {
-            Image(draft.image, scale: 1, label: Text("Snap preview"))
-                .resizable().scaledToFit()
-                .clipShape(RoundedRectangle(cornerRadius: 28))
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .overlay(alignment: .top) {
-                    HStack {
-                        Button("Retake", systemImage: "arrow.uturn.backward") { session.draft = nil }
-                            .font(.subheadline.bold())
-                            .padding(.horizontal).frame(minHeight: 46)
-                            .background(.black.opacity(0.75), in: Capsule())
-                        Spacer()
-                        if replyTo != nil {
-                            Button("Cancel", systemImage: "xmark") { dismiss() }
-                                .labelStyle(.iconOnly).buttonStyle(CircleControl())
-                        }
-                    }.padding()
+        VStack(spacing: 0) {
+            HStack(alignment: .top, spacing: 8) {
+                Button { session.draft = nil } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 25, weight: .medium))
+                        .frame(width: 48, height: 48)
+                        .contentShape(Rectangle())
                 }
-            ScrollView {
-                VStack(spacing: 12) {
-                    if empty || (replyTo != nil && title == nil) {
-                        Text("Choose a verified friend or an active group in Chats to send a photo.")
-                            .foregroundStyle(Color.muted)
-                        Button("Discard and open Chats") {
-                            session.draft = nil
-                            session.path = []
-                            session.page = .chats
-                        }.frame(minHeight: 44)
-                    } else {
-                        layout {
-                            destination
-                            timerMenu
-                        }
-                        .font(.headline)
-                        if let group {
-                            if let change {
-                                Label(change, systemImage: "exclamationmark.circle")
-                                    .font(.subheadline.bold()).foregroundStyle(.orange)
-                                Text("Check recipients before sending.").font(.footnote).foregroundStyle(Color.muted)
-                            } else if !group.canSend {
-                                Text("Sending paused. Check group details.").foregroundStyle(.orange)
-                            }
-                            RecipientCount(target: group) { inspecting = true }
-                        }
-                        layout {
-                            ForEach(Retention.allCases, id: \.self) { item in
-                                option(item)
-                            }
-                        }
-                        if let savedTimer {
-                            Label("Chat timer · \(savedTimer.duration.label)", systemImage: "timer")
-                                .font(.subheadline.weight(.medium))
-                        }
-                        let label = title.map { "Send to \($0)" } ?? "Send"
-                        let details = [group?.count ?? title, policy.label, savedTimer?.duration.label]
-                            .compactMap { $0 }.joined(separator: ", ")
-                        Button(action: send) {
-                            Label(label, systemImage: "paperplane.fill")
-                                .multilineTextAlignment(.center).padding(.vertical, 8)
-                        }
-                        .accessibilityLabel(group == nil ? "Send" : label)
-                        .accessibilityValue(details)
-                        .buttonStyle(PrimaryAction()).disabled(!ready)
+                .accessibilityLabel("Discard photo")
+                .accessibilityHint("Return to the camera")
+                Spacer()
+                VStack(alignment: .trailing, spacing: 2) {
+                    ForEach(Retention.allCases, id: \.self) { item in
+                        option(item)
                     }
+                    timerMenu
                 }
-                .padding(.horizontal, 20)
             }
-            .scrollBounceBehavior(.basedOnSize)
-            .frame(maxHeight: panelHeight)
+            .padding(.horizontal, 6)
+            .buttonStyle(.plain)
+            .shadow(color: .black.opacity(0.55), radius: 3, y: 1)
+            Spacer(minLength: 8)
+            ViewThatFits(in: .vertical) {
+                footer.fixedSize(horizontal: false, vertical: true)
+                ScrollView { footer }
+            }
+            .padding(.horizontal, 16)
+            .padding(.bottom, 10)
         }
-        .background(Color.ink.ignoresSafeArea())
+        .foregroundStyle(.white)
+        .background {
+            GeometryReader { geometry in
+                // The encoder already cropped to this window. Fit the exact
+                // bounds instead of cropping the rounded pixel dimensions again.
+                Image(draft.image, scale: 1, label: Text("Snap preview"))
+                    .resizable()
+                    .frame(width: geometry.size.width, height: geometry.size.height)
+                    .clipped()
+                    .overlay {
+                        LinearGradient(stops: [
+                            .init(color: .black.opacity(0.3), location: 0),
+                            .init(color: .clear, location: 0.22),
+                            .init(color: .clear, location: 0.69),
+                            .init(color: .black.opacity(0.48), location: 1)
+                        ], startPoint: .top, endPoint: .bottom)
+                        .allowsHitTesting(false)
+                    }
+            }
+            .ignoresSafeArea()
+        }
         .disabled(sending)
         .sheet(isPresented: $inspecting) {
             if let prior = session.photoReview {
@@ -149,91 +121,213 @@ struct ReviewView: View {
             }
         }
         .task { if replyTo == nil { await session.refresh() } }
+        .task(id: hint) {
+            guard hint != nil else { return }
+            do { try await Task.sleep(for: .milliseconds(1400)) } catch { return }
+            hint = nil
+        }
+    }
+
+    @ViewBuilder private var footer: some View {
+        if empty || (replyTo != nil && title == nil) {
+            VStack(spacing: 6) {
+                Text("Choose a verified friend or an active group in Chats to send a photo.")
+                Button("Discard and open Chats") {
+                    session.draft = nil
+                    session.path = []
+                    session.page = .chats
+                }.frame(minHeight: 44)
+            }
+            .multilineTextAlignment(.center)
+            .padding().background(.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 20))
+        } else {
+            VStack(alignment: .leading, spacing: 8) {
+                if let group {
+                    if let change {
+                        Label("\(change). Check recipients before sending.", systemImage: "exclamationmark.circle")
+                            .notice()
+                    } else if !group.canSend {
+                        Text("Sending paused. Check group details.").notice()
+                    }
+                    RecipientCount(target: group) { inspecting = true }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 14)
+                        .background(.black.opacity(0.58), in: Capsule())
+                }
+                if let savedTimer {
+                    Label("Chat timer · \(savedTimer.duration.label)", systemImage: "timer")
+                        .font(.subheadline.weight(.medium))
+                        .padding(.horizontal, 12).padding(.vertical, 7)
+                        .background(.black.opacity(0.62), in: RoundedRectangle(cornerRadius: 18))
+                }
+                HStack(spacing: 12) {
+                    destination
+                    Spacer(minLength: 0)
+                    sendButton
+                }
+            }
+        }
+    }
+
+    private var sendButton: some View {
+        let label = title.map { "Send to \($0)" } ?? "Send"
+        let details = [group?.count ?? title, policy.label, savedTimer?.duration.label]
+            .compactMap { $0 }.joined(separator: ", ")
+        return Button(action: send) {
+            ZStack {
+                Circle().fill(ready ? Color.glow : Color.white.opacity(0.55))
+                if sending {
+                    ProgressView().tint(.ink)
+                } else {
+                    Image(systemName: "paperplane.fill")
+                        .font(.system(size: 24, weight: .bold))
+                        .rotationEffect(.degrees(45)).offset(x: 1)
+                        .foregroundStyle(Color.ink)
+                }
+            }
+            .frame(width: 56, height: 56)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(group == nil ? "Send" : label)
+        .accessibilityValue(details)
+        .disabled(!ready)
     }
 
     @ViewBuilder private var destination: some View {
-        let symbol = group == nil ? "person.fill" : "person.2.fill"
         if replyTo == nil {
-            Menu {
-                if !groups.isEmpty {
-                    Section("Groups") {
-                        ForEach(groups) { target in
-                            Button {
-                                selection = .group(target.id)
-                                session.photoReview = target
-                            } label: {
-                                Label(target.title, systemImage: "person.2.fill")
-                                Text(target.count)
+            Button { choosingRecipient = true } label: { recipientLabel }
+                .buttonStyle(.plain)
+                .accessibilityLabel(pickerLabel)
+                .popover(isPresented: $choosingRecipient) {
+                    List {
+                        if !groups.isEmpty {
+                            Section("Groups") {
+                                ForEach(groups) { target in
+                                    Button {
+                                        choosingRecipient = false
+                                        selection = .group(target.id)
+                                        session.photoReview = target
+                                    } label: {
+                                        Label {
+                                            VStack(alignment: .leading) {
+                                                Text(target.title)
+                                                Text(target.count).font(.caption).foregroundStyle(.secondary)
+                                            }
+                                        } icon: { Image(systemName: "person.2.fill") }
+                                    }
+                                    .accessibilityLabel(target.title).accessibilityValue(target.count)
+                                }
+                            }
+                        }
+                        if !friends.isEmpty {
+                            Section("Friends") {
+                                ForEach(friends) { friend in
+                                    Button(friend.groupName) {
+                                        choosingRecipient = false
+                                        selection = .direct(friend.id)
+                                        session.photoReview = nil
+                                    }
+                                }
                             }
                         }
                     }
+                    .listStyle(.plain)
+                    .frame(width: 280, height: min(420, choiceHeight * CGFloat(friends.count + groups.count * 2 + 2)))
+                    .presentationCompactAdaptation(.popover)
                 }
-                Section("Friends") {
-                    ForEach(friends) { friend in
-                        Button(friend.groupName) {
-                            selection = .direct(friend.id)
-                            session.photoReview = nil
-                        }
-                    }
-                }
-            } label: {
-                HStack {
-                    Label(pickerLabel, systemImage: symbol).lineLimit(2)
-                    Image(systemName: "chevron.down").font(.caption.bold())
-                }
-                .frame(maxWidth: .infinity, minHeight: 48)
-                .padding(.horizontal, 10)
-                .background(Color.lagoon, in: Capsule())
-            }
-            .accessibilityLabel(pickerLabel)
-        } else if let title {
-            Label(title, systemImage: symbol)
-                .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
-                .fixedSize(horizontal: false, vertical: true)
+        } else {
+            recipientLabel
         }
+    }
+
+    private var recipientLabel: some View {
+        HStack(spacing: 9) {
+            Group {
+                if group != nil {
+                    Image(systemName: "person.2.fill")
+                } else if let title {
+                    Text(String(title.prefix(1)).uppercased())
+                } else {
+                    Image(systemName: "person.badge.plus")
+                }
+            }
+            .font(.system(size: 14, weight: .bold))
+            .foregroundStyle(Color.ink)
+            .frame(width: 28, height: 28)
+            .background(Color.glow, in: Circle())
+            .accessibilityHidden(true)
+            Text(pickerLabel)
+                .font(.headline).multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
+            if replyTo == nil {
+                Image(systemName: "chevron.down").font(.subheadline.bold())
+            }
+        }
+        .foregroundStyle(.white)
+        .padding(.leading, 10).padding(.trailing, 16).padding(.vertical, 8)
+        .frame(minHeight: 46)
+        .background(.black.opacity(0.56), in: RoundedRectangle(cornerRadius: 24))
+        .overlay(RoundedRectangle(cornerRadius: 24).strokeBorder(.white.opacity(0.16)))
     }
 
     private var timerMenu: some View {
-        Menu {
-            Button("∞") { seconds = nil }
-            ForEach(1...10, id: \.self) { value in
-                Button("\(value) s") { seconds = value }
+        Button { choosingTime = true } label: {
+            ZStack {
+                Circle().strokeBorder(lineWidth: 2.3).frame(width: 27, height: 27)
+                Capsule().frame(width: 9, height: 2.5).offset(y: -16)
+                Capsule().frame(width: 5, height: 2.5).rotationEffect(.degrees(45)).offset(x: 11, y: -11)
+                Text(seconds.map(String.init) ?? "∞")
+                    .font(.system(size: seconds == nil ? 19 : 13, weight: .bold, design: .rounded))
             }
-        } label: {
-            HStack {
-                Label(seconds.map { "\($0) s" } ?? "∞", systemImage: "timer")
-                Image(systemName: "chevron.down").font(.caption.bold())
-            }
-            .frame(minWidth: 88, minHeight: 48)
-            .padding(.horizontal, 10)
-            .background(Color.lagoon, in: Capsule())
+            .foregroundStyle(.white)
+            .frame(width: 48, height: 48)
+            .contentShape(Rectangle())
         }
         .accessibilityLabel("Timer").accessibilityValue(seconds.map { "\($0) s" } ?? "∞")
+        .popover(isPresented: $choosingTime) {
+            List {
+                Button("∞") { seconds = nil; choosingTime = false }
+                ForEach(1...10, id: \.self) { value in
+                    Button("\(value) s") { seconds = value; choosingTime = false }
+                }
+            }
+            .listStyle(.plain)
+            .frame(width: 152, height: min(530, choiceHeight * 11))
+            .presentationCompactAdaptation(.popover)
+        }
     }
 
     private func option(_ item: Retention) -> some View {
-        Button { policy = item } label: {
-            VStack(spacing: 6) {
-                Image(systemName: item.icon).font(.title3.weight(.medium))
-                Text(item.label).font(.footnote.weight(.semibold)).multilineTextAlignment(.center)
-            }
-            .padding(.horizontal, 4)
-            .frame(maxWidth: .infinity, minHeight: 80)
-            .foregroundStyle(policy == item ? Color.glow : Color.muted)
-            .background(policy == item ? Color.lagoon : .white.opacity(0.055), in: RoundedRectangle(cornerRadius: 18))
-            .overlay {
-                if policy == item {
-                    RoundedRectangle(cornerRadius: 18).strokeBorder(Color.glow, lineWidth: 1.5)
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(.caption).foregroundStyle(Color.glow)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
-                        .padding(8)
+        let selected = policy == item
+        return Button {
+            policy = item
+            hint = item
+        } label: {
+            Group {
+                if item == .once && selected {
+                    Text("1").font(.system(size: 21, weight: .bold, design: .rounded))
+                } else {
+                    Image(systemName: item == .replay ? "arrow.clockwise" : item.icon)
+                        .font(.system(size: item == .once ? 27 : 24, weight: .medium))
                 }
             }
+            .foregroundStyle(selected ? Color.ink : .white)
+            .frame(width: 36, height: 36)
+            .background(selected ? Color.glow : .clear, in: Circle())
+            .frame(width: 48, height: 48)
+            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .overlay(alignment: .trailing) {
+            if hint == item {
+                Text(item.label).font(.subheadline.bold())
+                    .padding(.horizontal, 12).padding(.vertical, 7)
+                    .background(.black.opacity(0.64), in: Capsule())
+                    .fixedSize().offset(x: -50)
+                    .allowsHitTesting(false).accessibilityHidden(true)
+            }
+        }
         .accessibilityLabel(item.label)
-        .accessibilityAddTraits(item == policy ? .isSelected : [])
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     private func send() {
@@ -248,5 +342,14 @@ struct ReviewView: View {
                 await session.sendPhoto(to: friend.id, seconds: seconds, retention: policy, expectedPolicy: savedTimer)
             }
         }
+    }
+}
+
+private extension View {
+    func notice() -> some View {
+        font(.subheadline.bold())
+            .foregroundStyle(.orange)
+            .padding(12)
+            .background(.black.opacity(0.8), in: RoundedRectangle(cornerRadius: 16))
     }
 }

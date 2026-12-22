@@ -250,9 +250,11 @@ final class FlowTests: XCTestCase {
         XCTAssertTrue(app.images["Snap preview"].waitForExistence(timeout: 4))
         XCTAssertTrue(app.buttons["Send"].isEnabled)
         XCTAssertEqual(app.buttons["Send"].value as? String, "River, View once")
-        app.buttons["Retake"].tap()
+        app.buttons["Discard photo"].tap()
+        XCTAssertTrue(app.buttons["Take photo"].waitForExistence(timeout: 4))
         app.buttons["Take photo"].tap()
         XCTAssertEqual(app.buttons["Send"].value as? String, "River, View once")
+        app.buttons["Discard photo"].tap()
         app.buttons["Cancel"].tap()
         XCTAssertTrue(app.navigationBars["River"].waitForExistence(timeout: 4))
         XCTAssertEqual(field.value as? String, "One moment")
@@ -302,6 +304,45 @@ final class FlowTests: XCTestCase {
         XCTAssertTrue((app.buttons["River"].value as? String)?.contains("New snap, 1 unread") == true)
         XCTAssertFalse(app.images["Opened snap"].exists)
         XCTAssertFalse(app.images["Snap preview"].exists)
+    }
+
+    func testFullScreenReviewAndDiscard() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-mirage-ui", "capture"]
+        app.launch()
+        XCTAssertTrue(app.buttons["Take photo"].waitForExistence(timeout: 6))
+        app.buttons["Take photo"].tap()
+        let photo = app.images["Snap preview"]
+        XCTAssertTrue(photo.waitForExistence(timeout: 5))
+        XCTAssertEqual(photo.frame.width, app.frame.width, accuracy: 1)
+        XCTAssertEqual(photo.frame.height, app.frame.height, accuracy: 1)
+        let discard = app.buttons["Discard photo"]
+        XCTAssertTrue(discard.isHittable)
+        XCTAssertLessThan(discard.frame.midX, app.frame.width / 4)
+        var bottom: CGFloat = 0
+        for label in ["View once", "Allow one replay", "Save in chat", "Timer"] {
+            let tool = app.buttons[label]
+            XCTAssertTrue(tool.isHittable, label)
+            XCTAssertGreaterThan(tool.frame.midX, app.frame.width * 0.8)
+            XCTAssertGreaterThanOrEqual(tool.frame.minY, bottom)
+            XCTAssertGreaterThanOrEqual(tool.frame.width, 44)
+            XCTAssertLessThanOrEqual(tool.frame.width, 56)
+            XCTAssertGreaterThanOrEqual(tool.frame.height, 44)
+            bottom = tool.frame.maxY
+        }
+        app.buttons["Choose friend"].tap()
+        app.buttons["River"].tap()
+        snapshot("FullScreenReview")
+        app.buttons["Allow one replay"].tap()
+        XCTAssertTrue(app.buttons["Allow one replay"].isSelected)
+        XCTAssertFalse(app.buttons["View once"].isSelected)
+        app.buttons["Save in chat"].tap()
+        XCTAssertTrue(app.staticTexts["Chat timer · 24 hours"].exists)
+        XCTAssertEqual(photo.frame.height, app.frame.height, accuracy: 1)
+        XCTAssertTrue(app.buttons["Send"].isHittable)
+        discard.tap()
+        XCTAssertTrue(app.buttons["Take photo"].waitForExistence(timeout: 4))
+        XCTAssertFalse(photo.exists)
     }
 
     func testPrivateCaptureFlow() {

@@ -5,6 +5,17 @@ import XCTest
 @testable import Mirage
 
 final class PhotoTests: XCTestCase {
+    func testOnlyReviewedPixelsAreSent() throws {
+        let source = try portraitJPEG()
+        let frame = CGSize(width: 402, height: 874)
+        let rendered = try PhotoCodec.render(PhotoCodec.prepare(source, framing: frame))
+        XCTAssertEqual(rendered.height, PhotoCodec.maximumEdge)
+        XCTAssertEqual(Double(rendered.width), Double(rendered.height) * 402 / 874, accuracy: 1)
+        XCTAssertGreaterThan(try pixel(rendered, y: rendered.height / 4)[0], 220)
+        XCTAssertGreaterThan(try pixel(rendered, y: rendered.height * 3 / 4)[2], 220)
+        XCTAssertThrowsError(try PhotoCodec.prepare(source, framing: .zero))
+    }
+
     func testPortraitRoundTrip() throws {
         let source = try portraitJPEG()
         let sourceImage = try XCTUnwrap(CGImageSourceCreateWithData(source as CFData, nil))
