@@ -163,9 +163,9 @@ final class GroupFlowTests: XCTestCase {
         XCTAssertTrue(remove.waitForNonExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts["3 members"].exists)
         app.navigationBars.buttons.firstMatch.tap()
-        XCTAssertEqual(app.staticTexts.matching(identifier: "Zoe Kim is no longer in this group.").count, 1)
         let message = app.staticTexts["Private test message"]
         XCTAssertTrue(message.waitForExistence(timeout: 5))
+        XCTAssertEqual(app.staticTexts.matching(identifier: "Zoe Kim is no longer in this group.").count, 1)
         XCTAssertLessThan(app.staticTexts["Maya Chen"].frame.minY, message.frame.minY)
         XCTAssertLessThan(message.frame.maxY, app.staticTexts["Zoe Kim is no longer in this group."].frame.minY)
         snapshot("GroupThread")

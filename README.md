@@ -2,7 +2,7 @@
 
 # Mirage for iPhone
 
-Mirage is a SwiftUI messenger for a small circle of friends. Open the camera, send a photo, or swipe right to catch up on chats. Text and photo messages use end-to-end encryption through [libsignal](https://github.com/signalapp/libsignal/tree/v0.110.0).
+Mirage is a SwiftUI messenger for a small circle of friends. Tap the shutter for a photo, hold it for up to 60 seconds of video, or swipe right to catch up on chats. Text and media messages use end-to-end encryption through [libsignal](https://github.com/signalapp/libsignal/tree/v0.110.0).
 
 This repository contains the iOS client, tests and relay protocol. You can explore the app offline using the simulator. Live messaging requires an invitation and a compatible relay, which is operated separately.
 
@@ -13,15 +13,19 @@ This repository contains the iOS client, tests and relay protocol. You can explo
 3. Under **Product → Scheme → Edit Scheme → Run → Arguments**, add `-mirage-ui mixed` to **Arguments Passed On Launch**.
 4. Run the Debug build. Tap **Chats** and open a conversation to see synthetic messages and photos. Switch the argument to `-mirage-ui groupMedia` to explore a group, or `-mirage-ui welcome` for onboarding.
 
-The [simulator scenarios](ios/Mirage/SyntheticScenario.swift) use a test transport. Disable the launch argument before connecting to a relay. Use a physical iPhone for camera testing.
+Try `-mirage-ui capture` to record and review a synthetic clip or `-mirage-ui friendRequests` to review requests in **Chats**. The [simulator scenarios](ios/Mirage/SyntheticScenario.swift) use a test transport. Disable the launch argument before connecting to a relay. Use a physical iPhone for camera testing.
 
 ## Connect a test device
 
-Select your own team and a unique bundle identifier in **Signing & Capabilities**. In the Mirage target’s **Build Settings**, add the user-defined setting `MIRAGE_RELAY_URL` with the HTTPS base URL of your test relay. Use a URL without credentials, query parameters or fragments. The value is embedded in the app. Keep signing settings local.
+Select your own team and a unique bundle identifier in **Signing & Capabilities**. In the Mirage target’s **Build Settings**, add the user-defined setting `MIRAGE_RELAY_URL` with the HTTPS base URL of your test relay. For friend links, use a bare HTTPS origin such as `https://relay.example`, without credentials, a port, path, query or fragment. The value is embedded in the app. Keep signing settings local.
 
-Enable a device passcode, install the app from Xcode and enroll with a single-use invitation from the operator. Exchange cards with another device and verify each other’s codes before sending. A group supports up to 16 people, including the creator. Members can verify each other for the group without becoming direct contacts.
+Enable a device passcode, install the app from Xcode and enroll with a single-use invitation from the operator. To connect in person, choose **Chats → Add a friend → Add in person**, exchange cards and verify each other’s codes. A group supports up to 16 people, including the creator. Members can verify each other for the group without becoming direct contacts.
 
-Without a configured URL, the Debug simulator uses `http://127.0.0.1:8787`. Device and Release builds have no default service. The relay interface is documented in the [direct messaging contract](contract/v1.json) and [group contract](contract/groups.json). Examples use synthetic data.
+To connect remotely, choose **Add a friend → Share a link** and send the single-use link privately. The other person has 24 hours to use **Paste link**, review the link and send a request. Approve or decline it in **Chats**. Anyone with the link can request a connection, and names are self-reported. After connecting you can compare codes separately to verify identity.
+
+**Paste link** works without Universal Links. To open links directly in the app, enable Associated Domains for your app ID, copy the [entitlements template](ios/Configuration/FriendLinks.entitlements.example) to a local `.entitlements` file and point `CODE_SIGN_ENTITLEMENTS` at that copy. Set `MIRAGE_FRIEND_LINK_HOST` to the matching hostname alone (for example, `relay.example`). The host must serve an `apple-app-site-association` file for your app and the `/add` path.
+
+Without a configured URL, the Debug simulator uses `http://127.0.0.1:8787`. Device and Release builds have no default service. The relay interface is documented in the [direct messaging](contract/v1.json), [group](contract/groups.json) and [video](contract/video.json) contracts. Video requires support from the relay and all recipients. Examples use synthetic data.
 
 ## Build and test
 
@@ -40,13 +44,21 @@ xcodebuild test -project ios/Mirage.xcodeproj -scheme Mirage \
   -parallel-testing-enabled NO
 ```
 
+For an unsigned device build of the local 0.1.0 (3) candidate, override the template’s build number on the command line.
+
+```sh
+xcodebuild build -project ios/Mirage.xcodeproj -scheme Mirage \
+  -configuration Release -destination 'generic/platform=iOS' \
+  CODE_SIGNING_ALLOWED=NO CURRENT_PROJECT_VERSION=3 COMPILER_INDEX_STORE_ENABLE=NO
+```
+
 The offline exchange integration test skips unless a separate local test harness provides `MIRAGE_EXCHANGE`. It requires an isolated loopback relay, disposable accounts and test-only storage inspection. Keep that inspection interface off any shared service.
 
 ## Privacy boundaries
 
-- [SignalKit](ios/SignalKit) connects the client to the Signal protocol library. [PhotoCodec](ios/Mirage/Photos/PhotoCodec.swift) re-encodes photos and encrypts them with a fresh key before upload.
+- [SignalKit](ios/SignalKit) connects the client to the Signal protocol library. [PhotoCodec](ios/Mirage/Photos/PhotoCodec.swift) re-encodes photos and encrypts them with a fresh key before upload. [VideoParts](ios/Mirage/Video/VideoParts.swift) encrypts each clip in parts. You can record without sound if microphone access is off.
 - The relay handles encrypted payloads and can observe routing information, group membership, sizes and timing. A recipient can capture or copy what they see, even when a message has a timer.
-- This is development software. Use test data. The client has not undergone an independent security audit. Stories, video and push notifications are still unavailable.
+- This is development software. Use test data. The client has not undergone an independent security audit. Stories and push notifications are still unavailable.
 
 ## License
 

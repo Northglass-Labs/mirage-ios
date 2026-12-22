@@ -66,6 +66,9 @@ struct ChatsView: View {
             ScrollView {
                 TimelineView(.periodic(from: .now, by: 60)) { clock in
                     LazyVStack(spacing: 0) {
+                        if !session.inbox.requests.isEmpty {
+                            FriendRequestsView(requests: session.inbox.requests)
+                        }
                         ForEach(session.inbox.creatingGroups, id: \.self) { title in
                             Label("Creating \(title)…", systemImage: "clock").padding(.vertical)
                         }
@@ -79,9 +82,9 @@ struct ChatsView: View {
             }
             .refreshable { session.sync() }
             .overlay {
-                if rows.isEmpty && session.inbox.creatingGroups.isEmpty {
+                if rows.isEmpty && session.inbox.creatingGroups.isEmpty && session.inbox.requests.isEmpty {
                     ContentUnavailableView("No chats yet", systemImage: "bubble.left.and.bubble.right",
-                        description: Text("Add a friend and verify each other to start sharing messages and photos."))
+                        description: Text("Add a friend to start sharing messages and photos."))
                 }
             }
         }
@@ -135,7 +138,8 @@ private struct ChatRow: View {
     private var icon: String {
         if let friend {
             if friend.changed { return "exclamationmark.shield" }
-            guard friend.verified else { return friend.waiting ? "clock" : "shield" }
+            guard friend.canSend else { return friend.waiting ? "clock" : "shield" }
+            if activity == nil && !friend.verified { return "person.2" }
         } else if activity == nil { return "person.2" }
         switch activity?.kind {
         case .newSnap: return "camera.fill"
@@ -164,7 +168,7 @@ private struct ChatRow: View {
     var body: some View {
         HStack(spacing: 8) {
             Button {
-                if let friend, !friend.verified { session.path.append(.verify(friend.id)) }
+                if let friend, !friend.canSend { session.path.append(.verify(friend.id)) }
                 else { session.path.append(.conversation(chat.id)) }
             } label: {
                 HStack(spacing: 14) {
@@ -197,7 +201,7 @@ private struct ChatRow: View {
                                             unread > 0 ? Color.glow : .muted)
                     }
                     Spacer(minLength: 0)
-                    if friend?.verified != true {
+                    if friend?.canSend != true {
                         Image(systemName: "chevron.right").font(.footnote.bold()).foregroundStyle(Color.muted)
                             .frame(width: 44)
                     }
@@ -205,7 +209,7 @@ private struct ChatRow: View {
                 .padding(.vertical, 12).contentShape(Rectangle())
             }
             .accessibilityLabel(chat.name).accessibilityValue(description)
-            if let friend, friend.verified {
+            if let friend, friend.canSend {
                 Button { session.capture(for: .direct(friend.id)) } label: {
                     Image(systemName: "camera")
                         .font(.title3)

@@ -210,6 +210,12 @@ public struct FingerprintView: Sendable {
 }
 
 extension SignalEngine {
+    public static func isValidIdentityKey(_ key: Data) -> Bool {
+        guard key.count == 33, key.dropFirst().contains(where: { $0 != 0 }),
+              let identity = try? IdentityKey(bytes: key) else { return false }
+        return identity.serialize() == key
+    }
+
     public func fingerprint(for peer: UUID, key: Data) throws -> FingerprintView {
         let remote = try IdentityKey(bytes: key)
         guard remote.serialize() == key, peer != id else { throw EngineError.untrusted }

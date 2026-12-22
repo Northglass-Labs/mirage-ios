@@ -41,6 +41,9 @@ actor GroupMailbox {
     private(set) var requests: [Data] = []
     private var faults: Set<String> = []
     private var capacity = 16
+    private var singleSlot: String?
+
+    func limitInbox(of peer: UUID) { singleSlot = peer.relayID }
 
     func fail(_ fault: String) { faults.insert(fault) }
     func evictChangeReceipts() { changes.removeAll() }
@@ -94,7 +97,7 @@ actor GroupMailbox {
         snapshots[try XCTUnwrap(head["groupID"] as? String)] = snapshot
     }
 
-    private func respond(_ request: URLRequest) throws -> (Int, Data) {
+    func respond(_ request: URLRequest) throws -> (Int, Data) {
         let bytes = try XCTUnwrap(request.httpBody)
         let body = try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? Object)
         let actor = try XCTUnwrap(request.value(forHTTPHeaderField: "X-Mirage-Device"))
@@ -211,6 +214,8 @@ actor GroupMailbox {
             if faults.remove("admitted") != nil { throw URLError(.timedOut) }
             return try json(["messageID": id, "deadline": try XCTUnwrap(body["expiresAt"])])
         case "/v1/group-send", "/v1/send":
+            if path == "/v1/send", faults.remove("beforeDirectStore") != nil { throw URLError(.timedOut) }
+            if path == "/v1/send", faults.remove("rejectDirect") != nil { return (409, Data()) }
             var message = body
             if let messageID = body["messageID"] as? String {
                 let upload = try JSONDecoder().decode(GroupUpload.self, from: bytes)
@@ -223,6 +228,10 @@ actor GroupMailbox {
                 let entry = try XCTUnwrap(entries.first { $0["deliveryID"] as? String == message["deliveryID"] as? String })
                 manifest.merge(entry) { _, new in new }
                 message["group"] = manifest
+            }
+            if let singleSlot, message["recipient"] as? String == singleSlot,
+               deliveries.values.contains(where: { $0["recipient"] as? String == singleSlot }) {
+                return (429, Data())
             }
             message["sender"] = actor
             deliveries[try XCTUnwrap(message["deliveryID"] as? String)] = message

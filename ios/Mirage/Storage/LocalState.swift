@@ -3,8 +3,34 @@ import SignalKit
 
 struct LocalState: Codable, Sendable {
     var records = SignalRecords()
-    var account: Account?
+    var account: Account? {
+        didSet {
+            if account?.card != oldValue?.card || account?.credential != oldValue?.credential
+                || account?.invite != nil {
+                friendInvites = nil
+                friendScanCursor = nil
+                pendingFriendRequests = nil
+                friendRequestName = nil
+                friendWaits = nil
+                friendDeliveries = nil
+                for id in contacts.keys where contacts[id]?.connectedByLink == true {
+                    contacts[id]?.linkConsent = nil
+                }
+            }
+        }
+    }
+    var videoQuality: VideoQuality?
     var friendNames: [UUID: String]?
+    var friendInvites: [UUID: FriendInvite]?
+    var friendScanCursor: UUID?
+    var pendingFriendRequests: [UUID: PendingFriendRequest]?
+    var friendRequestName: String?
+    var friendWaits: [UUID: FriendWait]?
+    private var friendDeliveries: [UUID: FriendDelivery]?
+    var friendOutbox: [UUID: FriendDelivery] {
+        get { friendDeliveries ?? [:] }
+        set { friendDeliveries = newValue }
+    }
     var contacts: [UUID: Contact] = [:]
     // Older DM-only snapshots have no group collection.
     private var groupRecords: [UUID: GroupState]?
@@ -24,6 +50,46 @@ struct LocalState: Codable, Sendable {
     var statuses: [UUID: SendRecord] = [:]
     var receipts: [Receipt: Int64] = [:]
     var attachmentIDs: Set<UUID> = []
+
+    // Local IDs are independent of the sender's attachment ID. No content keys here.
+    private var committedVideos: [UUID: VideoManifest]?
+    private var partialVideos: [UUID: VideoManifest]?
+    private var videoCopies: [UUID: VideoDescriptor]?
+    private var pendingVideos: [UUID: VideoSend]?
+    private var incomingVideos: [UUID: VideoReceive]?
+    // Outlive a discarded staging directory or retired outbox entry.
+    private var rejectedVideos: [Receipt: RejectedVideo]?
+    private var cancelledUploads: [UUID: VideoCancellation]?
+    var videoRejections: [Receipt: RejectedVideo] {
+        get { rejectedVideos ?? [:] }
+        set { rejectedVideos = newValue }
+    }
+    var videoCancellations: [UUID: VideoCancellation] {
+        get { cancelledUploads ?? [:] }
+        set { cancelledUploads = newValue }
+    }
+    // Each key is a private asset ID. Temporary outgoing sends retain only
+    // their frozen Signal packets and ciphertext inventory, never a copy.
+    var videos: [UUID: VideoDescriptor] {
+        get { videoCopies ?? [:] }
+        set { videoCopies = newValue }
+    }
+    var videoOutbox: [UUID: VideoSend] {
+        get { pendingVideos ?? [:] }
+        set { pendingVideos = newValue }
+    }
+    var videoInbox: [UUID: VideoReceive] {
+        get { incomingVideos ?? [:] }
+        set { incomingVideos = newValue }
+    }
+    var videoAssets: [UUID: VideoManifest] {
+        get { committedVideos ?? [:] }
+        set { committedVideos = newValue }
+    }
+    var videoDownloads: [UUID: VideoManifest] {
+        get { partialVideos ?? [:] }
+        set { partialVideos = newValue }
+    }
 }
 
 struct Card: Codable, Sendable, Hashable {
@@ -59,8 +125,13 @@ struct Contact: Codable, Sendable {
     var policy = ChatPolicy.initial
     var outbox: [Outgoing] = []
     var pendingPhotos: [Outgoing] { outbox.filter { $0.attachmentID != nil } }
-    var canConfirm: Bool { isFriend && localVerified && !changed }
-    var canSend: Bool { canConfirm && remoteVerified }
+    // Only the completed exchange sets this request ID. Neither direction of
+    // the legacy manual comparison implies approval of an outstanding link.
+    var linkConsent: UUID?
+    var connectedByLink: Bool { isFriend && !changed && linkConsent != nil }
+    var comparedLocally: Bool { isFriend && !changed && localVerified }
+    var canConfirm: Bool { comparedLocally }
+    var canSend: Bool { connectedByLink || (canConfirm && remoteVerified) }
 }
 
 extension Contact {
@@ -71,6 +142,7 @@ extension Contact {
         suspensionGeneration = try values.decodeIfPresent(UUID.self, forKey: .suspensionGeneration) ?? UUID()
         localVerified = try values.decode(Bool.self, forKey: .localVerified)
         remoteVerified = try values.decode(Bool.self, forKey: .remoteVerified)
+        linkConsent = try values.decodeIfPresent(UUID.self, forKey: .linkConsent)
         policy = try values.decode(ChatPolicy.self, forKey: .policy)
         outbox = try values.decode([Outgoing].self, forKey: .outbox)
         // Preserve verified friends and access to blocked copies in DM-only vaults.
@@ -95,11 +167,19 @@ struct SendRecord: Codable, Sendable {
 
 enum Receipt: Hashable, Codable, Sendable {
     case delivery(sender: UUID, id: UUID)
+    case friendRequest(id: UUID)
+    case friendLink(issuer: UUID, digest: Data)
     case message(sender: UUID, id: UUID)
     case group(id: UUID, sender: GroupParticipant, message: UUID)
 }
 
 extension LocalState {
+    // An explicit choice that is unavailable on this lens needs a decision.
+    func preferredVideoQuality(supported: Set<VideoQuality>) -> VideoQuality? {
+        if let videoQuality { return supported.contains(videoQuality) ? videoQuality : nil }
+        return VideoQuality.allCases.first { supported.contains($0) }
+    }
+
     func policy(for peer: UUID) -> ChatPolicy {
         contacts[peer]?.policy ?? .initial
     }
@@ -225,6 +305,10 @@ extension LocalState {
         if let id = item.attachmentID { releaseIfUnused(id) }
         history[item.attachmentID ?? item.deliveryID]?.status = status
         statuses[item.deliveryID]?.status = status
+        trimStatuses()
+    }
+
+    mutating func trimStatuses() {
         let completed = statuses.filter { $0.value.status != .queued }
         if completed.count > 100, let oldest = completed.min(by: { $0.value.issuedAt < $1.value.issuedAt }) {
             statuses.removeValue(forKey: oldest.key)
@@ -233,6 +317,43 @@ extension LocalState {
 }
 
 extension LocalState {
+    // Only an unread received marker can spend a temporary key. Keep both
+    // delivery and logical receipts intact when retiring its persistent copy.
+    mutating func consumeVideo(_ id: UUID, in thread: ConversationID, now: Date,
+                               allowReplay: Bool) throws -> (VideoDescriptor, ChatItem) {
+        guard let descriptor = video(for: id, in: thread, now: now), let item = history[id],
+              item.issuedAt == descriptor.issuedAt, item.policy == descriptor.policy,
+              item.content == .video(retention: descriptor.retention, playback: descriptor.playback,
+                                     durationMS: descriptor.durationMS),
+              descriptor.retention != .replay || allowReplay else { throw Viewer.Failure.unavailable }
+        let me = try enrolled().card
+        if let context = item.group {
+            // The sender keeps the first recipient's sealed descriptor. Its
+            // viewing permission comes from the author's own history context.
+            guard let copy = descriptor.context, copy.groupID == context.groupID,
+                  copy.revision == context.revision, copy.messageID == context.messageID,
+                  copy.sender == context.sender, context.owner.card == me,
+                  item.outgoing || copy.owner == context.owner else { throw Viewer.Failure.unavailable }
+        } else {
+            guard descriptor.context == nil, let peer = contacts[item.peer]?.card,
+                  descriptor.sender == (item.outgoing ? me : peer),
+                  descriptor.recipient == (item.outgoing ? peer : me) else { throw Viewer.Failure.unavailable }
+        }
+        // Check the authenticated format at issuance. A saved copy's local
+        // timer is independent of the original relay window.
+        try descriptor.validate(sender: descriptor.sender, recipient: descriptor.recipient,
+                                context: descriptor.context, now: descriptor.issuedAt)
+        if descriptor.retention != .saved {
+            guard item.isUnread, let expiry = item.temporaryExpiry,
+                  expiry <= Date(timeIntervalSince1970: Double(descriptor.expiresAt) / 1000)
+            else { throw Viewer.Failure.unavailable }
+            removeVideo(assetID: id)
+        }
+        markSeen(id, at: now)
+        guard let updated = history[id], !updated.isUnread else { throw Viewer.Failure.unavailable }
+        return (descriptor, updated)
+    }
+
     // Share the receiver's deduplication index so a redelivery cannot restore a spent view.
     mutating func spend(_ photo: StoredPhoto, at now: Date = Date()) {
         let snap = photo.snap
@@ -244,9 +365,27 @@ extension LocalState {
         removePhoto(assetID: photo.id)
     }
 
+    mutating func pruneFriendLinks(now: Int64) {
+        pruneFriendControls(now: now)
+        let owner = try? enrolled().card
+        // A clock correction can temporarily put issuance in the future. Recheck the
+        // entire window at use, but don't revoke a live invitation on that basis.
+        friendInvites = friendInvites?.filter { _, invite in
+            invite.issuer == owner && invite.expiresAt > now
+        }
+        pendingFriendRequests = pendingFriendRequests?.filter { _, request in
+            guard request.expiresAt > now else { return false }
+            guard let id = request.inviteID else { return request.requester == owner }
+            guard let invite = friendInvites?[id] else { return false }
+            return FriendBinding(request).matches(invite)
+        }
+        if !hasOpenFriendInvite(now: now) { friendScanCursor = nil }
+    }
+
     mutating func sweepPhotos(at now: Date) -> Date? {
         let milliseconds = Int64(now.timeIntervalSince1970 * 1000)
-        var next: Date?
+        pruneFriendLinks(now: milliseconds)
+        var next = sweepVideoTransfers(at: milliseconds)
         // The sender may remain offline throughout the entire delivery window.
         // Timer proposals need reconciliation even after the retry window ends.
         for send in groupOutbox.values where send.timer == nil {
@@ -263,6 +402,7 @@ extension LocalState {
             if deadline <= now {
                 history.removeValue(forKey: item.id)
                 if case .photo = item.content { removePhoto(assetID: item.id) }
+                if case .video = item.content { removeVideo(assetID: item.id) }
             } else {
                 next = min(next ?? deadline, deadline)
             }
@@ -272,7 +412,10 @@ extension LocalState {
         }
         receipts = receipts.filter { $0.value > milliseconds }
         let temporary = inbox.filter { $0.snap.retention != .saved }.map { $0.snap.expiresAt }
-        if let first = (temporary + receipts.values).min() {
+        let invites = friendInvites?.values.map(\.expiresAt) ?? []
+        let requests = pendingFriendRequests?.values.map(\.expiresAt) ?? []
+        let controls = friendOutbox.values.map(\.expiresAt) + (friendWaits?.values.map(\.expiresAt) ?? [])
+        if let first = (temporary + receipts.values + invites + requests + controls).min() {
             let deadline = Date(timeIntervalSince1970: Double(first) / 1000)
             next = min(next ?? deadline, deadline)
         }

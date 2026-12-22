@@ -46,7 +46,7 @@ struct GroupRecipients: View {
                                 VStack(alignment: .leading, spacing: 3) {
                                     Text(person.name).font(.headline)
                                     Text(person.status).font(.subheadline)
-                                        .foregroundStyle(person.verified ? Color.muted : .orange)
+                                        .foregroundStyle(person.canSend ? Color.muted : .orange)
                                 }
                             }
                         }

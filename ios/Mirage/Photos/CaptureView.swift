@@ -1,3 +1,4 @@
+import AVFoundation
 import SwiftUI
 
 extension Retention {
@@ -22,7 +23,23 @@ struct CaptureView: View {
     @Environment(Session.self) private var session
     @Environment(\.dismiss) private var dismiss
     @State private var capture: Task<Void, Never>?
+    @State private var state = VideoCaptureState()
+    @State private var owner: UUID?
+    @State private var generation: UUID?
+    @State private var started: ContinuousClock.Instant?
+    @State private var supported: Set<VideoQuality> = []
+    @State private var choosingQuality = false
+    @State private var savingQuality = false
+    @State private var silent = false
+    @State private var offerSilent = false
     let thread: ConversationID?
+
+    private var quality: VideoQuality? {
+        if let preference = session.inbox.videoQuality {
+            return supported.contains(preference) ? preference : nil
+        }
+        return VideoQuality.allCases.first(where: supported.contains)
+    }
 
     private var title: String? {
         switch thread {
@@ -34,14 +51,14 @@ struct CaptureView: View {
 
     private var camera: Camera { session.camera }
     private var live: Bool {
-        guard session.active, session.draft == nil else { return false }
+        guard session.active, session.review == nil else { return false }
         if let thread { return session.path.last == .capture(thread) }
         return session.path.isEmpty && session.page == .camera
     }
 
     var body: some View {
         Group {
-            if let thread, let draft = session.draft {
+            if let thread, let draft = session.review {
                 ReviewView(draft: draft, replyTo: thread)
             } else {
                 viewfinder
@@ -49,14 +66,36 @@ struct CaptureView: View {
         }
         .background(Color.ink.ignoresSafeArea())
         .task(id: live) {
-            if live { await camera.start() }
+            if live { await restart() }
             else { cancelCapture() }
         }
         .onDisappear { cancelCapture() }
     }
 
+    private func restart(flip: Bool = false) async {
+        cancelCapture()
+        supported = []
+        if flip { await camera.flip() } else { await camera.start() }
+        guard live, camera.state == .ready, !Task.isCancelled else { return }
+        let request = camera.generation
+        let choices = await camera.supportedVideoQualities()
+        if live, request == camera.generation, !Task.isCancelled { supported = choices }
+    }
+
     private func cancelCapture() {
+        guard let owner else { return }
         capture?.cancel()
+        if generation == camera.generation { camera.cancelVideo() }
+        clear(owner)
+    }
+
+    private func clear(_ id: UUID) {
+        guard owner == id else { return }
+        state.cancel(id)
+        if session.captureID == id { session.captureID = nil }
+        owner = nil
+        generation = nil
+        started = nil
         capture = nil
     }
 
@@ -98,25 +137,98 @@ struct CaptureView: View {
     }
 
     private var shutter: some View {
-        Button(action: takePhoto) {
-            Circle().fill(.white).padding(8)
-                .overlay(Circle().strokeBorder(Color.glow, lineWidth: 4))
-                .frame(width: 86, height: 86)
-                .overlay { if capture != nil { ProgressView().tint(.ink) } }
-                .opacity(camera.state == .ready ? 1 : 0.35)
-        }
-        .accessibilityLabel("Take photo")
-        .frame(maxWidth: .infinity)
-        .overlay(alignment: .trailing) {
-            Button("Flip camera", systemImage: "arrow.triangle.2.circlepath.camera") {
-                Task { if live { await camera.flip() } }
+        let busy = owner != nil
+        let recording = state.phase == .recording
+        return VStack(spacing: 14) {
+            if let preference = session.inbox.videoQuality, quality == nil {
+                Text("\(preference.label) is unavailable on this camera.")
+                    .font(.subheadline).multilineTextAlignment(.center)
+                    .padding(10).background(.black.opacity(0.75), in: RoundedRectangle(cornerRadius: 14))
             }
-            .accessibilityValue(camera.front ? "Front" : "Back")
-            .labelStyle(.iconOnly)
-            .buttonStyle(CircleControl())
+            if silent {
+                Group {
+                    if recording {
+                        Label("Recording without sound", systemImage: "mic.slash.fill")
+                    } else {
+                        Button("Video without sound", systemImage: "mic.slash.fill") { silent = false }
+                            .accessibilityHint("Enable the microphone for the next recording")
+                            .disabled(busy)
+                    }
+                }
+                .font(.subheadline.bold())
+                .padding(10).background(.black.opacity(0.75), in: Capsule())
+            }
+            if let started {
+                VideoElapsed(started: started)
+            } else {
+                Button { choosingQuality = true } label: {
+                    HStack(spacing: 6) {
+                        Text(quality?.label ?? "Video unavailable")
+                        Image(systemName: "chevron.down").font(.caption2.bold())
+                    }
+                    .font(.subheadline.weight(.semibold))
+                    .padding(.horizontal, 14).frame(minHeight: 44)
+                    .background(.black.opacity(0.58), in: Capsule())
+                }
+                .accessibilityLabel("Video quality")
+                .accessibilityValue(quality?.label ?? "Unavailable")
+                .disabled(busy || savingQuality)
+            }
+            ZStack {
+                CameraShutter(down: { recording ? owner : press() }, up: release, cancel: { id in
+                    if id == owner { cancelCapture() }
+                }, activate: {
+                    if let id = owner, recording { release(id) }
+                    else if let id = press() { release(id) }
+                })
+                .accessibilityLabel(recording ? "End video" : "Take photo")
+                .accessibilityHint("Hold to record a video for up to 60 seconds.")
+                .overlay { VideoRing(started: started, preparing: busy && state.phase != .pressing) }
+                .frame(width: 86, height: 86)
+                .opacity(camera.state == .ready ? 1 : 0.35)
+                HStack {
+                    Button(recording ? "Stop recording" : "Start recording",
+                           systemImage: recording ? "stop.fill" : "video.fill") {
+                        if let id = owner, recording { release(id) }
+                        else if let id = press() { hold(id) }
+                    }
+                    .disabled(!recording && (busy || quality == nil))
+                    Spacer()
+                    Button("Flip camera", systemImage: "arrow.triangle.2.circlepath.camera") {
+                        Task { if live, session.cameraIdle { await restart(flip: true) } }
+                    }
+                    .accessibilityValue(camera.front ? "Front" : "Back")
+                    .disabled(busy)
+                }
+                .labelStyle(.iconOnly).buttonStyle(CircleControl()).dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+            }
         }
-        .disabled(camera.state != .ready || capture != nil)
+        .disabled(camera.state != .ready || savingQuality)
         .padding(.horizontal, 30).padding(.bottom, 26)
+        .sheet(isPresented: $choosingQuality) {
+            VideoQualityPicker(supported: supported, selected: quality) { choice in
+                savingQuality = true
+                Task {
+                    defer { savingQuality = false }
+                    do { try await session.setVideoQuality(choice) }
+                    catch { if live { session.alert = "Couldn’t save video quality. Try again." } }
+                }
+            }
+        }
+        .alert("Microphone unavailable", isPresented: $offerSilent) {
+            Button("Record without sound") { silent = true }
+            Button("Open Settings") {
+                #if DEBUG
+                if camera.synthetic != nil { return }
+                #endif
+                UIApplication.shared.open(URL(string: UIApplication.openSettingsURLString)!)
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(camera.microphone == .authorized ?
+                "Try again or choose silent video and start recording again." :
+                "Allow microphone access in Settings or choose silent video and start recording again.")
+        }
     }
 
     private var unavailable: some View {
@@ -136,7 +248,7 @@ struct CaptureView: View {
                         UIApplication.shared.open(URL(string: UIApplication.openSettingsURLString)!)
                     }.frame(minHeight: 44)
                 } else {
-                    Button("Try again") { Task { if live { await camera.start() } } }.frame(minHeight: 44)
+                    Button("Try again") { Task { if live { await restart() } } }.frame(minHeight: 44)
                 }
             }
             .frame(maxWidth: .infinity)
@@ -145,24 +257,109 @@ struct CaptureView: View {
         .defaultScrollAnchor(.center, for: .alignment)
     }
 
-    private func takePhoto() {
-        guard live, capture == nil else { return }
+    private func press() -> UUID? {
+        guard live, session.cameraIdle, !savingQuality, camera.state == .ready else { return nil }
         if case .group(let id) = thread, session.photoReview == nil {
             guard let target = session.destination(for: id) else {
-                session.alert = "Check this group before taking a photo."
-                return
+                session.alert = "Check this group before using the camera."
+                return nil
             }
             session.photoReview = target
         }
-        let request = camera.generation
+        guard let id = state.press() else { return nil }
+        generation = camera.generation
+        session.captureID = id
+        owner = id
         capture = Task {
-            defer { if !Task.isCancelled { capture = nil } }
+            do { try await Task.sleep(for: VideoCaptureState.threshold) } catch { return }
+            hold(id)
+        }
+        return id
+    }
+
+    private func current(_ id: UUID) -> Bool {
+        live && session.captureID == id && owner == id && camera.generation == generation
+    }
+
+    private func hold(_ id: UUID) {
+        guard current(id), state.hold(id, elapsed: VideoCaptureState.threshold) else { return }
+        guard let quality else { clear(id); choosingQuality = true; return }
+        switch state.authorize(id, microphone: camera.microphone, muted: silent) {
+        case .offerMuted:
+            clear(id)
+            offerSilent = true
+        case .requestMicrophone:
+            capture = Task {
+                let granted = await camera.requestMicrophone()
+                guard current(id) else { return }
+                offerSilent = state.promptEnded(id, granted: granted) == .offerMuted
+                clear(id)
+            }
+        case .start(let audio):
+            camera.onVideoLimit = { limit(id) }
+            camera.onVideoInterruption = { failure in fail(id, failure) }
+            capture = Task {
+                guard current(id) else { return }
+                do {
+                    try await camera.beginVideo(quality: quality, audio: audio)
+                    guard current(id), state.started(id) else { return }
+                    started = .now
+                } catch { fail(id, error) }
+            }
+        default: break
+        }
+    }
+
+    private func release(_ id: UUID) {
+        guard current(id) else { return }
+        switch state.release(id) {
+        case .photo:
+            capture?.cancel()
+            takePhoto(id)
+        case .cancel: cancelCapture()
+        case .finish: finish(id)
+        default: break
+        }
+    }
+
+    private func limit(_ id: UUID) {
+        if current(id), state.limit(id) == .finish { finish(id) }
+    }
+
+    private func fail(_ id: UUID, _ error: Error) {
+        guard current(id) else { return }
+        cancelCapture()
+        if let failure = error as? VideoCaptureError, failure == .microphone { offerSilent = true }
+        else { session.alert = ((error as? VideoCaptureError) ?? .invalid).localizedDescription }
+    }
+
+    private func finish(_ id: UUID) {
+        started = nil
+        capture = Task {
+            guard current(id), let generation else { return }
+            defer { clear(id) }
+            do {
+                let draft = try await camera.endVideo()
+                guard current(id), !Task.isCancelled, state.finished(id) else { draft.discard(); return }
+                session.finishCapture(draft, generation: generation)
+            } catch { fail(id, error) }
+        }
+    }
+
+    private func takePhoto(_ id: UUID) {
+        let request = session.beginPhotoCapture()
+        capture = Task {
+            defer {
+                session.endPhotoCapture(request)
+                clear(id)
+            }
+            guard current(id) else { return }
             do {
                 let draft = try await Draft.prepare(camera.capture(), framing: camera.reviewSize)
-                guard !Task.isCancelled, live else { return }
+                guard !Task.isCancelled, current(id) else { return }
                 session.finishCapture(draft, generation: request)
             } catch {
-                if live && !Task.isCancelled { session.alert = "Couldn’t capture this photo. Try again." }
+                if current(id) && !Task.isCancelled { session.alert = "Couldn’t capture this photo. Try again." }
             }
         }
     }

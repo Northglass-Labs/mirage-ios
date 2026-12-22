@@ -24,7 +24,7 @@ extension LocalState {
 }
 
 struct Pairing: Sendable {
-    enum Failure: Error { case invalidInvite, notReady, invalidProof, identityChanged, invalidConfirmation }
+    enum Failure: Error { case invalidInvite, linkLimit, notReady, invalidProof, identityChanged, invalidConfirmation }
     let vault: Vault
     let relay: Relay
 
@@ -110,6 +110,43 @@ struct Pairing: Sendable {
         try await publish(next)
     }
 
+    func previewLink(_ url: URL, now: Int64) async throws -> FriendLink {
+        try await vault.inspect { state, _ in
+            let link = try FriendLink.parse(url, origin: relay.base, now: now)
+            _ = try state.alreadyRequested(link, now: now)
+            return link
+        }
+    }
+
+    func issueLink(now: Int64) async throws -> URL {
+        try await issueLink(now: now, label: nil)
+    }
+
+    func issueLink(now: Int64, label: String?) async throws -> URL {
+        let name = label?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard name.utf8.count <= 4_096, name.count <= 45 else { throw Failure.invalidInvite }
+        return try await vault.transaction { state in
+            let issuer = try state.enrolled().card
+            state.pruneFriendLinks(now: now)
+            guard (state.friendInvites?.count ?? 0) < 8 else { throw Failure.linkLimit }
+            let link = try FriendLink(issuer: issuer, now: now)
+            let invite = FriendInvite(id: UUID(), issuer: issuer, challengeDigest: link.challengeDigest,
+                                      issuedAt: link.issuedAt, expiresAt: link.expiresAt,
+                                      label: name.isEmpty ? nil : name)
+            if state.friendInvites == nil { state.friendInvites = [:] }
+            state.friendInvites?[invite.id] = invite
+            return try link.url(origin: relay.base)
+        }
+    }
+
+    func cancelLink(id: UUID, now: Int64) async throws {
+        try await vault.transaction { state in
+            _ = try state.enrolled()
+            state.friendInvites?[id] = nil
+            state.pruneFriendLinks(now: now)
+        }
+    }
+
     func fingerprint(for card: Card, review: GroupReview? = nil) async throws -> FingerprintView {
         try await vault.transaction { state in
             if let review, try state.review(for: card, in: review.proof.groupID) != review {
@@ -161,15 +198,7 @@ struct Pairing: Sendable {
             if let scope, try state.groupProof(for: card, in: scope.groupID) != scope {
                 throw Failure.identityChanged
             }
-            if let bundle {
-                guard bundle.owner == target.id else { throw Relay.Failure.invalidResponse }
-                guard bundle.identityKey == card.identityKey else {
-                    state.suspend(card.id)
-                    return false
-                }
-                guard bundle.oneTimeID == bundle.signed.id, bundle.oneTimeID == bundle.kyber.id,
-                      (1...16383).contains(bundle.registrationID) else { throw Relay.Failure.invalidResponse }
-            }
+            if let bundle, try !state.validateClaim(bundle, for: card) { return false }
             let engine = SignalEngine(id: account.card.id, records: state.records, pins: [card.id: card.identityKey])
             if !state.records.hasSession(with: card.id) {
                 guard let bundle else { throw Failure.identityChanged }
@@ -260,8 +289,22 @@ extension LocalState {
         guard let contact = contacts[peer] else { return }
         for item in contact.outbox where !item.isConfirmation { finish(item, peer: peer, status: .failed) }
         contacts[peer] = Contact(card: contact.card, isFriend: contact.isFriend, changed: true)
+        clearFriendControls(for: peer)
         clearGroupTrust(for: peer)
         records.forgetSession(with: peer)
+    }
+
+    /// Both pairing paths require the same authenticated owner and exact
+    /// pinned key. Commit a suspension on mismatch before reporting failure.
+    mutating func validateClaim(_ bundle: PublicBundle, for card: Card) throws -> Bool {
+        guard bundle.owner == card.id.uuidString.lowercased() else { throw Relay.Failure.invalidResponse }
+        guard bundle.identityKey == card.identityKey else {
+            suspend(card.id)
+            return false
+        }
+        guard bundle.oneTimeID == bundle.signed.id, bundle.oneTimeID == bundle.kyber.id,
+              (1...16383).contains(bundle.registrationID) else { throw Relay.Failure.invalidResponse }
+        return true
     }
 
     /// Return false (do not throw) so the caller commits the changed-key warning.

@@ -1,11 +1,57 @@
 import SwiftUI
 
+@MainActor @Observable
+final class AppLaunch {
+    private let make: @MainActor () async throws -> Session
+    private var launchLink: URL?
+    private var loading = false
+    private var recoveryRequested = false
+    private(set) var session: Session?
+    private(set) var failed = false
+
+    init(make: @escaping @MainActor () async throws -> Session = { try await Session.make() }) {
+        self.make = make
+    }
+
+    func open(_ url: URL) {
+        if let session { session.openFriendLink(url) }
+        else { launchLink = url.absoluteString.utf8.count <= 1024 ? url : nil }
+    }
+
+    func start() async {
+        guard session == nil, !loading else { return }
+        loading = true
+        defer { loading = false }
+        repeat {
+            failed = false
+            recoveryRequested = false
+            do {
+                let app = try await make()
+                session = app
+                if let launchLink {
+                    app.openFriendLink(launchLink)
+                    self.launchLink = nil
+                }
+            } catch { failed = true }
+        } while failed && recoveryRequested
+    }
+
+    func recover() async {
+        if loading { recoveryRequested = true }
+        else if failed { await start() }
+        else if let session, !session.loaded, session.alert != nil {
+            session.alert = nil
+            await session.refresh()
+        }
+    }
+}
+
 @main
 struct MirageApp: App {
     @Environment(\.scenePhase) private var phase
     @State private var privacy = PrivacyCover()
-    @State private var session: Session?
-    @State private var failed = false
+    @State private var launch = AppLaunch()
+    private var session: Session? { launch.session }
 
     var body: some Scene {
         WindowGroup {
@@ -13,30 +59,39 @@ struct MirageApp: App {
                 Color.ink.ignoresSafeArea()
                 if let session, session.loaded {
                     RootView(session: session).environment(session)
-                } else if failed || session?.alert != nil {
+                } else if launch.failed || session?.alert != nil {
                     ContentUnavailableView {
                         Label("Mirage is locked", systemImage: "lock")
                     } description: {
                         Text("Set a device passcode, unlock this iPhone and check your storage and relay configuration.")
                     } actions: {
-                        Button("Try again") {
-                            Task {
-                                if let session { await session.refresh() }
-                                else { await start() }
-                            }
-                        }
+                        Button("Try again", action: recover)
                     }
                 } else { ProgressView() }
             }
             .preferredColorScheme(.dark)
             .tint(.glow)
             .task { await start() }
+            .onOpenURL(perform: launch.open)
+            .onContinueUserActivity(NSUserActivityTypeBrowsingWeb) { activity in
+                if let url = activity.webpageURL { launch.open(url) }
+            }
             .onChange(of: phase, initial: true) {
-                if phase == .active { privacy.reveal() } else { privacy.cover() }
+                if phase == .active { recover() } else { privacy.cover() }
             }
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
-                if UIApplication.shared.applicationState == .active { privacy.reveal() }
+                if UIApplication.shared.applicationState == .active { recover() }
             }
+        }
+    }
+
+    private func recover() {
+        guard UIApplication.shared.isProtectedDataAvailable else { return }
+        privacy.reveal()
+        Task {
+            await launch.recover()
+            privacy.session = launch.session
+            if UIApplication.shared.applicationState == .active { privacy.reveal() }
         }
     }
 
@@ -45,13 +100,9 @@ struct MirageApp: App {
         if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil,
            SyntheticScenario.requested == nil { return }
         #endif
-        do {
-            failed = false
-            let app = try await Session.make()
-            privacy.session = app
-            session = app
-            if UIApplication.shared.applicationState == .active { privacy.reveal() }
-        } catch { failed = true }
+        await launch.start()
+        privacy.session = launch.session
+        if UIApplication.shared.applicationState == .active { privacy.reveal() }
     }
 }
 
@@ -74,7 +125,9 @@ private struct RootView: View {
                             switch page {
                             case .capture(let thread):
                                 CaptureView(thread: thread).toolbar(.hidden, for: .navigationBar)
-                            case .add: AddFriendView()
+                            case .add: FriendLinkView()
+                            case .inPerson: InPersonView()
+                            case .reviewLink: FriendLinkReview()
                             case .conversation(let thread): ConversationView(thread: thread)
                             case .newGroup: GroupPicker()
                             case .addMembers(let id): GroupPicker(id: id)
@@ -84,13 +137,22 @@ private struct RootView: View {
                             }
                         }
                 }
-                .disabled(session.viewer.image != nil)
-                .accessibilityHidden(session.viewer.image != nil)
-                if let image = session.viewer.image {
+                .disabled(session.viewer.isPresenting)
+                .accessibilityHidden(session.viewer.isPresenting)
+                if session.viewer.isPresenting {
                     Color.black.ignoresSafeArea()
-                    Image(image, scale: 1, label: Text("Opened snap"))
-                        .resizable().scaledToFit()
-                        .onAppear { session.viewer.didDisplay() }
+                    if let image = session.viewer.image {
+                        Image(image, scale: 1, label: Text("Opened snap"))
+                            .resizable().scaledToFit()
+                            .onAppear { session.viewer.didDisplay() }
+                    } else if let video = session.viewer.video {
+                        VideoSurface(video: video)
+                            .id(ObjectIdentifier(video))
+                            .ignoresSafeArea()
+                            .accessibilityLabel("Opened video")
+                            .task { await video.play() }
+                            .onDisappear { video.stop() }
+                    }
                     VStack {
                         HStack {
                             Spacer()
@@ -102,6 +164,7 @@ private struct RootView: View {
                 }
             }
         }
+        .task(id: session.readyFriendLinkID) { await session.reviewFriendLink() }
         .alert("Mirage", isPresented: Binding(get: { session.alert != nil }, set: { if !$0 { session.alert = nil } })) {
             Button("OK") { session.alert = nil }
         } message: { Text(session.alert ?? "") }

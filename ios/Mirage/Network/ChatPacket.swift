@@ -25,7 +25,7 @@ struct ChatPacket: Codable, Sendable {
 
     // The relay caps a fast sender's deadline at 24 hours from admission.
     static func validWindow(issuedAt: Int64, expiresAt: Int64, relayExpiry: Int64, now: Int64) -> Bool {
-        issuedAt >= 0 && issuedAt <= now + 300_000 && expiresAt > issuedAt
+        now >= 0 && issuedAt >= 0 && issuedAt - 300_000 <= now && expiresAt > issuedAt
             && expiresAt - issuedAt == Snap.lifetimeMilliseconds
             && relayExpiry > now && relayExpiry <= expiresAt && relayExpiry >= expiresAt - 300_000
     }
@@ -61,14 +61,14 @@ extension LocalState {
     @discardableResult
     mutating func queueChat(_ payload: ChatPacket.Payload, to peer: UUID, using engine: SignalEngine) throws -> UUID {
         let me = try enrolled().card
-        guard let contact = contacts[peer], contact.canConfirm else {
+        guard let contact = contacts[peer], contact.canConfirm || contact.canSend else {
             throw Pairing.Failure.notReady
         }
         let id = UUID(), now = Int64(Date().timeIntervalSince1970 * 1000)
         let chat = ChatPacket(version: 1, deliveryID: id, senderID: me.id, recipientID: peer,
                               issuedAt: now, expiresAt: now + Snap.lifetimeMilliseconds, payload: payload)
         let event = try chat.event(from: me, to: contact.card, delivery: id, relayExpiry: chat.expiresAt, now: now)
-        guard event == nil || contact.canSend else { throw Pairing.Failure.notReady }
+        guard event == nil ? contact.canConfirm : contact.canSend else { throw Pairing.Failure.notReady }
         let packet = try engine.seal(JSONEncoder().encode(chat), to: peer)
         records = try engine.records()
         contacts[peer]?.outbox.append(Outgoing(deliveryID: id, expiresAt: chat.expiresAt, packet: packet,
@@ -88,7 +88,10 @@ extension LocalState {
             return false
         }
         let engine = SignalEngine(id: me.id, records: records, pins: [peer: contact.card.identityKey])
-        let chat = try JSONDecoder().decode(ChatPacket.self, from: engine.open(packet, from: peer))
+        let bytes = try engine.open(packet, from: peer)
+        // A friend's request can arrive after its invitation was cancelled.
+        guard !FriendControl.hasPrefix(bytes) else { return false }
+        let chat = try JSONDecoder().decode(ChatPacket.self, from: bytes)
         let event = try chat.event(from: contact.card, to: me, delivery: deliveryID,
                                    relayExpiry: relayExpiry ?? chat.expiresAt, now: now)
         if let event {

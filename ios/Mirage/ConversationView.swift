@@ -47,7 +47,7 @@ struct ConversationView: View {
 
     private func direct(_ id: UUID) -> some View {
         Group {
-            if let friend = session.friend(id), !friend.verified {
+            if let friend = session.friend(id), !friend.canSend {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 18) {
                         Button(friend.state, systemImage: "exclamationmark.shield") {
@@ -126,12 +126,13 @@ private struct ThreadView: View {
                     } label: {
                         HStack(spacing: 5) {
                             Text(friend.name).font(.headline).foregroundStyle(.white).lineLimit(1)
-                            Image(systemName: "checkmark.seal.fill").font(.subheadline)
+                            Image(systemName: friend.verified ? "checkmark.seal.fill" : "info.circle")
+                                .font(.subheadline)
                         }.frame(minHeight: 44)
                     }
-                    .accessibilityLabel("Verified")
+                    .accessibilityLabel(friend.state)
                     .accessibilityValue(friend.name)
-                    .accessibilityHint("Review safety number")
+                    .accessibilityHint("Show details and review safety number")
                 case .group(let summary, _):
                     Button {
                         session.path.append(.groupDetails(summary.id))
@@ -171,13 +172,13 @@ private struct ThreadView: View {
             get: { controls.replacement != nil }, set: { if !$0 { controls.replacement = nil } }
         ), presenting: controls.replacement) { choice in
             Button("Give up replay and open", role: .destructive) {
-                session.openPhoto(choice.asset, in: target.id, replacing: choice.replay)
+                session.openSnap(choice.asset, in: target.id, replacing: choice.replay)
             }
             Button("Cancel", role: .cancel) {}
         } message: { _ in
             Text("Opening this snap replaces your unused replay. You can replay the earlier snap first.")
         }
-        .onChange(of: controls.covered || session.viewer.isOpening || session.viewer.image != nil) {
+        .onChange(of: controls.covered || session.viewer.isOpening || session.viewer.isPresenting) {
             typing = false
         }
     }
@@ -281,9 +282,9 @@ private struct ChatTimer: View {
                             Text("The previous timer couldn’t be verified. Choose a new timer to continue.")
                                 .foregroundStyle(.orange)
                         }
-                        Text("Anyone verified with every member can choose when new messages and saved photos disappear. Earlier messages keep their timers.")
+                        Text("Anyone who can message every member can choose when new messages, saved photos and saved videos disappear. Earlier messages keep their timers.")
                     } else {
-                        Text("Either of you can choose when new messages and saved photos disappear. Earlier messages keep their timers.")
+                        Text("Either of you can choose when new messages, saved photos and saved videos disappear. Earlier messages keep their timers.")
                     }
                     VStack(spacing: 0) {
                         ForEach(ChatDuration.allCases, id: \.self) { duration in
@@ -311,7 +312,7 @@ private struct ChatTimer: View {
                     VStack(alignment: .leading, spacing: 10) {
                         Label("When the timer starts", systemImage: "timer")
                             .font(.headline).foregroundStyle(.white)
-                        Text("On your phone, the countdown starts when you send. For each recipient, it starts when they first see the message or photo, or open a timed photo.")
+                        Text("On your phone, the countdown starts when you send. For each recipient, it starts when they first see the message or photo, or open a timed photo or video.")
                         Text("No deletion keeps each copy until it’s removed on that phone. View-once and replay snaps keep their own rules.")
                     }
                     .font(.subheadline).foregroundStyle(Color.muted).lineSpacing(2)

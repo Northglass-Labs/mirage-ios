@@ -187,9 +187,18 @@ struct GroupTimerPacket: Codable, Sendable {
 extension Envelope {
     // The digest binds the original expiry even when admission capped the inbox deadline.
     func digest(sender: UUID) throws -> Data {
-        let fields: [Any] = [sender.relayID, recipient, group?.expiresAt ?? expiresAt, kind,
+        var fields: [Any] = [sender.relayID, recipient, group?.expiresAt ?? expiresAt, kind,
                              packet.base64EncodedString(), (attachmentID as Any?) ?? NSNull(),
                              (ciphertext?.base64EncodedString() as Any?) ?? NSNull()]
+        if let videoManifest {
+            try videoManifest.validate()
+            guard attachmentID == videoManifest.attachmentID.relayID, ciphertext == nil
+            else { throw Relay.Failure.invalidResponse }
+            let parts: [[Any]] = videoManifest.parts.map { [$0.index, $0.size, $0.digest.base64EncodedString()] }
+            let tuple: [Any] = [1, videoManifest.attachmentID.relayID, parts]
+            let json = try JSONSerialization.data(withJSONObject: tuple, options: .withoutEscapingSlashes)
+            fields.append(Data(SHA256.hash(data: json)).base64EncodedString())
+        }
         let bytes = try JSONSerialization.data(withJSONObject: fields, options: .withoutEscapingSlashes)
         return Data(SHA256.hash(data: bytes))
     }

@@ -13,12 +13,12 @@ struct GroupPicker: View {
     private var options: [Friend] {
         let current = Set(group?.members.map(\.id) ?? [])
         return session.inbox.friends.filter { !current.contains($0.id) }.sorted {
-            if $0.verified != $1.verified { return $0.verified }
+            if $0.canSend != $1.canSend { return $0.canSend }
             return $0.groupName.localizedStandardCompare($1.groupName) == .orderedAscending
         }
     }
 
-    private var chosen: [Friend] { options.filter { selection.contains($0.card) && $0.verified } }
+    private var chosen: [Friend] { options.filter { selection.contains($0.card) && $0.canSend } }
     private var people: [String] { (group?.members.map(\.name) ?? ["You"]) + chosen.map(\.groupName) }
     private var atLimit: Bool { people.count >= (session.inbox.groupCapacity ?? 0) }
     private var ready: Bool {
@@ -63,7 +63,7 @@ struct GroupPicker: View {
                     if !chosen.isEmpty || group != nil {
                         Text(people.formatted(.list(type: .and))).fixedSize(horizontal: false, vertical: true)
                     }
-                    Text(id == nil ? "Choose at least two verified friends. Everyone will see the group name."
+                    Text(id == nil ? "Choose at least two friends. Everyone will see the group name."
                                     : "New members will only see future messages and photos.")
                         .font(.subheadline).foregroundStyle(Color.muted)
                 }
@@ -81,12 +81,10 @@ struct GroupPicker: View {
                                 Initials(name: friend.name)
                                 VStack(alignment: .leading, spacing: 4) {
                                     Text(friend.groupName).font(.headline)
-                                    if !friend.verified {
-                                        Text(friend.state).font(.subheadline).foregroundStyle(Color.muted)
-                                    }
+                                    Text(friend.state).font(.subheadline).foregroundStyle(Color.muted)
                                 }
                                 Spacer()
-                                Image(systemName: !friend.verified ? "lock" : selected ? "checkmark.circle.fill" : "circle")
+                                Image(systemName: !friend.canSend ? "lock" : selected ? "checkmark.circle.fill" : "circle")
                                     .font(.title2).foregroundStyle(selected ? Color.glow : Color.muted)
                                     .contentTransition(.identity)
                             }
@@ -95,16 +93,16 @@ struct GroupPicker: View {
                         .buttonStyle(SelectionStyle())
                         .accessibilityLabel(friend.groupName).accessibilityValue(friend.state)
                         .accessibilityAddTraits(selected ? .isSelected : [])
-                        .disabled(!friend.verified || (atLimit && !selected))
+                        .disabled(!friend.canSend || (atLimit && !selected))
                     }
                     if options.isEmpty {
-                        Text("Add and verify a friend from Chats first.").foregroundStyle(Color.muted)
+                        Text("Connect with a friend from Chats first.").foregroundStyle(Color.muted)
                     }
                 }
             }
             .padding(22)
             .disabled(submitting)
-            .onChange(of: options.filter(\.verified).map(\.card)) { _, available in
+            .onChange(of: options.filter(\.canSend).map(\.card)) { _, available in
                 selection.formIntersection(available)
             }
         }
@@ -121,7 +119,7 @@ struct GroupPicker: View {
         .onAppear { session.sync() }
     }
 
-    // Unverified contacts are unavailable, but the reason must still be legible.
+    // Unavailable contacts stay visible, but the reason must still be legible.
     private struct SelectionStyle: ButtonStyle {
         @Environment(\.isEnabled) private var enabled
 

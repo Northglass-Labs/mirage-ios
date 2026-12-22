@@ -1,0 +1,173 @@
+@preconcurrency import AVFoundation
+import SwiftUI
+
+/// A single presentation. Never reuse an item, layer or loader for a replay.
+@MainActor
+final class VideoPlayer {
+    let layer = AVPlayerLayer()
+    let loader: VideoResourceLoader
+    private nonisolated let output: AVPlayer
+    private var asset: AVURLAsset?
+    private let metadata: VideoMetadata
+    private let playback: VideoPlayback
+    private let authorized: () -> Bool
+    private let finished: (VideoPlayer, Bool) -> Void
+    private var started = false
+    private var status: NSKeyValueObservation?
+    private var observers: [NSObjectProtocol] = []
+
+    // allowsExternalPlayback governs video. Check the separate audio route too.
+    nonisolated static var usesAirPlay: Bool {
+        AVAudioSession.sharedInstance().currentRoute.outputs.contains { $0.portType == .airPlay }
+    }
+
+    init(video: SealedVideo, root: URL, metadata: VideoMetadata, playback: VideoPlayback,
+         read: @escaping VideoResourceLoader.Read, authorized: @escaping () -> Bool,
+         finished: @escaping (VideoPlayer, Bool) -> Void) throws {
+        self.metadata = metadata
+        self.playback = playback
+        self.authorized = authorized
+        self.finished = finished
+        output = AVPlayer()
+        loader = try VideoResourceLoader(video: video, root: root, read: read, authorized: authorized)
+        layer.videoGravity = .resizeAspect
+    }
+
+    // Only the mounted full-screen view starts playback.
+    func play() async {
+        guard !started, authorized() else { return }
+        started = true
+        let asset = loader.makeAsset()
+        self.asset = asset
+        do {
+            try await validate(asset)
+            try Task.checkCancellation()
+            guard self.asset === asset, authorized(), !Self.usesAirPlay else { throw CancellationError() }
+            let item = AVPlayerItem(asset: asset)
+            output.allowsExternalPlayback = false
+            output.audiovisualBackgroundPlaybackPolicy = .pauses
+            output.actionAtItemEnd = .pause
+            watch(item)
+            output.replaceCurrentItem(with: item)
+            layer.player = output
+            resume()
+        } catch {
+            if self.asset === asset { finished(self, true) }
+        }
+    }
+
+    private func validate(_ asset: AVURLAsset) async throws {
+        let (playable, protected, length, tracks) = try await asset.load(.isPlayable, .hasProtectedContent, .duration, .tracks)
+        try VideoDraft.checkBounds(bytes: Int(loader.total), duration: length)
+        guard playable, !protected, Int((length.seconds * 1000).rounded()) == metadata.durationMS,
+              tracks.count == (metadata.hasAudio ? 2 : 1),
+              let video = tracks.first(where: { $0.mediaType == .video }) else { throw Viewer.Failure.unavailable }
+        let (formats, rate, time, matrix) = try await video.load(
+            .formatDescriptions, .nominalFrameRate, .timeRange, .preferredTransform
+        )
+        let quality = metadata.quality
+        let size = CGSize(width: quality.width, height: quality.height)
+        let frame = CGRect(origin: .zero, size: size).applying(matrix)
+        let portrait = CGSize(width: size.height, height: size.width)
+        guard formats.count == 1, let format = formats.first, format.mediaSubType == .hevc,
+              format.dimensions.width == quality.width, format.dimensions.height == quality.height,
+              CMFormatDescriptionGetExtension(format, extensionKey: kCMFormatDescriptionExtension_TransferFunction)
+                as? String == AVVideoTransferFunction_ITU_R_709_2,
+              abs(rate - Float(quality.fps)) < 0.1, time.start == .zero,
+              abs((time.duration - length).seconds) < 0.002,
+              frame.origin == .zero, frame.size == size || frame.size == portrait,
+              abs(matrix.a * matrix.d - matrix.b * matrix.c) == 1 else { throw Viewer.Failure.unavailable }
+        if metadata.hasAudio {
+            guard let audio = tracks.first(where: { $0.mediaType == .audio }) else { throw Viewer.Failure.unavailable }
+            let (descriptions, timing) = try await audio.load(.formatDescriptions, .timeRange)
+            guard descriptions.count == 1, let format = descriptions.first,
+                  format.mediaSubType.rawValue == kAudioFormatMPEG4AAC,
+                  let stream = CMAudioFormatDescriptionGetStreamBasicDescription(format)?.pointee,
+                  stream.mChannelsPerFrame == 1, stream.mSampleRate == Double(VideoAudioTiming.sampleRate),
+                  timing.duration > .zero, timing.start >= .zero, timing.start <= VideoAudioTiming.startup,
+                  abs((timing.end - length).seconds) <= VideoAudioTiming.packet.seconds
+            else { throw Viewer.Failure.unavailable }
+        }
+    }
+
+    private func watch(_ item: AVPlayerItem) {
+        status = item.observe(\.status) { [weak self] item, _ in
+            if item.status == .failed { Task { @MainActor in self?.ended(failed: true) } }
+        }
+        for name in [AVPlayerItem.didPlayToEndTimeNotification, AVPlayerItem.failedToPlayToEndTimeNotification,
+                     AVPlayerItem.playbackStalledNotification] {
+            let token = NotificationCenter.default.addObserver(forName: name, object: item, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.ended(failed: name != AVPlayerItem.didPlayToEndTimeNotification) }
+            }
+            observers.append(token)
+        }
+    }
+
+    private func ended(failed: Bool) {
+        guard let player = layer.player else { return }
+        guard !failed, playback == .loop, authorized() else {
+            finished(self, failed)
+            return
+        }
+        player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] complete in
+            Task { @MainActor in
+                guard let self, self.layer.player != nil else { return }
+                guard complete, self.authorized(), !Self.usesAirPlay else { self.finished(self, true); return }
+                self.resume()
+            }
+        }
+    }
+
+    // Muting is permanent for this presentation. A racing play or seek
+    // completion cannot unmute the player or leave it running after revocation.
+    private func resume() {
+        guard !output.isMuted, authorized() else { return }
+        output.play()
+        if output.isMuted || !authorized() { silence() }
+    }
+
+    // These AVPlayer operations are nonisolated. Never wait for the main
+    // actor, touch the layer, or hold a lock while calling AVFoundation.
+    nonisolated func silence() {
+        output.isMuted = true
+        output.pause()
+    }
+
+    func stop() {
+        silence()
+        started = true
+        layer.player = nil
+        layer.removeFromSuperlayer()
+        status = nil
+        observers.forEach(NotificationCenter.default.removeObserver)
+        observers.removeAll()
+        output.currentItem?.cancelPendingSeeks()
+        output.replaceCurrentItem(with: nil)
+        loader.cancel()
+        asset?.cancelLoading()
+        asset?.resourceLoader.setDelegate(nil, queue: nil)
+        asset = nil
+    }
+}
+
+struct VideoSurface: UIViewRepresentable {
+    let video: VideoPlayer
+
+    final class Surface: UIView {
+        weak var videoLayer: AVPlayerLayer?
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            videoLayer?.frame = bounds
+        }
+    }
+
+    func makeUIView(context: Context) -> Surface {
+        let surface = Surface()
+        surface.videoLayer = video.layer
+        surface.layer.addSublayer(video.layer)
+        return surface
+    }
+
+    func updateUIView(_ view: Surface, context: Context) {}
+}

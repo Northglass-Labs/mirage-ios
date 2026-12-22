@@ -57,9 +57,10 @@ struct GroupPacket: Codable, Sendable {
 extension LocalState {
     mutating func recordGroup(_ content: ChatItem.Content, context: GroupMessageContext, id: UUID,
                               issuedAt: Int64, policy: ChatPolicy?, photo: Snap? = nil,
-                              progress: GroupProgress? = nil, verifiedSender: Contact? = nil) {
+                              progress: GroupProgress? = nil, verifiedSender: Contact? = nil,
+                              temporaryExpiry: Date? = nil) {
         let outgoing = context.sender == context.owner
-        var expiry: Date?
+        var expiry = temporaryExpiry
         if let photo {
             attachmentIDs.insert(id)
             if !outgoing || photo.retention == .saved { inbox.append(StoredPhoto(snap: photo, assetID: id)) }
@@ -80,20 +81,9 @@ extension LocalState {
         if receipt.verificationPeer != nil {
             return try acceptVerification(receipt, envelope: envelope, now: now) ? .acknowledge : .skip
         }
-        guard receipt.sender.id != me.id, receipt.recipient.id == me.id,
-              envelope.sender == peer.relayID, envelope.recipient == me.id.relayID,
-              envelope.deliveryID == receipt.deliveryID.relayID,
-              receipt.expectedPolicy?.valid != false,
-              try envelope.digest(sender: peer) == receipt.digest else { throw Relay.Failure.invalidResponse }
-
-        guard let contact = contacts[peer], let context = group.authorize(receipt, me: me, contact: contact, now: now)
+        guard let context = try group.authorize(envelope, receipt: receipt, me: me, contact: contacts[peer], now: now),
+              let contact = contacts[peer]
         else { return .deferContent }
-        // Active devices can still fetch a newer setting. After removal the
-        // snapshot is unavailable. For an authorized historical copy, validate
-        // its embedded policy against the admission below without promoting it.
-        if group.active, let stamp = receipt.expectedPolicy, stamp > PolicyStamp(group.roster.policy) {
-            return .deferContent
-        }
         let packet = Packet(kind: envelope.kind, bytes: envelope.packet)
         guard try checkIdentity(packet, from: peer) else { return .skip }
         let engine = SignalEngine(id: me.id, records: records, pins: [peer: context.sender.card.identityKey])
@@ -118,9 +108,19 @@ extension LocalState {
     }
 }
 
-private extension GroupState {
-    func authorize(_ receipt: GroupReceipt, me: Card, contact: Contact, now: Int64) -> GroupMessageContext? {
-        guard let proof = receipt.proof(from: contact.card, to: me) else { return nil }
+extension GroupState {
+    func authorize(_ envelope: Envelope, receipt: GroupReceipt, me: Card,
+                   contact: Contact?, now: Int64) throws -> GroupMessageContext? {
+        let peer = receipt.sender.id
+        guard receipt.verificationPeer == nil, peer != me.id, receipt.recipient.id == me.id,
+              envelope.sender == peer.relayID, envelope.recipient == me.id.relayID,
+              envelope.deliveryID == receipt.deliveryID.relayID,
+              receipt.expectedPolicy?.valid != false,
+              try envelope.digest(sender: peer) == receipt.digest else { throw Relay.Failure.invalidResponse }
+        // Only active devices can still fetch a newer setting. Historical copies
+        // validate the embedded policy against the admission without promoting it.
+        if active, let stamp = receipt.expectedPolicy, stamp > PolicyStamp(roster.policy) { return nil }
+        guard let contact, let proof = receipt.proof(from: contact.card, to: me) else { return nil }
         let context = GroupMessageContext(groupID: proof.groupID, revision: receipt.revision,
                                           messageID: receipt.messageID, sender: proof.sender, owner: proof.recipient)
         if active, context.matches(roster) {

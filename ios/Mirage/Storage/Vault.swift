@@ -3,7 +3,7 @@ import Foundation
 import Synchronization
 
 /// A presentation may be in transit to the main actor when trust changes.
-/// Revocation is synchronous. The notification releases already displayed media.
+/// Notify on the revoking thread so buffered audio is silent before publication.
 final class ViewingAccess: Sendable {
     static let revoked = Notification.Name("Mirage.ViewingAccess.revoked")
     private let valid = Mutex(true)
@@ -11,9 +11,7 @@ final class ViewingAccess: Sendable {
 
     fileprivate func revoke() {
         valid.withLock { $0 = false }
-        Task { @MainActor in
-            NotificationCenter.default.post(name: Self.revoked, object: nil)
-        }
+        NotificationCenter.default.post(name: Self.revoked, object: self)
     }
 }
 
@@ -22,6 +20,14 @@ final class ViewingAccess: Sendable {
 actor Vault {
     typealias FileWriter = @Sendable (Data, URL, Data.WritingOptions) throws -> Void
     private let store: Store
+    /// Keep photo-only vaults unchanged until a caller first needs video storage.
+    nonisolated var videoFiles: VideoFiles {
+        get throws {
+            let files = store.videoFiles
+            try files.prepare()
+            return files
+        }
+    }
     private var access: [ConversationID: ViewingAccess] = [:]
 
     func viewingAccess(for peer: UUID) -> ViewingAccess {
@@ -36,11 +42,13 @@ actor Vault {
     }
 
     init(namespace: UUID? = nil,
+         videoCapacity: @escaping VideoFiles.Capacity = VideoFiles.capacity,
          writeFile: @escaping FileWriter = { try $0.write(to: $1, options: $2) },
          replace: @escaping @Sendable (URL, URL) throws -> Void = Store.replace) throws {
         let name = namespace?.uuidString ?? "Mirage"
         store = Store(directory: URL.applicationSupportDirectory.appending(path: name),
-                      deviceKey: DeviceKey(account: name), writeFile: writeFile, replaceSnapshot: replace)
+                      deviceKey: DeviceKey(account: name), videoCapacity: videoCapacity,
+                      writeFile: writeFile, replaceSnapshot: replace)
         try store.recover()
     }
 
@@ -53,19 +61,89 @@ actor Vault {
     }
 
     func transaction<T: Sendable>(_ body: @Sendable (inout LocalState, isolated Vault) throws -> T) throws -> T {
+        try transact(publishing: nil) { state, vault in (try body(&state, vault), nil) }
+    }
+
+    /// Take ownership of a newly sealed outgoing asset, even if opening the vault fails.
+    func transaction<T: Sendable>(publishingVideo video: SealedVideo,
+                                  _ body: @Sendable (inout LocalState) throws -> T) throws -> T {
+        try transact(publishing: video.assetID) { state, _ in (try body(&state), video) }
+    }
+
+    /// Receive obtains the key from Signal inside this transaction. Keep the
+    /// resumable download on failure, even if its snapshot cannot be read.
+    func transaction<T: Sendable>(promotingDownload id: UUID,
+                                  _ body: @Sendable (inout LocalState) throws -> (T, SealedVideo)) throws -> T {
+        try transact(publishing: id, fromDownload: true) { state, _ in try body(&state) }
+    }
+
+    private func transact<T: Sendable>(publishing id: UUID?, fromDownload: Bool = false,
+        _ body: @Sendable (inout LocalState, isolated Vault) throws -> (T, SealedVideo?)) throws -> T {
+        let videoFiles = store.videoFiles
+        var rollbackID = id
+        var published = false
+        defer {
+            if let id = rollbackID {
+                let staged = videoFiles.staging.appending(path: id.uuidString)
+                let final = videoFiles.committed.appending(path: id.uuidString)
+                if !fromDownload {
+                    try? FileManager.default.removeItem(at: published ? final : staged)
+                } else if published {
+                    try? FileManager.default.moveItem(at: final, to: staged)
+                }
+            }
+        }
         let key = try store.key()
         var state = try store.load(key)
         let previous = state
-        let result = try body(&state, self)
+        if let id {
+            let registered = previous.videoDownloads[id] != nil
+            guard registered == fromDownload else {
+                // This caller does not own the staged files.
+                rollbackID = nil
+                throw VideoParts.Failure.invalidPart
+            }
+        }
+        let (result, video) = try body(&state, self)
+        // Only authenticated publication can introduce a committed asset.
+        for (asset, manifest) in state.videoAssets where previous.videoAssets[asset] != manifest {
+            throw VideoParts.Failure.invalidPart
+        }
+        for (asset, manifest) in state.videoDownloads {
+            guard previous.videoAssets[asset] == nil else { throw VideoParts.Failure.invalidPart }
+            if let old = previous.videoDownloads[asset] {
+                guard old == manifest else { throw VideoParts.Failure.invalidPart }
+            } else {
+                try manifest.validate()
+            }
+        }
+        if let id, let video {
+            guard video.assetID == id, previous.videoAssets[id] == nil,
+                  previous.videoDownloads[id].map({ $0 == video.manifest }) ?? true
+            else { throw VideoParts.Failure.invalidPart }
+            state.videoDownloads[id] = nil
+            state.videoAssets[id] = video.manifest
+        }
         state.renewViewingGrants(after: previous)
         // Close access before publication, even if the subsequent disk write fails.
         for (thread, token) in access where !state.preservesViewing(thread, from: previous) {
             token.revoke()
             access.removeValue(forKey: thread)
         }
-        try store.commit(state, key: key)
+        if let video {
+            try videoFiles.publish(video)
+            published = true
+        }
+        try store.commit(state, key: key, checkingSpace: published)
+        rollbackID = nil
         for id in previous.attachmentIDs.subtracting(state.attachmentIDs) {
             try? FileManager.default.removeItem(at: store.asset(id))
+        }
+        for id in previous.videoAssets.keys where state.videoAssets[id] == nil {
+            try? FileManager.default.removeItem(at: videoFiles.committed.appending(path: id.uuidString))
+        }
+        for id in previous.videoDownloads.keys where state.videoDownloads[id] == nil {
+            try? FileManager.default.removeItem(at: videoFiles.staging.appending(path: id.uuidString))
         }
         return result
     }
@@ -131,10 +209,14 @@ private extension LocalState {
 private struct Store: Sendable {
     let directory: URL
     let deviceKey: DeviceKey
+    let videoCapacity: VideoFiles.Capacity
     let writeFile: Vault.FileWriter
     let replaceSnapshot: @Sendable (URL, URL) throws -> Void
 
     private var snapshot: URL { directory.appending(path: "snapshot") }
+    var videoFiles: VideoFiles {
+        VideoFiles(root: directory.appending(path: "videos"), availableCapacity: videoCapacity)
+    }
 
     func asset(_ id: UUID) -> URL { directory.appending(path: id.uuidString) }
 
@@ -146,7 +228,7 @@ private struct Store: Sendable {
     private func createOrResume() throws {
         let files = FileManager.default
         let staging = directory.appendingPathExtension("creating")
-        let initial = Store(directory: staging, deviceKey: deviceKey, writeFile: writeFile,
+        let initial = Store(directory: staging, deviceKey: deviceKey, videoCapacity: videoCapacity, writeFile: writeFile,
                             replaceSnapshot: replaceSnapshot)
         // Publish in order: encrypted snapshot, Keychain item, directory rename.
         // Once a key exists, require its matching snapshot. Never replace either.
@@ -155,9 +237,7 @@ private struct Store: Sendable {
         } else {
             if files.fileExists(atPath: staging.path) { try files.removeItem(at: staging) }
             try files.createDirectory(at: staging.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try files.createDirectory(at: staging, withIntermediateDirectories: false,
-                                      attributes: [.protectionKey: FileProtectionType.complete])
-            try protect(staging)
+            try ProtectedFiles.create(staging)
             let key = SymmetricKey(size: .bits256)
             try initial.commit(LocalState(), key: key)
             try deviceKey.create(key)
@@ -169,8 +249,12 @@ private struct Store: Sendable {
         let files = FileManager.default
         if !files.fileExists(atPath: directory.path) { try createOrResume() }
 
+        let hasVideos = files.fileExists(atPath: videoFiles.root.path)
+        if hasVideos { try videoFiles.prepare(sweepingScratch: true) }
         let state = try load(key())
-        let retained = Set(state.attachmentIDs.map(\.uuidString)).union([snapshot.lastPathComponent])
+        if hasVideos { try videoFiles.recover(state) }
+        let retained = Set(state.attachmentIDs.map(\.uuidString))
+            .union([snapshot.lastPathComponent, videoFiles.root.lastPathComponent])
         for file in try files.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
             where !retained.contains(file.lastPathComponent) {
             try files.removeItem(at: file)
@@ -183,7 +267,7 @@ private struct Store: Sendable {
         return try PropertyListDecoder().decode(LocalState.self, from: bytes)
     }
 
-    func commit(_ state: LocalState, key: SymmetricKey) throws {
+    func commit(_ state: LocalState, key: SymmetricKey, checkingSpace: Bool = false) throws {
         for id in state.attachmentIDs {
             guard FileManager.default.isReadableFile(atPath: asset(id).path) else {
                 throw CocoaError(.fileReadNoSuchFile)
@@ -193,26 +277,12 @@ private struct Store: Sendable {
         guard let combined = try AES.GCM.seal(bytes, using: key).combined else {
             throw CocoaError(.fileWriteUnknown)
         }
+        if checkingSpace { try videoFiles.requireSpace(combined.count) }
         try write(combined) { try replaceSnapshot($0, snapshot) }
     }
 
-    private func protect(_ url: URL) throws {
-        var target = url
-        var values = URLResourceValues()
-        values.isExcludedFromBackup = true
-        try FileManager.default.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: url.path)
-        try target.setResourceValues(values)
-    }
-
     func write(_ data: Data, publish: (URL) throws -> Void) throws {
-        let temporary = directory.appending(path: ".pending-" + UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: temporary) }
-        try writeFile(data, temporary, [.withoutOverwriting, .completeFileProtection])
-        try protect(temporary)
-        let file = try FileHandle(forWritingTo: temporary)
-        try file.synchronize()
-        try file.close()
-        try publish(temporary)
+        try ProtectedFiles.write(data, in: directory, using: writeFile, publish: publish)
     }
 
     // Same directory, same volume. Publish the prepared inode with its own protection metadata.

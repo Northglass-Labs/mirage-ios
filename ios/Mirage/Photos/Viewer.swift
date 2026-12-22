@@ -1,4 +1,6 @@
+import AVFoundation
 import Observation
+import Synchronization
 import UIKit
 
 private struct Presentation: Sendable {
@@ -9,6 +11,56 @@ private struct Presentation: Sendable {
     let deadline: Date?
     let temporaryExpiry: Date?
     let replay: SealedPhoto?
+}
+
+// The spend transaction unlinks the committed ciphertext. Retain protected
+// links only for this opening and its optional replay. A failed transaction
+// releases them too, and normal vault recovery sweeps scratch after a crash.
+private final class VideoGrant: Sendable {
+    let access: ViewingAccess
+    let audioGeneration: UUID
+    let item: ChatItem
+    let video: SealedVideo
+    let root: URL
+    let metadata: VideoMetadata
+    let playback: VideoPlayback
+    private let temporary: URL?
+
+    init(access: ViewingAccess, audioGeneration: UUID, item: ChatItem, descriptor: VideoDescriptor, files: VideoFiles) throws {
+        self.access = access
+        self.audioGeneration = audioGeneration
+        self.item = item
+        video = SealedVideo(manifest: descriptor.manifest, key: descriptor.key, assetID: item.id)
+        metadata = VideoMetadata(quality: descriptor.quality, durationMS: descriptor.durationMS, hasAudio: descriptor.hasAudio)
+        playback = descriptor.playback
+        if descriptor.retention == .saved {
+            root = files.committed
+            temporary = nil
+            return
+        }
+        root = files.scratch
+        let source = files.committed.appending(path: item.id.uuidString)
+        let target = root.appending(path: item.id.uuidString)
+        try ProtectedFiles.requireDirectory(source)
+        try ProtectedFiles.create(target)
+        do {
+            for index in descriptor.manifest.parts.indices {
+                try Task.checkCancellation()
+                let name = "\(index).part"
+                let part = source.appending(path: name)
+                guard try FileManager.default.attributesOfItem(atPath: part.path)[.type] as? FileAttributeType == .typeRegular,
+                      link(part.path, target.appending(path: name).path) == 0 else { throw Viewer.Failure.unavailable }
+            }
+            temporary = target
+        } catch {
+            try? FileManager.default.removeItem(at: target)
+            throw error
+        }
+    }
+
+    deinit {
+        if let temporary { try? FileManager.default.removeItem(at: temporary) }
+    }
 }
 
 private extension LocalState {
@@ -75,26 +127,49 @@ final class Viewer: NSObject {
     private let vault: Vault
     private let wall: () -> Date
     private let monotonic: () -> ContinuousClock.Instant
+    private let readVideo: VideoResourceLoader.Read
     private var active = true
     private(set) var generation = UUID()
     private var conversation: VerifiedThread?
     private var current: (id: UUID, access: ViewingAccess, image: CGImage, deadline: Date?)?
     private var seconds: Int?
     private var endsAt: ContinuousClock.Instant?
-    private var pending: (id: UUID, access: ViewingAccess, sealed: SealedPhoto, expiry: Date, seconds: Int?)?
+    private enum Replay {
+        case photo(SealedPhoto, Int?)
+        case video(VideoGrant)
+    }
+    private var pending: (id: UUID, access: ViewingAccess, expiry: Date, media: Replay)?
+    private var playing: (grant: VideoGrant, player: VideoPlayer)?
+    // A route change or vault revocation can arrive while the main actor is
+    // busy. Publish only the active output and token to those callbacks.
+    private struct AudioState: Sendable {
+        var generation = UUID()
+        var active: (access: ViewingAccess, player: VideoPlayer)?
+    }
+    private nonisolated let audio = Mutex(AudioState())
+    private var audioGeneration: UUID { audio.withLock { $0.generation } }
     @ObservationIgnored private var timer: Task<Void, Never>?
     @ObservationIgnored private var cleanup: Task<Void, Never>?
     @ObservationIgnored private var nextSweep: Date?
     @ObservationIgnored var refreshSession: (() async -> Void)?
+    @ObservationIgnored var playbackFailed: (() -> Void)?
 
     var image: CGImage? {
         guard let current, current.access.isValid, current.deadline.map({ wall() < $0 }) ?? true else { return nil }
         return current.image
     }
+    var video: VideoPlayer? {
+        guard active, let playing, playing.grant.access.isValid, playing.grant.access === conversation?.access,
+              playing.grant.audioGeneration == audioGeneration, playing.grant.item.available(at: wall()) else { return nil }
+        return playing.player
+    }
+    var isPresenting: Bool { image != nil || video != nil }
     private var opening: (id: UUID, request: UUID)?
     var isOpening: Bool { opening != nil }
     var replayID: UUID? {
-        guard current == nil, !isOpening, let pending, pending.access.isValid, wall() < pending.expiry else { return nil }
+        guard current == nil, playing == nil, !isOpening, let pending,
+              pending.access.isValid, wall() < pending.expiry else { return nil }
+        if case .video(let grant) = pending.media, grant.audioGeneration != audioGeneration { return nil }
         return pending.id
     }
 
@@ -103,24 +178,69 @@ final class Viewer: NSObject {
         refresh()
     }
 
-    init(vault: Vault, wall: @escaping () -> Date, monotonic: @escaping () -> ContinuousClock.Instant) {
+    init(vault: Vault, wall: @escaping () -> Date, monotonic: @escaping () -> ContinuousClock.Instant,
+         readVideo: @escaping VideoResourceLoader.Read = VideoParts.read) {
         self.vault = vault
         self.wall = wall
         self.monotonic = monotonic
+        self.readVideo = readVideo
         super.init()
         NotificationCenter.default.addObserver(self, selector: #selector(revoked), name: ViewingAccess.revoked, object: nil)
+        for name in [AVAudioSession.interruptionNotification, AVAudioSession.mediaServicesWereLostNotification,
+                     AVAudioSession.routeChangeNotification] {
+            NotificationCenter.default.addObserver(self, selector: #selector(audioEvent), name: name, object: nil)
+        }
         for name in [UIApplication.willResignActiveNotification, UIApplication.protectedDataWillBecomeUnavailableNotification] {
             NotificationCenter.default.addObserver(self, selector: #selector(interrupted), name: name, object: nil)
         }
     }
 
-    @objc private func revoked() {
+    deinit {
+        // A mounted surface can outlive its owner during SwiftUI teardown.
+        if let player = _playing?.player {
+            player.silence()
+            if Thread.isMainThread { MainActor.assumeIsolated { player.stop() } }
+            else { Task { @MainActor in player.stop() } }
+        }
+        cleanup?.cancel()
+        timer?.cancel()
+    }
+
+    @objc nonisolated private func revoked(_ note: Notification) {
+        guard let access = note.object as? ViewingAccess else { return }
+        let active = audio.withLock { $0.active }
+        if active?.access === access { active?.player.silence() }
+        Task { @MainActor [weak self] in self?.clearRevoked() }
+    }
+
+    private func clearRevoked() {
         if conversation?.access.isValid == false { leaveConversation() }
         if pending?.access.isValid == false { pending = nil }
         if current?.access.isValid == false { dismiss() }
     }
 
     @objc private func interrupted() { setActive(false) }
+
+    @objc nonisolated private func audioEvent(_ note: Notification) {
+        // Audio route changes can arrive on a background thread.
+        if note.name == AVAudioSession.routeChangeNotification {
+            let reason = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
+            guard reason == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue ||
+                    VideoPlayer.usesAirPlay else { return }
+        }
+        let player = audio.withLock { state in
+            state.generation = UUID()
+            return state.active?.player
+        }
+        player?.silence()
+        if Thread.isMainThread { MainActor.assumeIsolated { audioInterrupted() } }
+        else { Task { @MainActor [weak self] in self?.audioInterrupted() } }
+    }
+
+    private func audioInterrupted() {
+        if let playing, playing.grant.audioGeneration != audioGeneration { dismiss() }
+        if case .video(let grant) = pending?.media, grant.audioGeneration != audioGeneration { pending = nil }
+    }
 
     func setActive(_ active: Bool) {
         self.active = active
@@ -137,6 +257,9 @@ final class Viewer: NSObject {
         guard active else { return }
         if conversation?.access !== thread?.access { leaveConversation() }
         conversation = thread?.access.isValid == true ? thread : nil
+        if let playing, conversation?.items.contains(where: { $0.id == playing.grant.item.id }) != true { dismiss() }
+        if let pending, case .video = pending.media,
+           conversation?.items.contains(where: { $0.id == pending.id }) != true { self.pending = nil }
         schedule(deadline)
     }
 
@@ -166,7 +289,7 @@ final class Viewer: NSObject {
     }
 
     func markSeen(_ id: UUID, in thread: ConversationID) async throws -> Bool {
-        guard current == nil, !isOpening, let access = conversation?.access,
+        guard current == nil, playing == nil, !isOpening, let access = conversation?.access,
               let item = self.thread(for: thread).first(where: { $0.id == id }),
               item.isUnread, item.inline else { return false }
         let now = wall()
@@ -200,7 +323,7 @@ final class Viewer: NSObject {
     }
 
     func open(_ id: UUID, now: Date, replacing replay: UUID? = nil) async throws -> CGImage {
-        guard active, !isOpening, current == nil else { throw Failure.unavailable }
+        guard active, !isOpening, current == nil, playing == nil else { throw Failure.unavailable }
         if refreshSession != nil, conversation?.access.isValid != true { throw Failure.unavailable }
         if let conversation, !thread(for: conversation.thread).contains(where: { $0.id == id }) {
             throw Failure.unavailable
@@ -216,7 +339,7 @@ final class Viewer: NSObject {
             throw Failure.unavailable
         }
         if let sealed = view.replay, let expiry = view.temporaryExpiry {
-            pending = (id, view.access, sealed, expiry, view.seconds)
+            pending = (id, view.access, expiry, .photo(sealed, view.seconds))
         }
         let deadline = view.deadline ?? temporaryDeadline(view.temporaryExpiry)
         current = (id, view.access, view.image, deadline)
@@ -226,6 +349,63 @@ final class Viewer: NSObject {
         }
         if let deadline { schedule(min(nextSweep ?? deadline, deadline)) }
         return view.image
+    }
+
+    func openVideo(_ id: UUID, now: Date) async throws {
+        try await openVideo(id, now: now, replacing: nil)
+    }
+
+    func openVideo(_ id: UUID, now: Date, replacing replay: UUID?) async throws {
+        checkTime()
+        guard active, !isOpening, current == nil, playing == nil, let thread = conversation?.thread,
+              let access = conversation?.access, self.thread(for: thread).contains(where: { $0.id == id })
+        else { throw Failure.unavailable }
+        let allowReplay = replayID.map { $0 == replay } ?? true
+        let request = UUID(), audioID = audioGeneration
+        opening = (id, request)
+        defer { if opening?.request == request { opening = nil } }
+        let grant = try await vault.transaction { state, vault in
+            try Task.checkCancellation()
+            guard access.isValid, vault.viewingAccess(for: thread) === access else { throw Failure.unavailable }
+            let (descriptor, item) = try state.consumeVideo(id, in: thread, now: now, allowReplay: allowReplay)
+            return try VideoGrant(access: access, audioGeneration: audioID, item: item,
+                                  descriptor: descriptor, files: vault.videoFiles)
+        }
+        try Task.checkCancellation()
+        guard opening?.request == request else { throw Failure.unavailable }
+        try present(grant)
+        if case .video(.replay, _, _) = grant.item.content, let expiry = grant.item.temporaryExpiry {
+            pending = (id, access, expiry, .video(grant))
+        }
+        if let index = conversation?.items.firstIndex(where: { $0.id == id }) {
+            conversation?.items[index].seenAt = grant.item.seenAt
+        }
+    }
+
+    func replayVideo() throws {
+        checkTime()
+        guard replayID != nil, case let .video(grant) = pending?.media else { throw Failure.unavailable }
+        pending = nil
+        try present(grant)
+    }
+
+    private func present(_ grant: VideoGrant) throws {
+        guard active, grant.access === conversation?.access, grant.access.isValid, grant.audioGeneration == audioGeneration,
+              grant.item.available(at: wall()) else { throw Failure.unavailable }
+        let player = try VideoPlayer(video: grant.video, root: grant.root, metadata: grant.metadata,
+                                     playback: grant.playback, read: readVideo,
+                                     authorized: { [weak self, weak grant] in
+                                         self?.playing?.grant === grant && self?.video != nil
+                                     }) { [weak self] player, failed in
+            guard let self, playing?.player === player else { return }
+            let report = failed && video != nil
+            if failed, pending?.id == playing?.grant.item.id { pending = nil }
+            dismiss()
+            if report { playbackFailed?() }
+        }
+        audio.withLock { $0.active = (grant.access, player) }
+        playing = (grant, player)
+        schedule(nextSweep)
     }
 
     private func temporaryDeadline(_ expiry: Date?) -> Date? {
@@ -244,6 +424,9 @@ final class Viewer: NSObject {
     }
 
     func dismiss() {
+        playing?.player.stop()
+        audio.withLock { $0.active = nil }
+        playing = nil
         opening = nil
         timer?.cancel()
         endsAt = nil
@@ -253,20 +436,21 @@ final class Viewer: NSObject {
 
     func replay() throws -> CGImage {
         checkTime()
-        guard active, let id = replayID, let pending else { throw Failure.unavailable }
+        guard active, let id = replayID, let pending, case let .photo(sealed, seconds) = pending.media
+        else { throw Failure.unavailable }
         self.pending = nil
-        let decoded = try PhotoCodec.render(pending.sealed)
+        let decoded = try PhotoCodec.render(sealed)
         guard pending.access.isValid, wall() < pending.expiry else { throw Failure.unavailable }
         current = (id, pending.access, decoded, temporaryDeadline(pending.expiry))
-        seconds = pending.seconds
+        self.seconds = seconds
         return decoded
     }
 
     func leaveConversation() {
+        dismiss()
         generation = UUID()
         conversation = nil
         pending = nil
-        dismiss()
     }
 
     func deleteSaved(_ id: UUID) async throws {
@@ -276,7 +460,7 @@ final class Viewer: NSObject {
     func deleteItem(_ id: UUID, in thread: ConversationID? = nil, savedOnly: Bool = false) async throws {
         if let thread, let conversation, conversation.thread != thread { throw Failure.unavailable }
         let scope = thread ?? conversation?.thread
-        if current?.id == id || opening?.id == id { dismiss() }
+        if current?.id == id || opening?.id == id || playing?.grant.item.id == id { dismiss() }
         if let index = conversation?.items.firstIndex(where: { $0.id == id }) {
             generation = UUID()
             conversation?.items.remove(at: index)
@@ -286,6 +470,8 @@ final class Viewer: NSObject {
                   scope.map({ item.conversation == $0 }) ?? (item.group == nil) else { throw Failure.unavailable }
             if let photo = state.inbox.first(where: { $0.id == id }), photo.snap.retention == .saved {
                 state.spend(photo)
+            } else if case .video(.saved, _, _) = item.content {
+                state.removeVideo(assetID: id)
             } else if !savedOnly, case .text = item.content {
                 state.history.removeValue(forKey: id)
             } else {
@@ -298,6 +484,7 @@ final class Viewer: NSObject {
     private func checkTime() {
         if let endsAt, monotonic() >= endsAt { dismiss() }
         if let deadline = current?.deadline, wall() >= deadline { dismiss() }
+        if playing != nil, video == nil { dismiss() }
         if let pending, wall() >= pending.expiry { self.pending = nil }
     }
 
@@ -315,8 +502,8 @@ final class Viewer: NSObject {
 
     private func schedule(_ next: Date?) {
         cleanup?.cancel()
-        nextSweep = next
-        if let next { refresh(after: max(0.001, next.timeIntervalSince(wall()))) }
+        nextSweep = [next, playing?.grant.item.deadline, pending?.expiry].compactMap { $0 }.min()
+        if let nextSweep { refresh(after: max(0.001, nextSweep.timeIntervalSince(wall()))) }
     }
 
     private func refresh(after delay: TimeInterval = 0) {

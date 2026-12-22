@@ -31,9 +31,22 @@ struct ChatActivity: Sendable {
         case (.setting, _): .timer
         case (.text, .sent): .messageSent
         case (.photo, .sent): .photoSent
+        case (.video, .sent): .messageSent
         case (.text, nil): latest.isUnread ? .newMessage : .messageReceived
         case (.photo, nil): latest.isUnread ? .newSnap : .photoReceived
+        case (.video, nil): latest.isUnread ? .newSnap : .messageReceived
         }
+    }
+}
+
+extension LocalState {
+    /// Keep keys out of thread snapshots. Resolve only the authorized local copy
+    /// for the active conversation, using its own retention deadline.
+    func video(for id: UUID, in thread: ConversationID, now: Date) -> VideoDescriptor? {
+        guard let item = history[id], case .video = item.content, item.conversation == thread,
+              item.available(at: now), canView(item), let descriptor = videos[id],
+              descriptor.manifest == videoAssets[id] else { return nil }
+        return descriptor
     }
 }
 
@@ -80,7 +93,7 @@ extension ChatItem {
     var inline: Bool {
         switch content {
         case .text, .setting, .photo(.saved, nil): true
-        case .photo: false
+        case .photo, .video: false
         }
     }
 }

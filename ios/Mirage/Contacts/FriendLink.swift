@@ -1,0 +1,103 @@
+import CryptoKit
+import Foundation
+import SignalKit
+
+/// A complete link lives in memory only. The vault retains just the challenge digest.
+struct FriendLink: Sendable {
+    static let lifetime: Int64 = 86_400_000
+    let issuer: Card
+    let challenge: Data
+    let issuedAt: Int64
+    let expiresAt: Int64
+
+    var challengeDigest: Data { Data(SHA256.hash(data: challenge)) }
+
+    private init(issuer: Card, challenge: Data, issuedAt: Int64, expiresAt: Int64, now: Int64) throws {
+        guard Self.validWindow(issuedAt: issuedAt, expiresAt: expiresAt, now: now),
+              challenge.count == 32, challenge.contains(where: { $0 != 0 }),
+              SignalEngine.isValidIdentityKey(issuer.identityKey) else { throw Pairing.Failure.invalidInvite }
+        self.issuer = issuer
+        self.challenge = challenge
+        self.issuedAt = issuedAt
+        self.expiresAt = expiresAt
+    }
+
+    init(issuer: Card, now: Int64) throws {
+        let (expiresAt, overflow) = now.addingReportingOverflow(Self.lifetime)
+        guard !overflow else { throw Pairing.Failure.invalidInvite }
+        let challenge = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
+        try self.init(issuer: issuer, challenge: challenge, issuedAt: now, expiresAt: expiresAt, now: now)
+    }
+
+    static func validWindow(issuedAt: Int64, expiresAt: Int64, now: Int64) -> Bool {
+        // Allow the same five minutes of clock skew as chat, never past expiry.
+        now >= 0 && issuedAt >= 0 && issuedAt - 300_000 <= now && expiresAt > now
+            && expiresAt > issuedAt && expiresAt - issuedAt == lifetime
+    }
+
+    private static func prefix(origin: URL) throws -> String {
+        guard let host = origin.host, !host.isEmpty, !host.contains("%"), host != "unconfigured.invalid",
+              origin.absoluteString == "https://\(host)" || origin.absoluteString == "https://\(host)/" else {
+            throw Relay.Failure.invalidEndpoint
+        }
+        return "https://\(host)/add#v1."
+    }
+
+    private static func encode(_ payload: Data) -> String {
+        payload.base64EncodedString().replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+    }
+
+    func url(origin: URL) throws -> URL {
+        var payload = withUnsafeBytes(of: issuer.id.uuid) { Data($0) }
+        payload.append(issuer.identityKey)
+        payload.append(challenge)
+        withUnsafeBytes(of: issuedAt.bigEndian) { payload.append(contentsOf: $0) }
+        withUnsafeBytes(of: expiresAt.bigEndian) { payload.append(contentsOf: $0) }
+        let text = try Self.prefix(origin: origin) + Self.encode(payload)
+        guard text.utf8.count <= 1024, let url = URL(string: text) else { throw Relay.Failure.invalidEndpoint }
+        return url
+    }
+
+    static func parse(_ url: URL, origin: URL, now: Int64) throws -> FriendLink {
+        let text = url.absoluteString, prefix = try prefix(origin: origin)
+        // Match the wire spelling, before any decoding of paths, user info or fragments.
+        guard text.utf8.count <= 1024, text.hasPrefix(prefix) else { throw Pairing.Failure.invalidInvite }
+        let encoded = text.dropFirst(prefix.count)
+        let base64 = encoded.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+        // v1 = UUID (16), Signal identity (33), challenge (32), two Int64 milliseconds (16).
+        guard let bytes = Data(base64Encoded: base64 + "=="), bytes.count == 97,
+              encode(bytes) == encoded else { throw Pairing.Failure.invalidInvite }
+        let id = bytes.withUnsafeBytes { UUID(uuid: $0.loadUnaligned(as: uuid_t.self)) }
+        let key = bytes.subdata(in: 16..<49), challenge = bytes.subdata(in: 49..<81)
+        let issuedAt = bytes.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 81, as: Int64.self).bigEndian }
+        let expiresAt = bytes.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 89, as: Int64.self).bigEndian }
+        return try FriendLink(issuer: Card(id: id, identityKey: key), challenge: challenge,
+                              issuedAt: issuedAt, expiresAt: expiresAt, now: now)
+    }
+}
+
+struct FriendInvite: Codable, Sendable, Identifiable {
+    let id: UUID
+    let issuer: Card
+    let challengeDigest: Data
+    let issuedAt: Int64
+    let expiresAt: Int64
+    let label: String?
+}
+
+struct PendingFriendRequest: Codable, Sendable, Identifiable {
+    let id: UUID
+    // The issuer creates a fresh local ID for every single-use invitation.
+    // It never travels in the link. The wire request ID is chosen by the peer
+    // and must never authorize an approval or decline.
+    var reviewID: UUID? { inviteID }
+    let inviteID: UUID?
+    let issuer: Card
+    let requester: Card
+    let peerGeneration: UUID
+    let challengeDigest: Data
+    let issuedAt: Int64
+    let expiresAt: Int64
+    let name: String
+}

@@ -1,6 +1,12 @@
 import Foundation
 import SignalKit
 
+extension GroupAudience {
+    func recipients(excluding owner: UUID) -> [GroupMember] {
+        members.filter { $0.id != owner }.sorted { $0.id.relayID < $1.id.relayID }
+    }
+}
+
 extension Exchange {
     func sendGroup(_ content: GroupContent, expected: GroupAudience, access: ViewingAccess? = nil) async throws -> UUID {
         let localID = UUID(), message = UUID()
@@ -150,7 +156,7 @@ private extension LocalState {
             localPhoto = try snap(image, to: me.id, seconds: seconds, retention: retention)
         }
         guard let sender = expected.member(me.id), sender.card == me else { throw Pairing.Failure.identityChanged }
-        let peers = expected.members.filter { $0.id != me.id }.sorted { $0.id.relayID < $1.id.relayID }
+        let peers = expected.recipients(excluding: me.id)
         let pins = Dictionary(uniqueKeysWithValues: peers.map { ($0.id, $0.card.identityKey) })
         let engine = SignalEngine(id: me.id, records: records, pins: pins)
         var entries: [GroupEntry] = []

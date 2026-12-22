@@ -8,11 +8,18 @@ enum Route: String, Sendable {
     case groupAdmit = "group-admit"
     case groupSend = "group-send"
     case groupTimer = "group-timer"
+    case videoCapability = "video-capability"
+    case videoReserve = "video-reserve"
+    case videoStatus = "video-status"
+    case videoPart = "video-part"
+    case videoCommit = "video-commit"
+    case videoRead = "video-read"
+    case videoCancel = "video-cancel"
 
     var status: Int {
         switch self {
         case .enroll: 201
-        case .publish, .send, .groupSend, .ack: 204
+        case .publish, .send, .groupSend, .ack, .videoPart, .videoCancel: 204
         default: 200
         }
     }
@@ -29,7 +36,7 @@ private final class NoRedirect: NSObject, URLSessionTaskDelegate {
 struct Relay: Sendable {
     enum Failure: Error { case invalidEndpoint, unauthorized, invalidResponse, status(Int) }
     typealias Transport = @Sendable (URLRequest) async throws -> (Int, Data)
-    private let base: URL
+    let base: URL
     private let transport: Transport
     private var account: Account?
 
@@ -51,7 +58,11 @@ struct Relay: Sendable {
     }
 
     private static func limit(_ request: URLRequest) -> Int {
-        request.url?.lastPathComponent == "fetch" ? 8_388_608 : 65_536
+        switch request.url?.lastPathComponent {
+        case Route.fetch.rawValue: 8_388_608
+        case Route.videoRead.rawValue: VideoManifest.partSize
+        default: 65_536
+        }
     }
 
     private static func perform(_ request: URLRequest) async throws -> (Int, Data) {
@@ -67,7 +78,9 @@ struct Relay: Sendable {
         guard let http = response as? HTTPURLResponse, response.expectedContentLength <= maximum else {
             throw Failure.invalidResponse
         }
-        var data = Data()
+        if request.url?.lastPathComponent == Route.videoRead.rawValue, http.statusCode == 200,
+           http.mimeType != "application/octet-stream" { throw Failure.invalidResponse }
+        var data = Data(capacity: max(0, Int(response.expectedContentLength)))
         for try await byte in bytes {
             guard data.count < maximum else { throw Failure.invalidResponse }
             data.append(byte)
@@ -75,23 +88,53 @@ struct Relay: Sendable {
         return (http.statusCode, data)
     }
 
-    func post<Request: Encodable, Response: Decodable>(
-        _ route: Route, _ request: Request, as type: Response.Type
-    ) async throws -> Response {
+    private func request(_ route: Route, contentType: String = "application/json") throws -> URLRequest {
         var http = URLRequest(url: base.appending(path: "v1").appending(path: route.rawValue))
         http.httpMethod = "POST"
-        http.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        http.setValue(contentType, forHTTPHeaderField: "Content-Type")
         if route != .enroll {
             guard let account, account.invite == nil else { throw Failure.unauthorized }
             http.setValue(account.card.id.uuidString.lowercased(), forHTTPHeaderField: "X-Mirage-Device")
             http.setValue("Bearer " + account.credential.base64EncodedString(), forHTTPHeaderField: "Authorization")
         }
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        http.httpBody = try encoder.encode(request)
+        return http
+    }
+
+    private func transmit(_ http: URLRequest, route: Route) async throws -> Data {
         let (status, data) = try await transport(http)
         guard status == route.status else { throw Failure.status(status) }
         guard data.count <= Self.limit(http), status != 204 || data.isEmpty else { throw Failure.invalidResponse }
-        return try JSONDecoder().decode(type, from: status == 204 ? Data("{}".utf8) : data)
+        return data
+    }
+
+    func post<Request: Encodable, Response: Decodable>(
+        _ route: Route, _ request: Request, as type: Response.Type
+    ) async throws -> Response {
+        var http = try self.request(route)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        http.httpBody = try encoder.encode(request)
+        let data = try await transmit(http, route: route)
+        return try JSONDecoder().decode(type, from: route.status == 204 ? Data("{}".utf8) : data)
+    }
+
+    func uploadPart(_ bytes: Data, uploadID: UUID, index: Int) async throws {
+        guard (0..<VideoManifest.maximumParts).contains(index),
+              bytes.count > VideoManifest.overhead, bytes.count <= VideoManifest.partSize
+        else { throw VideoParts.Failure.invalidPart }
+        var http = try request(.videoPart, contentType: "application/octet-stream")
+        http.httpBody = bytes
+        http.setValue(String(bytes.count), forHTTPHeaderField: "Content-Length")
+        http.setValue(uploadID.relayID, forHTTPHeaderField: "X-Mirage-Upload")
+        http.setValue(String(index), forHTTPHeaderField: "X-Mirage-Part")
+        _ = try await transmit(http, route: .videoPart)
+    }
+
+    func readPart(deliveryID: UUID, index: Int) async throws -> Data {
+        struct Read: Encodable { let deliveryID: String; let index: Int }
+        guard (0..<VideoManifest.maximumParts).contains(index) else { throw VideoParts.Failure.invalidPart }
+        var http = try request(.videoRead)
+        http.httpBody = try JSONEncoder().encode(Read(deliveryID: deliveryID.relayID, index: index))
+        return try await transmit(http, route: .videoRead)
     }
 }

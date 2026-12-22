@@ -13,6 +13,13 @@ struct GroupProgress: Codable, Equatable, Sendable {
         if queued == 0 { return .sent }
         return sent == 0 ? .queued : .partial
     }
+
+    mutating func finish(_ peer: UUID?, status: SendStatus, review: Bool = false) {
+        for (recipient, current) in recipients where current == .queued && (peer == nil || peer == recipient) {
+            recipients[recipient] = status
+        }
+        requiresReview = requiresReview || review
+    }
 }
 
 // Persist the manifest before the first network request. Only ciphertext is
@@ -78,6 +85,8 @@ extension LocalState {
         }
         guard reconciled, pendingGroupChanges?[id] == nil else { return nil }
         if send.deadline != nil { return send }
+        // Admission covers the whole audience, including timer copies.
+        guard !batch.entries.contains(where: { awaitsFriendConfirmation($0.recipient.id) }) else { return nil }
         guard send.members.allSatisfy({ $0.id == owner.id || send.trusted($0, in: self) }) else {
             finishGroupSend(message, peer: nil, status: .failed, review: true)
             return nil
@@ -127,6 +136,7 @@ extension LocalState {
             finishGroupSend(message, peer: peer, status: .failed)
             return nil
         }
+        guard !awaitsFriendConfirmation(peer) else { return nil }
         let bytes = try send.assetID.map { try vault.read($0) }
         let envelope = packet.delivery(to: peer, id: entry.deliveryID, expiresAt: send.batch.expiresAt,
                                        attachment: send.attachmentID, bytes: bytes)
@@ -161,10 +171,7 @@ extension LocalState {
     mutating func finishGroupSend(_ message: UUID, peer: UUID?, status: SendStatus, review: Bool = false) {
         guard var send = groupOutbox[message] else { return }
         let id = send.batch.groupID
-        for (recipient, current) in send.progress.recipients where current == .queued && (peer == nil || peer == recipient) {
-            send.progress.recipients[recipient] = status
-        }
-        send.progress.requiresReview = send.progress.requiresReview || review
+        send.progress.finish(peer, status: status, review: review)
         if history[send.localID]?.group?.messageID == message {
             history[send.localID]?.status = send.progress.recipients.isEmpty ? status : send.progress.status
             history[send.localID]?.progress = send.progress

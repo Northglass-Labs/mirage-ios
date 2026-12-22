@@ -280,6 +280,7 @@ extension GroupService {
             guard try state.enrolled().card == account.card, proof.sender.card == account.card,
                   state.pendingGroupChanges?[proof.groupID] == nil,
                   let group = state.groups[proof.groupID], group.roster.revision == confirmation.revision,
+                  !state.awaitsFriendConfirmation(proof.recipient.id),
                   group.pendingConfirmations.contains(where: { $0.confirmation == confirmation }),
                   group.proofs.contains(proof), state.contacts[proof.recipient.id]?.changed == false,
                   try state.groupProof(for: proof.recipient.card, in: proof.groupID) == proof else { return false }

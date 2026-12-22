@@ -4,5 +4,7 @@
 <dict>
     <key>MirageRelayURL</key>
     <string>$(MIRAGE_RELAY_URL)</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Mirage records sound for the videos you choose to send.</string>
 </dict>
 </plist>

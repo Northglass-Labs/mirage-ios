@@ -1,0 +1,128 @@
+import CryptoKit
+import Foundation
+
+/// The key belongs only in a private descriptor. Local references use the asset ID and manifest.
+struct SealedVideo: Sendable {
+    let manifest: VideoManifest
+    let key: Data
+    let assetID: UUID
+}
+
+enum VideoParts {
+    enum Failure: Error { case invalidSize, invalidPart, invalidRange }
+
+    static let maximumClearSize = VideoManifest.maximumParts * VideoManifest.clearPartSize
+
+    /// Caller owns the source. For camera drafts use VideoFiles.sealRecording to consume it.
+    static func seal(file: URL, in root: URL, id: UUID) throws -> SealedVideo {
+        let input = try FileHandle(forReadingFrom: file)
+        defer { try? input.close() }
+        let size = try input.seekToEnd()
+        guard size > 0, size <= UInt64(maximumClearSize) else { throw Failure.invalidSize }
+        try input.seek(toOffset: 0)
+        let total = Int(size)
+        let stride = VideoManifest.clearPartSize
+        let count = (total + stride - 1) / stride
+        let key = SymmetricKey(size: .bits256)
+        let assetID = UUID()
+        let directory = root.appending(path: assetID.uuidString)
+        try ProtectedFiles.create(directory)
+        var complete = false
+        defer {
+            if !complete { try? FileManager.default.removeItem(at: directory) }
+        }
+        var parts: [VideoManifest.Part] = []
+        for index in 0..<count {
+            try Task.checkCancellation()
+            try autoreleasepool {
+                let length = min(stride, total - index * stride)
+                guard let data = try input.read(upToCount: length), data.count == length else {
+                    throw Failure.invalidSize
+                }
+                let aad = header(id, index: index, count: count, total: total)
+                guard let bytes = try AES.GCM.seal(data, using: key, authenticating: aad).combined else {
+                    throw Failure.invalidPart
+                }
+                try ProtectedFiles.write(bytes, to: directory.appending(path: "\(index).part"))
+                parts.append(.init(index: index, size: bytes.count, digest: Data(SHA256.hash(data: bytes))))
+            }
+        }
+        guard try input.seekToEnd() == size else { throw Failure.invalidSize }
+        let manifest = VideoManifest(attachmentID: id, parts: parts)
+        try manifest.validate()
+        complete = true
+        return SealedVideo(manifest: manifest, key: key.withUnsafeBytes { Data($0) }, assetID: assetID)
+    }
+
+    static func read(_ range: Range<Int64>, from video: SealedVideo, in root: URL) throws -> Data {
+        let total = try video.manifest.validate()
+        guard video.key.count == 32, range.lowerBound >= 0, range.upperBound <= Int64(total),
+              range.upperBound - range.lowerBound <= Int64(VideoManifest.partSize) else {
+            throw Failure.invalidRange
+        }
+        var result = Data(capacity: range.count)
+        var offset = Int(range.lowerBound)
+        while offset < range.upperBound {
+            try Task.checkCancellation()
+            try autoreleasepool {
+                let index = offset / VideoManifest.clearPartSize
+                let bytes = try open(index, from: video, in: root, total: total)
+                let start = offset % VideoManifest.clearPartSize
+                let length = min(bytes.count - start, Int(range.upperBound) - offset)
+                result.append(bytes[start..<(start + length)])
+                offset += length
+            }
+        }
+        return result
+    }
+
+    /// A receiver must authenticate every part before committing any Signal state.
+    static func authenticate(_ video: SealedVideo, in root: URL) throws {
+        let total = try video.manifest.validate()
+        guard video.key.count == 32 else { throw Failure.invalidPart }
+        for index in video.manifest.parts.indices {
+            try Task.checkCancellation()
+            try autoreleasepool {
+                _ = try open(index, from: video, in: root, total: total)
+            }
+        }
+    }
+
+    /// Upload retries need only the ciphertext reference.
+    static func ciphertext(_ part: VideoManifest.Part, assetID: UUID, in root: URL) throws -> Data {
+        guard (0..<VideoManifest.maximumParts).contains(part.index),
+              part.size > VideoManifest.overhead, part.size <= VideoManifest.partSize else {
+            throw Failure.invalidPart
+        }
+        let file = root.appending(path: assetID.uuidString).appending(path: "\(part.index).part")
+        let handle = try FileHandle(forReadingFrom: file)
+        defer { try? handle.close() }
+        guard let bytes = try handle.read(upToCount: part.size + 1) else { throw Failure.invalidPart }
+        try validate(bytes, for: part)
+        return bytes
+    }
+
+    static func validate(_ bytes: Data, for part: VideoManifest.Part) throws {
+        guard bytes.count == part.size, Data(SHA256.hash(data: bytes)) == part.digest else {
+            throw Failure.invalidPart
+        }
+    }
+
+    private static func open(_ index: Int, from video: SealedVideo, in root: URL, total: Int) throws -> Data {
+        let manifest = video.manifest
+        let bytes = try ciphertext(manifest.parts[index], assetID: video.assetID, in: root)
+        let aad = header(manifest.attachmentID, index: index, count: manifest.parts.count, total: total)
+        return try AES.GCM.open(AES.GCM.SealedBox(combined: bytes), using: SymmetricKey(data: video.key),
+                                authenticating: aad)
+    }
+
+    private static func header(_ id: UUID, index: Int, count: Int, total: Int) -> Data {
+        var aad = Data("MirageVideo".utf8)
+        aad.append(1)
+        withUnsafeBytes(of: id.uuid) { aad.append(contentsOf: $0) }
+        withUnsafeBytes(of: UInt32(index).bigEndian) { aad.append(contentsOf: $0) }
+        withUnsafeBytes(of: UInt32(count).bigEndian) { aad.append(contentsOf: $0) }
+        withUnsafeBytes(of: UInt64(total).bigEndian) { aad.append(contentsOf: $0) }
+        return aad
+    }
+}

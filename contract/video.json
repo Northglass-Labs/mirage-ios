@@ -1,0 +1,234 @@
+{
+  "version": 1,
+  "transport": "Authenticated HTTPS POST using X-Mirage-Device and Authorization from v1.json. Use application/json except for binary parts. Use lowercase UUIDs, standard padded Base64 digests and integer Unix milliseconds. No query parameters. Responses use Cache-Control no-store. Examples use synthetic bytes.",
+  "limits": {
+    "capabilityIDs": 16,
+    "controlRequestBytes": 8192,
+    "reserveRequestBytes": 16384,
+    "commitRequestBytes": 3145728,
+    "packetBytes": 65536,
+    "maximumDeliveries": 15,
+    "deliveriesPerSenderPerRollingHour": 120,
+    "pendingDeliveriesPerInbox": 100,
+    "minimumPartBytes": 29,
+    "maximumPartBytes": 4194304,
+    "maximumParts": 64,
+    "maximumCiphertextBytes": 268435456,
+    "unfinishedUploadsPerSender": 2,
+    "reservationBytesPerSenderPerRollingHour": 2147483648,
+    "deliveryWindowMilliseconds": 86400000,
+    "clockSkewMilliseconds": 300000
+  },
+  "schemas": {
+    "VideoManifest": {
+      "attachmentID": "Fresh UUIDv4 for this send",
+      "parts": "1–64 VideoPart values in ascending order, with distinct digests"
+    },
+    "VideoPart": {
+      "index": "Contiguous zero-based integer",
+      "size": "Combined ciphertext byte count. Every non-final part has exactly 4194304 bytes. The final part has 29–4194304 bytes.",
+      "digest": "SHA-256 of the combined ciphertext, encoded as 32 bytes in standard padded Base64"
+    },
+    "DirectReservation": {
+      "manifest": "VideoManifest",
+      "messageID": "UUID",
+      "recipient": "Recipient account UUID",
+      "deliveryID": "UUID",
+      "expiresAt": "Original expiry"
+    },
+    "GroupReservation": {
+      "manifest": "VideoManifest",
+      "batch": "GroupBatch from groups.json with video delivery digests, at least one entry, no verificationPeer and every current peer exactly once. Include expectedPolicy for saved clips."
+    },
+    "VideoDelivery": {
+      "deliveryID": "Reserved UUID",
+      "recipient": "Reserved account UUID",
+      "expiresAt": "Original requested expiry in Unix milliseconds",
+      "kind": "2 or 3 as in v1.json",
+      "packet": "Recipient-specific Signal packet, 1–65536 decoded bytes",
+      "attachmentID": "Reserved attachment UUID",
+      "videoManifest": "Exact reserved VideoManifest. Omit ciphertext entirely."
+    },
+    "VideoCommit": {
+      "uploadID": "UUID from the reservation",
+      "deliveries": "One VideoDelivery for a direct send or all 1–15 copies in batch.entries order for a group",
+      "batch?": "Exact reserved GroupBatch for a group. Omit for a direct send."
+    },
+    "VideoResult": {
+      "deliveryID": "Reserved UUID",
+      "status": "204 for a published or acknowledged copy, 409 for revoked or conflicting delivery, 429 for a full inbox, 500 or 503 for an interrupted publication"
+    },
+    "VideoStatus": {
+      "uploadID": "Opaque server UUID. Only the sender can use it.",
+      "missing": "Ascending list of integer part indexes remaining to upload",
+      "deadline": "Earliest of requested expiry, first reservation time plus 86400000 milliseconds and any matching group admission deadline. A commit can shorten this deadline but never extend it."
+    }
+  },
+  "delivery": {
+    "digest": "Use compact UTF-8 JSON arrays with unescaped slashes, no whitespace, lowercase UUIDs and padded standard Base64. Hash [1,attachmentID,[[index,size,digest],...]] in manifest order with SHA-256 and Base64-encode the hash as manifestDigest. Only for video, append this value to the existing delivery tuple. Hash [sender,recipient,expiresAt,kind,packet,attachmentID,null,manifestDigest] the same way. Use the original expiry, including group.expiresAt when verifying a GroupReceipt. The batch and reservation bind the delivery IDs separately. The seven-element text and JPEG tuples stay unchanged.",
+    "admission": "Commit after completing every part. The relay rechecks capabilities, revocations and the full current group audience, membership periods, revision and supplied timer stamp. Include expectedPolicy for saved group clips. Direct trust is also checked by both clients. The first successful admission reserves every delivery ID and charges one shared sender slot per copy, even when a full inbox delays publication. Send the complete frozen request again after partial failure or a lost response. JSON object field order may vary. The relay retries only pending copies for the original audience, even after a later roster or policy edit. Never change the expiry or packets.",
+    "receipt": "Check each result by deliveryID. A 200 response can contain failures. An acknowledged delivery still returns status 204 on an exact commit retry before the original deadline. Receipts never restore a spent delivery. Fetch and read require a live grant for this account and delivery. After durable receipt acknowledge with the existing /v1/ack. The last grant to close queues deletion of the shared parts. The original deadline applies even during an in-flight read."
+  },
+  "digestVector": {
+    "manifestTupleJSON": "[1,\"44444444-4444-4444-8444-444444444444\",[[0,4194304,\"u5+N9hR00l5x+gByIxjNOHOWyhc2YF4SSIIcwN49Ovg=\"],[1,29,\"EeQxwhXFvTNM7L1DFIJ07fP/29bNZHn+J5V3++X1LOY=\"]]]",
+    "manifestDigest": "PM8IwUh5XtAL36E/UVkOg1QTR9lOia7/s5aWnBPtuPM=",
+    "tupleJSON": "[\"11111111-1111-4111-8111-111111111111\",\"22222222-2222-4222-8222-222222222222\",1800000000000,2,\"/+8=\",\"44444444-4444-4444-8444-444444444444\",null,\"PM8IwUh5XtAL36E/UVkOg1QTR9lOia7/s5aWnBPtuPM=\"]",
+    "digest": "/WUxqO7uNOw2+V+oZNA0u2akEGOxIcMoMMjLRjJ9+ZY="
+  },
+  "routes": {
+    "/v1/video-capability": {
+      "request": { "version": 1, "ids": ["22222222-2222-4222-8222-222222222222"] },
+      "status": 200,
+      "response": { "supported": ["22222222-2222-4222-8222-222222222222"] },
+      "notes": "Advertises support for the authenticated account. Use an empty ids array during sync or up to 16 distinct selected accounts. Only active accounts advertising version 1 are returned, in request order. Treat absent support as unavailable. Capability grants no access."
+    },
+    "/v1/video-reserve": {
+      "requestSchema": "DirectReservation or GroupReservation",
+      "request": {
+        "manifest": {
+          "attachmentID": "44444444-4444-4444-8444-444444444444",
+          "parts": [
+            { "index": 0, "size": 4194304, "digest": "u5+N9hR00l5x+gByIxjNOHOWyhc2YF4SSIIcwN49Ovg=" },
+            { "index": 1, "size": 29, "digest": "EeQxwhXFvTNM7L1DFIJ07fP/29bNZHn+J5V3++X1LOY=" }
+          ]
+        },
+        "messageID": "99999999-9999-4999-8999-999999999999",
+        "recipient": "22222222-2222-4222-8222-222222222222",
+        "deliveryID": "77777777-7777-4777-8777-777777777777",
+        "expiresAt": 1800000000000
+      },
+      "status": 200,
+      "responseSchema": "VideoStatus",
+      "response": {
+        "uploadID": "88888888-8888-4888-8888-888888888888",
+        "missing": [0, 1],
+        "deadline": 1800000000000
+      },
+      "notes": "Use a future expiry within 24 hours plus five minutes of skew. Reuse every field on retry, including original expiry. The sender and attachmentID bind the entire request. Identical retries cost no additional quota and preserve the original deadline. Uploads remain unfinished until admission, cancellation or expiry. Reservation and upload alone publish no inbox entries."
+    },
+    "/v1/video-status": {
+      "request": { "uploadID": "88888888-8888-4888-8888-888888888888" },
+      "status": 200,
+      "responseSchema": "VideoStatus",
+      "response": {
+        "uploadID": "88888888-8888-4888-8888-888888888888",
+        "missing": [1],
+        "deadline": 1800000000000
+      }
+    },
+    "/v1/video-part": {
+      "headers": {
+        "Content-Type": "application/octet-stream",
+        "Content-Length": "4194304",
+        "X-Mirage-Upload": "88888888-8888-4888-8888-888888888888",
+        "X-Mirage-Part": "0"
+      },
+      "request": "Raw combined ciphertext for this part, matching the reserved size and digest",
+      "status": 204,
+      "notes": "Use the decimal zero-based part index. Retry the same bytes after interruption or query video-status. The digest examples above use zero-filled buffers of the declared lengths."
+    },
+    "/v1/video-commit": {
+      "requestSchema": "VideoCommit",
+      "request": {
+        "uploadID": "88888888-8888-4888-8888-888888888888",
+        "deliveries": [
+          {
+            "deliveryID": "77777777-7777-4777-8777-777777777777",
+            "recipient": "22222222-2222-4222-8222-222222222222",
+            "expiresAt": 1800000000000,
+            "kind": 2,
+            "packet": "/+8=",
+            "attachmentID": "44444444-4444-4444-8444-444444444444",
+            "videoManifest": {
+              "attachmentID": "44444444-4444-4444-8444-444444444444",
+              "parts": [
+                {
+                  "index": 0,
+                  "size": 4194304,
+                  "digest": "u5+N9hR00l5x+gByIxjNOHOWyhc2YF4SSIIcwN49Ovg="
+                },
+                {
+                  "index": 1,
+                  "size": 29,
+                  "digest": "EeQxwhXFvTNM7L1DFIJ07fP/29bNZHn+J5V3++X1LOY="
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "status": 200,
+      "response": {
+        "results": [
+          {
+            "deliveryID": "77777777-7777-4777-8777-777777777777",
+            "status": 204
+          }
+        ]
+      },
+      "notes": "Results contain one VideoResult per delivery in request order. The separate 3 MiB bound also accommodates escaped slashes in JSON transport. Digest tuples always use unescaped slashes."
+    },
+    "/v1/fetch": {
+      "request": {
+        "deliveryID": "77777777-7777-4777-8777-777777777777"
+      },
+      "status": 200,
+      "response": {
+        "deliveryID": "77777777-7777-4777-8777-777777777777",
+        "recipient": "22222222-2222-4222-8222-222222222222",
+        "expiresAt": 1800000000000,
+        "kind": 2,
+        "packet": "/+8=",
+        "attachmentID": "44444444-4444-4444-8444-444444444444",
+        "videoManifest": {
+          "attachmentID": "44444444-4444-4444-8444-444444444444",
+          "parts": [
+            {
+              "index": 0,
+              "size": 4194304,
+              "digest": "u5+N9hR00l5x+gByIxjNOHOWyhc2YF4SSIIcwN49Ovg="
+            },
+            {
+              "index": 1,
+              "size": 29,
+              "digest": "EeQxwhXFvTNM7L1DFIJ07fP/29bNZHn+J5V3++X1LOY="
+            }
+          ]
+        },
+        "sender": "11111111-1111-4111-8111-111111111111"
+      },
+      "notes": "The video response uses the capped delivery deadline in expiresAt. Group copies also carry group from groups.json with the original expiry. List, text, JPEG and group receipt fields are otherwise unchanged."
+    },
+    "/v1/video-read": {
+      "request": {
+        "deliveryID": "77777777-7777-4777-8777-777777777777",
+        "index": 0
+      },
+      "status": 200,
+      "response": "application/octet-stream containing the one requested ciphertext part, exactly matching the manifest size and SHA-256 digest. Supply a zero-based integer index from 0 to 63."
+    },
+    "/v1/ack": {
+      "request": {
+        "deliveryID": "77777777-7777-4777-8777-777777777777"
+      },
+      "status": 204,
+      "notes": "Idempotent. Send only after durable receipt. This closes only the authenticated account's copy."
+    },
+    "/v1/video-cancel": {
+      "request": { "uploadID": "88888888-8888-4888-8888-888888888888" },
+      "status": 204,
+      "notes": "Cancellation closes an unfinished upload, releases its slot and queues private object deletion. The rolling byte charge remains. An admitted upload cannot be cancelled."
+    }
+  },
+  "errors": {
+    "400": "Malformed request, header or manifest",
+    "401": "Missing, invalid or revoked credentials",
+    "404": "Unknown route or upload, delivery or part unavailable to caller",
+    "405": "Expected POST",
+    "409": "Unsupported or stale audience, invalid expiry, closed upload, invalid part index, length or digest conflict, or changed retry",
+    "411": "Missing Content-Length on a part",
+    "413": "Oversize request or body beyond the declared length",
+    "429": "Unfinished reservation, rolling byte, sender delivery or group admission limit reached",
+    "500": "Internal failure. Query status or retry unchanged."
+  }
+}

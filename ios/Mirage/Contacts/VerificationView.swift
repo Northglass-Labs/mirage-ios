@@ -29,7 +29,7 @@ private struct QR: View {
     }
 }
 
-struct AddFriendView: View {
+struct InPersonView: View {
     @Environment(Session.self) private var session
     @State private var name = ""
     @State private var text = ""
@@ -61,11 +61,12 @@ struct AddFriendView: View {
                     .disabled(text.isEmpty || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || saving)
             }.padding(24)
         }
-        .background(Color.ink).navigationTitle("Add a friend")
+        .background(Color.ink).navigationTitle("Add in person")
         .navigationBarTitleDisplayMode(.inline)
     }
 
     private func save() {
+        guard !saving, session.active else { return }
         guard let bytes = Code.decode(text, prefix: Code.contact),
               let card = try? JSONDecoder().decode(Card.self, from: bytes),
               card.id != session.inbox.card?.id else {
@@ -73,16 +74,13 @@ struct AddFriendView: View {
             return
         }
         let label = String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(45))
-        guard !session.inbox.friends.contains(where: { $0.id != card.id && $0.name.caseInsensitiveCompare(label) == .orderedSame }) else {
-            session.alert = "Choose a different name so you can tell these friends apart."
-            return
-        }
         saving = true
         Task {
             defer { saving = false }
             do {
                 try await session.pairing.addFriend(card, name: label)
                 await session.refresh()
+                guard session.active, session.path.last == .inPerson else { return }
                 session.path = [.verify(card.id)]
             } catch {
                 await session.refresh()
@@ -103,18 +101,20 @@ struct VerificationView: View {
                 if let person = session.details(for: group)?.members.first(where: { $0.id == id }),
                    let review = person.review, let summary = session.inbox.groups.first(where: { $0.id == group }) {
                     VerificationForm(friend: VerificationTarget(card: review.proof.recipient.card, name: person.name,
-                        state: person.status, changed: person.changed, waiting: person.waiting, verified: person.verified,
+                        state: person.status, changed: person.changed, waiting: person.waiting, canSend: person.canSend,
+                        verified: person.canSend && person.compared,
                         group: summary.title, review: review)).id(review)
                 } else {
                     Text("This check is unavailable. Review the current group members.").padding()
                 }
             } else if let friend = session.friend(id) {
                 VerificationForm(friend: VerificationTarget(card: friend.card, name: friend.name,
-                    state: friend.state, changed: friend.changed, waiting: friend.waiting, verified: friend.verified,
+                    state: friend.state, changed: friend.changed, waiting: friend.waiting, canSend: friend.canSend,
+                    verified: friend.verified,
                     group: nil, review: nil)).id(friend.card)
             }
         }
-        .background(Color.ink).navigationTitle(group == nil ? "Verification" : "Verify in group")
+        .background(Color.ink).navigationTitle(group == nil ? "Details" : "Verify in group")
         .navigationBarTitleDisplayMode(.inline)
     }
 }
@@ -125,6 +125,7 @@ private struct VerificationTarget {
     let state: String
     let changed: Bool
     let waiting: Bool
+    let canSend: Bool
     let verified: Bool
     let group: String?
     let review: GroupReview?
@@ -137,20 +138,27 @@ private struct VerificationForm: View {
     @State private var comparing = false
     @State private var sending = false
     @State private var resent = false
+    @State private var naming = false
+    @State private var localName = ""
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             Text(friend.name).font(.largeTitle.bold())
-            Label(friend.state, systemImage: friend.changed ? "exclamationmark.shield" : "shield")
-                .foregroundStyle(friend.changed ? .orange : Color.glow)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 20) { identity }
+                VStack(alignment: .leading) { identity }
+            }
             if let group = friend.group {
                 Text("This check applies only to \(group). It doesn’t add a friend or allow direct messages.")
                     .foregroundStyle(Color.muted)
             }
             if friend.changed {
                 Text("This person’s identity changed. Sending and viewing are blocked. Confirm the new card and compare again before trusting it.")
-            } else if friend.waiting && !friend.verified {
+            } else if friend.waiting && !friend.canSend {
                 Text("They still need to verify you. You can resend your confirmation if it expired.")
+            } else if friend.group == nil && friend.canSend && !friend.verified {
+                Text("You can chat now. For an optional identity check, scan each other’s codes in person or compare every digit on a trusted call.")
+                    .foregroundStyle(Color.muted)
             } else {
                 Text("Scan each other’s verification code in person or compare every digit on a trusted call.")
                     .foregroundStyle(Color.muted)
@@ -177,6 +185,12 @@ private struct VerificationForm: View {
             if friend.review == nil { BlockedCopies(peer: friend.card.id) }
         }
         .disabled(sending).padding(24)
+        .alert("Name on this iPhone", isPresented: $naming) {
+            TextField("Local name", text: $localName).autocorrectionDisabled()
+            Button("Save") { saveName() }
+                .disabled(!(1...45).contains(localName.trimmingCharacters(in: .whitespacesAndNewlines).count))
+            Button("Cancel", role: .cancel) {}
+        } message: { Text("Only you can see this name. Use up to 45 characters.") }
         .task(id: friend.card.identityKey) {
             do { fingerprint = try await session.pairing.fingerprint(for: friend.card, review: friend.review) }
             catch { session.alert = "Can’t read this identity. Exchange cards again." }
@@ -205,6 +219,38 @@ private struct VerificationForm: View {
                 }
                 .defaultScrollAnchor(.center, for: .alignment)
             }
+        }
+    }
+
+    @ViewBuilder private var identity: some View {
+        Label(friend.state, systemImage: friend.changed ? "exclamationmark.shield" :
+                friend.canSend && !friend.verified ? "person.2" : "shield")
+            .foregroundStyle(friend.changed ? .orange : Color.glow)
+        if friend.group == nil {
+            Button("Edit local name", systemImage: "pencil") {
+                localName = session.friend(friend.card.id)?.localName ?? ""
+                naming = true
+            }.frame(minHeight: 44)
+        }
+    }
+
+    private func saveName() {
+        let label = localName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard session.active, !sending, (1...45).contains(label.count), label.utf8.count <= 4096,
+              let owner = session.inbox.card else { return }
+        let card = friend.card
+        sending = true
+        Task {
+            defer { sending = false }
+            do {
+                try await session.pairing.vault.transaction { state in
+                    guard try state.enrolled().card == owner, let pin = state.contacts[card.id],
+                          pin.isFriend, pin.card == card else { throw Pairing.Failure.identityChanged }
+                    if state.friendNames == nil { state.friendNames = [:] }
+                    state.friendNames?[card.id] = label
+                }
+            } catch { session.alert = "Couldn’t save this name. Review the current friend and try again." }
+            await session.refresh()
         }
     }
 

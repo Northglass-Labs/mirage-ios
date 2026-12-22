@@ -19,7 +19,7 @@ struct HomeView: View {
     var body: some View {
         @Bindable var session = session
         // Remove the pager during review so no swipe can dismiss a draft.
-        if session.path.isEmpty, let draft = session.draft {
+        if session.path.isEmpty, let draft = session.review {
             ReviewView(draft: draft, replyTo: nil)
         } else {
             VStack(spacing: 0) {

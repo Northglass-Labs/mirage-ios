@@ -7,6 +7,15 @@
     <key>NSPrivacyAccessedAPITypes</key>
     <array>
         <dict>
+            <!-- Check locally for enough space to record and save a video. -->
+            <key>NSPrivacyAccessedAPIType</key>
+            <string>NSPrivacyAccessedAPICategoryDiskSpace</string>
+            <key>NSPrivacyAccessedAPITypeReasons</key>
+            <array>
+                <string>E174.1</string>
+            </array>
+        </dict>
+        <dict>
             <!-- The statically linked Rust backtrace reader uses fstat for file size when mapping the app binary. -->
             <key>NSPrivacyAccessedAPIType</key>
             <string>NSPrivacyAccessedAPICategoryFileTimestamp</string>

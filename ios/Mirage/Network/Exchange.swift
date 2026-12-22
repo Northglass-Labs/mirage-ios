@@ -11,12 +11,14 @@ struct Envelope: Codable, Sendable {
     let ciphertext: Data?
     let sender: String?
     var group: GroupReceipt?
+    var videoManifest: VideoManifest?
 }
 
 private struct Entry: Decodable, Sendable {
     let deliveryID: UUID
     let sender: UUID
     let expiresAt: Int64
+    let hasAttachment: Bool?
 }
 
 private struct Page: Decodable {
@@ -102,7 +104,8 @@ actor Exchange {
         }
     }
 
-    func sync(now: Date) async throws {
+    @discardableResult
+    func sync(now: Date) async throws -> Bool {
         let clock = SyncTime(now)
         if syncing { await withCheckedContinuation { waiting.append($0) } }
         syncing = true
@@ -111,14 +114,17 @@ actor Exchange {
         }
         try Task.checkCancellation()
         let (account, queue) = try await vault.transaction { state in
+            state.pruneFriendLinks(now: clock.milliseconds)
             state.receipts = state.receipts.filter { $0.value > clock.milliseconds }
+            _ = state.sweepVideoTransfers(at: clock.milliseconds)
             return (try state.enrolled(), state.contacts.flatMap { peer, contact in
-                contact.outbox.map { (peer, $0) }
+                let waiting = state.awaitsFriendConfirmation(peer)
+                return contact.outbox.map { (peer, $0, waiting) }
             })
         }
         let client = relay.authenticated(account)
         var failure: Error?
-        for (peer, item) in queue {
+        for (peer, item, waiting) in queue where !waiting {
             try Task.checkCancellation()
             do { try await upload(item, to: peer, client: client, clock: clock) }
             catch { failure = failure ?? error }
@@ -139,15 +145,20 @@ actor Exchange {
 
         var cursor: Int?
         var deferred: [Entry] = []
+        var candidates: [Entry] = []
         // 100 outstanding reservations, 25 entries per page.
         for _ in 0..<4 {
-            let page = try await client.post(.list, cursor.map { ["cursor": $0] } ?? [:], as: Page.self)
+            let page: Page
+            do { page = try await client.post(.list, cursor.map { ["cursor": $0] } ?? [:], as: Page.self) }
+            catch { failure = failure ?? error; break }
             for row in page.entries {
                 try Task.checkCancellation()
                 guard let entry = row.entry else { failure = failure ?? Relay.Failure.invalidResponse; continue }
                 do {
-                    if try await receive(entry, account: account, client: client, clock: clock, groupsReady: refreshed) {
-                        deferred.append(entry)
+                    switch try await receive(entry, account: account, client: client, clock: clock, groupsReady: refreshed) {
+                    case .deferContent: deferred.append(entry)
+                    case .candidate: candidates.append(entry)
+                    default: break
                     }
                 } catch { failure = failure ?? error }
             }
@@ -178,7 +189,30 @@ actor Exchange {
                 _ = try await receive(entry, account: account, client: client, clock: clock, groupsReady: refreshed)
             } catch { failure = failure ?? error }
         }
+        try Task.checkCancellation()
+        do { try await syncFriendControls(account: account, clock: clock) }
+        catch { failure = failure ?? error }
+        // The issuer may have just one free inbox slot. Its confirmation
+        // must reach the relay before any chat that depends on it.
+        for (peer, item, waiting) in queue where waiting {
+            try Task.checkCancellation()
+            do { try await upload(item, to: peer, client: client, clock: clock) }
+            catch { failure = failure ?? error }
+        }
+        for entry in try await friendCandidates(candidates, account: account, clock: clock) {
+            try Task.checkCancellation()
+            do {
+                _ = try await receive(entry, account: account, client: client, clock: clock,
+                                      groupsReady: refreshed, inspectCandidate: true)
+            } catch { failure = failure ?? error }
+        }
+        // A relay without the optional video routes must still carry chat.
+        try Task.checkCancellation()
+        _ = try? await client.videoSupport([])
+        let transfer = VideoTransfer(vault: vault, relay: relay, ready: refreshed)
+        let more = try await transfer.step(clock: clock)
         if let failure { throw failure }
+        return more
     }
 
     private func upload(_ item: Outgoing, to peer: UUID, client: Relay, clock: SyncTime) async throws {
@@ -196,29 +230,64 @@ actor Exchange {
         }
     }
 
-    enum Action { case skip, fetch, acknowledge, deferContent }
+    // Reserve the next slice in the protected vault. Track a delivery ID
+    // because successful acknowledgements shrink pages.
+    private func friendCandidates(_ entries: [Entry], account: Account, clock: SyncTime) async throws -> [Entry] {
+        guard !entries.isEmpty else { return [] }
+        return try await vault.transaction { state in
+            guard state.isCurrentAccount(account), state.hasOpenFriendInvite(now: clock.milliseconds) else { return [] }
+            let start = entries.firstIndex { $0.deliveryID == state.friendScanCursor } ?? 0
+            let count = min(8, entries.count)
+            state.friendScanCursor = entries[(start + count) % entries.count].deliveryID
+            return (0..<count).map { entries[(start + $0) % entries.count] }
+        }
+    }
 
-    /// Returns true only when user content may become eligible later in this pass.
+    enum Action { case skip, fetch, acknowledge, deferContent, candidate }
+
     private func receive(_ entry: Entry, account: Account, client: Relay, clock: SyncTime,
-                         groupsReady: Set<UUID>) async throws -> Bool {
-        guard entry.expiresAt > clock.milliseconds else { return false }
+                         groupsReady: Set<UUID>, inspectCandidate: Bool = false) async throws -> Action {
+        guard entry.expiresAt > clock.milliseconds else { return .skip }
         let peer = entry.sender
         let receipt = Receipt.delivery(sender: peer, id: entry.deliveryID)
         let request = ["deliveryID": entry.deliveryID.uuidString.lowercased()]
-        var action = try await vault.transaction { state -> Action in
-            if state.receipts[receipt] != nil { return .acknowledge }
-            return state.contacts[peer]?.canConfirm == true ||
-                state.hasGroupPeer(peer, in: groupsReady, now: clock.milliseconds) ? .fetch : .skip
+        let (plan, pin) = try await vault.inspect { state, _ in
+            guard state.isCurrentAccount(account) else { throw Pairing.Failure.identityChanged }
+            return (state.inboxAction(entry, ready: groupsReady, now: clock.milliseconds), state.contacts[peer])
+        }
+        var action = plan
+        if inspectCandidate {
+            guard plan == .candidate else { return .skip }
+            action = .fetch
         }
         if action == .fetch {
-            let envelope = try await client.post(.fetch, request, as: Envelope.self)
+            // A listed grant can close before fetch. Leave it unacknowledged
+            // and keep progressing other transfers in this sync.
+            let envelope: Envelope
+            do { envelope = try await client.post(.fetch, request, as: Envelope.self) }
+            catch Relay.Failure.status(404) { return .skip }
+            guard !inspectCandidate || (envelope.group == nil && envelope.attachmentID == nil
+                                        && envelope.ciphertext == nil && envelope.videoManifest == nil)
+            else { return .skip }
             guard envelope.deliveryID == request["deliveryID"], envelope.sender == peer.uuidString.lowercased(),
                   envelope.recipient == account.card.id.uuidString.lowercased(),
                   envelope.expiresAt == entry.expiresAt, (2...3).contains(envelope.kind),
-                  (1...65_536).contains(envelope.packet.count),
-                  (envelope.attachmentID == nil) == (envelope.ciphertext == nil) else {
+                  (1...65_536).contains(envelope.packet.count) else {
                 throw Relay.Failure.invalidResponse
             }
+            if let manifest = envelope.videoManifest {
+                guard envelope.attachmentID == manifest.attachmentID.relayID, envelope.ciphertext == nil
+                else { throw Relay.Failure.invalidResponse }
+                return try await vault.transaction { state in
+                    guard state.canFinishFetch(account, peer: peer, pin: pin) else { return .skip }
+                    let deferred = try state.queueDownload(envelope, from: peer, deliveryID: entry.deliveryID,
+                                                           owner: account.card, manifest: manifest,
+                                                           now: clock.milliseconds, ready: groupsReady)
+                    return deferred ? .deferContent : .skip
+                }
+            }
+            guard (envelope.attachmentID == nil) == (envelope.ciphertext == nil)
+            else { throw Relay.Failure.invalidResponse }
             let packet = Packet(kind: envelope.kind, bytes: envelope.packet)
             if let bytes = envelope.ciphertext, !(29...PhotoCodec.maximumCiphertextBytes).contains(bytes.count) {
                 throw PhotoCodec.Failure.invalidSize
@@ -226,7 +295,7 @@ actor Exchange {
             if let group = envelope.group {
                 let asset = UUID()
                 action = try await vault.transaction(staging: envelope.ciphertext, id: asset) { state in
-                    guard try state.enrolled().card == account.card else { return .skip }
+                    guard state.canFinishFetch(account, peer: peer, pin: pin) else { return .skip }
                     return try state.receiveGroup(envelope, receipt: group, localID: asset,
                                                   now: clock.milliseconds, ready: groupsReady)
                 }
@@ -234,8 +303,8 @@ actor Exchange {
                 let asset = UUID()
                 action = try await vault.transaction(staging: bytes, id: asset) { state in
                     let now = clock.milliseconds
-                    guard entry.expiresAt > now, try state.enrolled().card == account.card,
-                          let contact = state.contacts[peer], contact.canConfirm,
+                    guard entry.expiresAt > now, state.canFinishFetch(account, peer: peer, pin: pin),
+                          let contact = state.contacts[peer],
                           try state.checkIdentity(packet, from: peer) else { return .skip }
                     guard contact.canSend else { return .deferContent }
                     let engine = SignalEngine(id: account.card.id, records: state.records,
@@ -261,8 +330,16 @@ actor Exchange {
             } else {
                 action = try await vault.transaction { state in
                     let now = clock.milliseconds
-                    guard entry.expiresAt > now, try state.enrolled().card == account.card,
-                          let contact = state.contacts[peer], contact.canConfirm else { return .skip }
+                    guard entry.expiresAt > now, state.canFinishFetch(account, peer: peer, pin: pin) else { return .skip }
+                    if pin != nil, try !state.checkIdentity(packet, from: peer) { return .skip }
+                    if entry.hasAttachment != true,
+                       try state.receiveFriendControl(packet, from: peer, delivery: entry.deliveryID,
+                                                      expiry: entry.expiresAt, now: now) {
+                        return .acknowledge
+                    }
+                    guard let contact = state.contacts[peer], contact.canConfirm || contact.canSend else {
+                        return state.expectsFriendControl(from: peer, now: now) ? .deferContent : .skip
+                    }
                     if !contact.canSend {
                         return try state.receiveConfirmation(packet, from: peer, deliveryID: entry.deliveryID,
                                                              relayExpiry: entry.expiresAt, now: now)
@@ -275,7 +352,37 @@ actor Exchange {
             }
         }
         if action == .acknowledge { _ = try await client.post(.ack, request, as: Empty.self) }
-        return action == .deferContent
+        return action
+    }
+}
+
+private extension LocalState {
+    func canFinishFetch(_ account: Account, peer: UUID, pin: Contact?) -> Bool {
+        let current = contacts[peer]
+        return isCurrentAccount(account) && current?.card == pin?.card && current?.changed != true
+            && current?.suspensionGeneration == pin?.suspensionGeneration
+    }
+
+    func inboxAction(_ entry: Entry, ready: Set<UUID>, now: Int64) -> Exchange.Action {
+        let peer = entry.sender
+        guard entry.expiresAt > now, peer != account?.card.id else { return .skip }
+        let receipt = Receipt.delivery(sender: peer, id: entry.deliveryID)
+        if let end = receipts[receipt], end > now { return .acknowledge }
+        if let rejection = videoRejections[receipt], rejection.retry.after > now { return .skip }
+        if videoInbox.values.contains(where: { $0.receipt == receipt }) { return .skip }
+        guard let contact = contacts[peer] else {
+            return entry.hasAttachment == false && hasOpenFriendInvite(now: now) ? .candidate : .skip
+        }
+        guard !contact.changed else { return .skip }
+        if contact.canSend || contact.canConfirm || hasGroupPeer(peer, in: ready, now: now) { return .fetch }
+        if expectsFriendControl(from: peer, now: now) {
+            return entry.hasAttachment == true ? .deferContent : .fetch
+        }
+        if reviewingFriendRequest(from: peer, now: now) {
+            return entry.hasAttachment == true ? .skip : .fetch
+        }
+        // A retained pin protects identity without granting unlimited fetches.
+        return entry.hasAttachment == false && hasOpenFriendInvite(now: now) ? .candidate : .skip
     }
 }
 
@@ -288,6 +395,7 @@ private extension Vault {
                 state.finish(item, peer: peer, status: .failed)
                 return false
             }
+            guard !state.awaitsFriendConfirmation(peer) else { return false }
             if item.isConfirmation { return item.attachmentID == nil && contact.canConfirm }
             return contact.canSend
         }

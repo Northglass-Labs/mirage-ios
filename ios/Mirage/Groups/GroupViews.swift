@@ -87,12 +87,12 @@ struct GroupDetailsView: View {
                         }
                     }
 
-                    let unchecked = group.members.filter { !$0.verified && group.active }
+                    let unchecked = group.members.filter { !$0.canSend && group.active }
                     if !unchecked.isEmpty {
                         section("Needs verification", people: unchecked, group: group)
                     }
-                    section(unchecked.isEmpty ? "Members" : "Verified members",
-                            people: group.members.filter { $0.verified || !group.active }, group: group)
+                    section(unchecked.isEmpty ? "Members" : "Other members",
+                            people: group.members.filter { $0.canSend || !group.active }, group: group)
 
                     if group.active {
                         controls(group).disabled(busy)
@@ -178,8 +178,8 @@ struct GroupDetailsView: View {
     }
 
     @ViewBuilder private func actions(_ person: GroupDetails.Person) -> some View {
-        if !person.verified || person.waiting {
-            Button(person.verified ? "Review verification" : "Verify in group", systemImage: "checkmark.shield") {
+        if !person.canSend || person.waiting {
+            Button(person.canSend ? "Review verification" : "Verify in group", systemImage: "checkmark.shield") {
                 session.path.append(.groupVerification(group: id, peer: person.id))
             }
             .accessibilityValue(person.name)
@@ -212,7 +212,7 @@ struct GroupDetailsView: View {
             } else if capacity == nil || group.roster.unavailablePolicy != nil {
                 Text("Sync the group limit and timer before adding people.").foregroundStyle(Color.muted)
             } else if !group.canAddMembers {
-                Text("Verify each current member as a friend before adding people.").foregroundStyle(Color.muted)
+                Text("Connect with each current member as a friend before adding people.").foregroundStyle(Color.muted)
             }
         }
         Button(creator ? "Close group" : "Leave group", role: .destructive) {

@@ -55,9 +55,10 @@ struct ChatItem: Identifiable, Codable, Sendable, Equatable {
         case text(String)
         case setting
         case photo(retention: Retention, seconds: Int?)
+        case video(retention: Retention, playback: VideoPlayback, durationMS: Int)
     }
 
-    // Use local asset IDs for photos. History never contains the media key.
+    // Use local asset IDs for media. History never contains the media key.
     let id: UUID
     let peer: UUID
     var issuedAt: Int64

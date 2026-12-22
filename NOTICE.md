@@ -12,6 +12,8 @@ The [Mirage iOS repository](https://github.com/Northglass-Labs/mirage-ios) conta
 
 **22 December 2026 · Initial public source based on 0.1.0 (1).** This edition removes operator-specific relay and team settings, substitutes example bundle identifiers and a generic camera queue label, adds a client source notice in Settings, and adjusts local testing instructions for the standalone client. The app does not ship a relay implementation.
 
+**22 December 2026 · Local 0.1.0 (3) candidate.** Adds single-use friend links with approval, encrypted video for direct and group chats, microphone and disk-space disclosures, updated protocol examples and tests. The [Associated Domains template](ios/Configuration/FriendLinks.entitlements.example) is optional. Signing and relay settings remain local.
+
 ## libsignal and dependencies
 
 libsignal is copyright © 2020–2026 Signal Messenger, LLC. Mirage uses the unmodified Swift package and native iOS XCFramework at version 0.110.0 under [AGPL-3.0-only](https://github.com/signalapp/libsignal/blob/v0.110.0/LICENSE).

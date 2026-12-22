@@ -10,6 +10,13 @@ actor SyntheticGroups {
     private var listed = false
     private var admitted = false
     private var uploaded = false
+    private var videoChecks = 0
+    private struct Upload: Encodable {
+        let uploadID: String
+        let deadline: Int64
+        var missing: [Int]
+    }
+    private var uploads: [String: Upload] = [:]
 
     init(scenario: SyntheticScenario) { self.scenario = scenario }
 
@@ -25,6 +32,37 @@ actor SyntheticGroups {
         let decoder = JSONDecoder(), encoder = JSONEncoder()
         let body = request.httpBody ?? Data()
         switch request.url?.lastPathComponent {
+        case "video-capability":
+            struct Query: Decodable { let ids: [String] }
+            let query = try decoder.decode(Query.self, from: body)
+            if !query.ids.isEmpty { videoChecks += 1 }
+            let missing = scenario == .videoLegacy || (scenario == .videoSupportChanged && videoChecks == 2)
+            return (200, try encoder.encode(["supported": missing ? [] : query.ids]))
+        case "video-reserve":
+            struct Request: Decodable { let manifest: VideoManifest; let batch: GroupBatch?; let expiresAt: Int64? }
+            let value = try decoder.decode(Request.self, from: body)
+            guard let deadline = value.batch?.expiresAt ?? value.expiresAt else { return (400, Data()) }
+            let upload = Upload(uploadID: UUID().relayID, deadline: deadline, missing: Array(value.manifest.parts.indices))
+            uploads[upload.uploadID] = upload
+            return (200, try encoder.encode(upload))
+        case "video-part":
+            if scenario == .videoRetry { return (429, Data()) }
+            guard let id = request.value(forHTTPHeaderField: "X-Mirage-Upload"),
+                  let part = request.value(forHTTPHeaderField: "X-Mirage-Part").flatMap(Int.init),
+                  uploads[id]?.missing.contains(part) == true else { return (400, Data()) }
+            uploads[id]?.missing.removeAll { $0 == part }
+            return (204, Data())
+        case "video-status":
+            let query = try decoder.decode([String: String].self, from: body)
+            guard let id = query["uploadID"], let upload = uploads[id] else { return (404, Data()) }
+            return (200, try encoder.encode(upload))
+        case "video-commit":
+            struct Commit: Decodable { let uploadID: String; let deliveries: [Envelope] }
+            struct Receipt: Encodable { let deliveryID: String; let status = 204 }
+            let commit = try decoder.decode(Commit.self, from: body)
+            guard uploads[commit.uploadID]?.missing.isEmpty == true else { return (409, Data()) }
+            let results = commit.deliveries.map { Receipt(deliveryID: $0.deliveryID) }
+            return (200, try encoder.encode(["results": results]))
         case "group-list":
             // Opening recipient details requests an up-to-date roster.
             if listed, scenario == .groupChanging, let old = snapshots.values.first, old.head.revision == 1 {

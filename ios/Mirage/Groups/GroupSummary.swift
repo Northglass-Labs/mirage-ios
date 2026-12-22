@@ -38,13 +38,14 @@ struct GroupDetails: Sendable {
         let creator: Bool
         let friend: Bool
         let review: GroupReview?
-        let verified: Bool
+        let canSend: Bool
+        let compared: Bool
         let waiting: Bool
         let changed: Bool
 
         var status: String {
             if changed { return "Identity changed" }
-            if verified { return "Verified" }
+            if canSend { return compared ? "Verified" : "Connected" }
             return waiting ? "Waiting for verification" : "Needs verification"
         }
     }
@@ -60,7 +61,7 @@ struct GroupDetails: Sendable {
 
     var id: UUID { roster.id }
     var creator: Person? { members.first(where: \.creator) }
-    var needsChecks: Bool { members.contains { !$0.verified } }
+    var needsChecks: Bool { members.contains { !$0.canSend } }
     func name(_ id: UUID) -> String { names[id] ?? "Member · \(id.uuidString.prefix(6))" }
 
     init?(_ id: UUID, state: LocalState) {
@@ -91,10 +92,11 @@ struct GroupDetails: Sendable {
         members = roster.members.map { member in
             let peer = member.id, contact = state.contacts[peer]
             let review = group.active ? try? state.review(for: member.card, in: id) : nil
+            let localProof = review.map { group.proofs.contains($0.proof) } == true
             return Person(id: peer, name: names[peer] ?? "Member", localName: state.friendNames?[peer],
                           isMe: peer == me.id, creator: peer == group.creator, friend: contact?.isFriend == true,
-                          review: review, verified: peer == me.id || state.canMessage(peer, in: .group(id)),
-                          waiting: review.map { group.proofs.contains($0.proof) } == true,
+                          review: review, canSend: peer == me.id || state.canMessage(peer, in: .group(id)),
+                          compared: contact?.comparedLocally == true || localProof, waiting: localProof,
                           changed: peer != me.id && (contact?.changed == true || contact?.card != member.card))
         }
         // Only the last committed transition in this period, never a pending
@@ -120,13 +122,16 @@ struct GroupDetails: Sendable {
 extension LocalState {
     // Use the same local labels in the picker and roster. Include unselected
     // friends, so picking one of two namesakes never drops the distinguishing ID.
-    func groupDisplayNames(including extra: Set<UUID> = []) -> [UUID: String] {
+    func groupDisplayNames(including extra: Set<UUID> = [], friendsOnly: Bool = false) -> [UUID: String] {
         guard let me = account?.card.id else { return [:] }
         let labels = friendNames ?? [:]
-        var ids = extra.union(labels.keys)
-        ids.formUnion(contacts.keys)
+        var ids = friendsOnly ? Set(contacts.values.filter(\.isFriend).map(\.card.id))
+                              : extra.union(labels.keys).union(contacts.keys)
         ids.insert(me)
-        func base(_ id: UUID) -> String { id == me ? "You" : labels[id] ?? "Member" }
+        func base(_ id: UUID) -> String {
+            if id == me { return "You" }
+            return labels[id] ?? (contacts[id]?.isFriend == true ? "Friend" : "Member")
+        }
         let collisions = Dictionary(grouping: ids) { base($0).lowercased() }
         var names: [UUID: String] = [:]
         for id in ids {

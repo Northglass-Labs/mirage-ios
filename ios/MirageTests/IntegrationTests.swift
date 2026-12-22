@@ -1,3 +1,4 @@
+import AVFoundation
 import CryptoKit
 import UIKit
 import XCTest
@@ -7,6 +8,7 @@ import XCTest
 final class IntegrationTests: XCTestCase {
     private struct Fixture: Decodable {
         let endpoint: URL
+        let linkOrigin: URL
         let aliceInvite: Data
         let bobInvite: Data
         let caseyInvite: Data
@@ -27,6 +29,16 @@ final class IntegrationTests: XCTestCase {
 
         func sync() async throws {
             try await exchange.sync(now: Date())
+        }
+
+        func expectVideoDenied(_ delivery: UUID) async throws {
+            let account = try await state().enrolled()
+            do {
+                _ = try await pairing.relay.authenticated(account).readPart(deliveryID: delivery, index: 0)
+                XCTFail("Read a video outside its delivery grant")
+            } catch Relay.Failure.status(let code) {
+                XCTAssertEqual(code, 404)
+            }
         }
 
         var groups: GroupService { GroupService(vault: vault, relay: pairing.relay) }
@@ -88,6 +100,7 @@ final class IntegrationTests: XCTestCase {
         }
         try await checkDirectRoundTrip(fixture)
         try await checkGroupRoundTrip(fixture)
+        try await exerciseFriendLink(fixture)
         for name in ["worker.log", "debug.log", "xcode.log"] {
             let log = try Data(contentsOf: root.appending(path: name))
             XCTAssertFalse(log.isEmpty)
@@ -105,10 +118,181 @@ final class IntegrationTests: XCTestCase {
         let sensitiveMatches = sensitive.filter { value in
             let encoded = value.base64EncodedString()
             let escaped = encoded.replacingOccurrences(of: "/", with: "\\/")
-            let patterns = [value, Data(encoded.utf8), Data(escaped.utf8)]
+            let urlSafe = encoded.replacingOccurrences(of: "+", with: "-")
+                .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+            let patterns = [value, Data(encoded.utf8), Data(escaped.utf8), Data(urlSafe.utf8)]
             return evidence.contains { data in patterns.contains { data.range(of: $0) != nil } }
         }
         XCTAssertTrue(sensitiveMatches.isEmpty)
+    }
+
+    private struct Listing: Decodable {
+        struct Entry: Decodable { let sender: UUID, deliveryID: UUID, hasAttachment: Bool }
+        let entries: [Entry]
+    }
+
+    private func exerciseFriendLink(_ fixture: Fixture) async throws {
+        // Casey and Drew have never verified each other, even in the group.
+        let endpoint = fixture.endpoint
+        let drew = try Client(drewNamespace, endpoint), casey = try Client(caseyNamespace, endpoint)
+        let bob = try Client(bobNamespace, endpoint)
+        let issuer = try await drew.state().enrolled().card
+        let claimant = try await casey.state().enrolled().card
+        let other = try await bob.state().enrolled().card
+        // Only link creation and preview use the HTTPS origin. Fail closed if either tries I/O.
+        let local = try Relay(base: fixture.linkOrigin) { _ in throw Relay.Failure.invalidEndpoint }
+        let source = Pairing(vault: drew.vault, relay: local)
+        let recipient = Pairing(vault: casey.vault, relay: local)
+        let forwarded = Pairing(vault: bob.vault, relay: local)
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        let name = "Casey \(UUID())", secondName = "Bob \(UUID())", label = "For \(UUID())"
+        let url = try await source.issueLink(now: now, label: label)
+        let link = try await recipient.previewLink(url, now: now)
+        let preview = try await casey.state()
+        XCTAssertTrue(preview.friendOutbox.isEmpty && preview.contacts[issuer.id] == nil)
+        try await casey.pairing.request(link, name: name)
+        let pending = try await casey.state()
+        let add = try XCTUnwrap(pending.friendOutbox.values.first)
+        let sender = try XCTUnwrap(pending.contacts[issuer.id])
+        XCTAssertFalse(sender.canSend)
+        do {
+            _ = try await casey.exchange.sendText("Too soon", to: issuer.id, expectedPolicy: .initial)
+            XCTFail("A request alone granted chat access")
+        } catch Pairing.Failure.notReady {}
+        try await casey.sync()
+        evidence += try await inspect(endpoint, packets: [add.deliveryID])
+        try await drew.sync()
+        let claimed = try await drew.state()
+        let request = try XCTUnwrap(claimed.pendingFriendRequests?[add.requestID])
+        let reviewID = try XCTUnwrap(request.reviewID)
+        XCTAssertTrue(request.requester == claimant && request.name == name)
+        XCTAssertTrue(claimed.friendInvites?[reviewID]?.label == label)
+        XCTAssertEqual(claimed.contacts[claimant.id]?.canSend, false)
+
+        // Keep a different link open so both invalid requests go through the inbox scan.
+        let revoked = try await source.issueLink(now: now)
+        let cancelled = try await forwarded.previewLink(revoked, now: now)
+        let invites = try await drew.state().friendInvites
+        let revokeID = try XCTUnwrap(invites?.values.first { $0.challengeDigest == cancelled.challengeDigest }?.id)
+        try await source.cancelLink(id: revokeID, now: now)
+        let spareURL = try await source.issueLink(now: now)
+        let spare = try await forwarded.previewLink(spareURL, now: now)
+        let copy = try await forwarded.previewLink(url, now: now)
+        try await bob.pairing.request(copy, name: secondName)
+        try await bob.pairing.request(cancelled, name: secondName)
+        let rejected = Array(try await bob.state().friendOutbox.keys)
+        XCTAssertEqual(rejected.count, 2)
+        try await bob.sync()
+        evidence += try await inspect(endpoint, packets: rejected)
+        try await drew.sync()
+        let reviewed = try await drew.state()
+        XCTAssertEqual(reviewed.pendingFriendRequests?.count, 1)
+        XCTAssertEqual(reviewed.pendingFriendRequests?[request.id]?.reviewID, reviewID)
+        XCTAssertTrue(reviewed.pendingFriendRequests?[request.id]?.requester == claimant)
+        XCTAssertNil(reviewed.friendInvites?[revokeID])
+        XCTAssertTrue(reviewed.hasOpenFriendInvite(now: now))
+        XCTAssertFalse(reviewed.canMessage(other.id, in: .direct(other.id)))
+
+        try await drew.pairing.decide(reviewID, approve: true)
+        let approving = try await drew.state()
+        let acceptance = try XCTUnwrap(approving.friendOutbox.values.first)
+        XCTAssertEqual(approving.contacts[claimant.id]?.canSend, false)
+        try await drew.sync()
+        evidence += try await inspect(endpoint, packets: rejected + [acceptance.deliveryID])
+        try await casey.sync()
+        // Sync uploads the automatic confirmation before returning.
+        let client = drew.pairing.relay.authenticated(try approving.enrolled())
+        let list = try await client.post(.list, Empty(), as: Listing.self)
+        let ack = try XCTUnwrap(list.entries.first { $0.sender == claimant.id })
+        XCTAssertFalse(ack.hasAttachment)
+        evidence += try await inspect(endpoint, packets: rejected + [ack.deliveryID])
+        try await drew.sync()
+        try await bob.sync()
+        let loser = try await bob.state()
+        XCTAssertFalse(loser.canMessage(issuer.id, in: .direct(issuer.id)))
+        for (from, to, peer, author) in [(drew, casey, claimant.id, issuer.id), (casey, drew, issuer.id, claimant.id)] {
+            let state = try await from.state()
+            let friend = try XCTUnwrap(state.contacts[peer])
+            XCTAssertTrue(friend.connectedByLink && friend.canSend)
+            XCTAssertFalse(friend.comparedLocally)
+            let body = "Link text \(UUID())"
+            let text = try await from.exchange.sendText(body, to: peer, expectedPolicy: .initial)
+            try await from.sync()
+            evidence += try await inspect(endpoint, packets: rejected + [text])
+            try await to.sync()
+            let received = try await to.state()
+            XCTAssertTrue(received.history.values.contains {
+                $0.peer == author && $0.content == .text(body) && $0.isUnread
+            })
+            sensitive.append(Data(body.utf8))
+        }
+        evidence += try await inspect(endpoint, packets: rejected)
+        try await checkLinkVideo(endpoint, casey: casey, drew: drew, bob: bob, rejected: rejected)
+        sensitive += [link.challenge, cancelled.challenge, spare.challenge, Data(name.utf8),
+                      Data(secondName.utf8), Data(label.utf8)]
+        for shared in [url, revoked, spareURL] {
+            sensitive.append(Data(try XCTUnwrap(shared.fragment).utf8))
+        }
+    }
+
+    private func checkLinkVideo(_ endpoint: URL, casey: Client, drew: Client, bob: Client,
+                                rejected: [UUID]) async throws {
+        let sender = try await casey.state()
+        let author = try sender.enrolled().card.id
+        let recipient = try await drew.state().enrolled()
+        let peer = recipient.card.id
+        let connection = try XCTUnwrap(sender.contacts[peer])
+        XCTAssertTrue(connection.connectedByLink && !connection.comparedLocally)
+        XCTAssertFalse(sender.awaitsFriendConfirmation(peer))
+        let (clip, metadata, marker) = try await video(casey.vault.videoFiles)
+        let message = try await casey.exchange.sendVideo(clip, draft: metadata, to: .direct(peer),
+                                                         playback: .once, retention: .once,
+                                                         expectedPolicy: nil, audience: nil)
+        for _ in clip.manifest.parts { try await casey.sync() }
+        let uploading = try await casey.state()
+        let send = try XCTUnwrap(uploading.videoOutbox[clip.assetID])
+        XCTAssertEqual(send.messageID, message)
+        XCTAssertNil(send.batch)
+        XCTAssertEqual(send.copies.map(\.peer.id), [peer])
+        let delivery = try XCTUnwrap(send.copies.first?.deliveryID)
+        try await casey.sync()
+        let sent = try await casey.state()
+        XCTAssertEqual(sent.history[clip.assetID]?.status, .sent)
+        XCTAssertTrue(sent.videoOutbox.isEmpty)
+        let list = try await drew.pairing.relay.authenticated(recipient).post(.list, Empty(), as: Listing.self)
+        XCTAssertTrue(list.entries.contains { $0.sender == author && $0.deliveryID == delivery && $0.hasAttachment })
+        evidence += try await inspect(endpoint, packets: rejected, recipients: [peer], video: send, parts: clip.manifest.parts)
+        try await bob.expectVideoDenied(delivery)
+        for _ in clip.manifest.parts { try await drew.sync() }
+        try await drew.expectVideoDenied(delivery)
+        evidence += try await inspect(endpoint, packets: rejected, video: send)
+
+        let received = try await drew.state()
+        let friend = try XCTUnwrap(received.contacts[author])
+        XCTAssertTrue(friend.connectedByLink && !friend.comparedLocally)
+        let id = try XCTUnwrap(received.videos.first { $0.value.deliveryID == delivery }?.key)
+        let video = try XCTUnwrap(received.video(for: id, in: .direct(author), now: Date()))
+        XCTAssertTrue(video.messageID == message && video.manifest == clip.manifest && video.key == clip.key)
+        XCTAssertTrue(video.retention == .once && video.playback == .once && video.hasAudio)
+        let local = SealedVideo(manifest: video.manifest, key: video.key, assetID: id)
+        let end = Int64(try video.manifest.validate())
+        let tail = try VideoParts.read((end - Int64(marker.count))..<end, from: local, in: drew.vault.videoFiles.committed)
+        XCTAssertTrue(tail == marker)
+
+        let thread = try await drew.vault.inspect { state, vault in
+            VerifiedThread(for: .direct(author), state: state, vault: vault)
+        }
+        let viewer = Viewer(vault: drew.vault)
+        defer { viewer.setActive(false) }
+        viewer.update(thread, deadline: nil)
+        try await viewer.openVideo(id, now: Date())
+        let player = try XCTUnwrap(viewer.video)
+        await player.play()
+        XCTAssertNotNil(player.layer.player?.currentItem)
+        viewer.dismiss()
+        XCTAssertThrowsError(try viewer.replayVideo())
+        let spent = try await drew.state()
+        XCTAssertTrue(spent.videos[id] == nil && spent.videoAssets[id] == nil)
     }
 
     private func checkDirectRoundTrip(_ fixture: Fixture) async throws {
@@ -297,7 +481,7 @@ final class IntegrationTests: XCTestCase {
         let reduced = try await alice.state().roster(for: id)
         try await alice.groups.replace(reduced, peers: [sender, drewID])
 
-        let bob = try Client(bobNamespace, endpoint)
+        var bob = try Client(bobNamespace, endpoint)
         try await bob.sync()
         let stopped = try await bob.state()
         let failed = try XCTUnwrap(stopped.history.values.first { $0.group?.messageID == staleMessage })
@@ -334,6 +518,8 @@ final class IntegrationTests: XCTestCase {
                 $0.group?.messageID == freshMessage && $0.author == sender && $0.content == .text(fresh) && $0.policy == policy
             })
         }
+        try await exerciseVideoExchange(endpoint, bob: &bob, alice: alice, drew: drew, casey: casey, roster: revised)
+
         // After Drew leaves, ordinary group content also has a single recipient.
         try await drew.groups.leave(id, expected: revised)
         try await bob.sync()
@@ -352,6 +538,133 @@ final class IntegrationTests: XCTestCase {
         XCTAssertTrue(evidence.allSatisfy { $0.range(of: groupTitleBytes) == nil })
         sensitive += [groupTitleBytes, Data(body.utf8), Data(reply.utf8), Data(fresh.utf8), Data(last.utf8)]
         photos += [shared, stale]
+    }
+
+    // A legal MP4 free-space box takes a short, playable fixture across the
+    // first part boundary without holding a movie-sized buffer in memory.
+    private func video(_ files: VideoFiles) async throws -> (SealedVideo, VideoMetadata, Data) {
+        let draft = try await SyntheticScenario.movie(files, quality: .hd60, audio: true)
+        let marker = Data(UUID().uuidString.utf8)
+        let header: Data
+        do {
+            let file = try FileHandle(forUpdating: draft.url)
+            defer { try? file.close() }
+            header = try XCTUnwrap(file.read(upToCount: 48))
+            let end = try file.seekToEnd()
+            try file.write(contentsOf: Data([0, 64, 0, 0] + "free".utf8))
+            try file.seek(toOffset: end + 4_194_304 - UInt64(marker.count))
+            try file.write(contentsOf: marker)
+        }
+        let sealed = try files.sealRecording(file: draft.url, id: UUID())
+        XCTAssertEqual(sealed.manifest.parts.count, 2)
+        // The probe matches each stored binary to this ciphertext by size and digest.
+        let privateBytes = [sealed.key, header, marker]
+        for part in sealed.manifest.parts {
+            let bytes = try VideoParts.ciphertext(part, assetID: sealed.assetID, in: files.staging)
+            XCTAssertTrue(privateBytes.allSatisfy { bytes.range(of: $0) == nil })
+        }
+        sensitive += privateBytes
+        let metadata = VideoMetadata(quality: draft.quality, durationMS: draft.durationMS, hasAudio: draft.hasAudio)
+        return (sealed, metadata, marker)
+    }
+
+    private func exerciseVideoExchange(_ endpoint: URL, bob: inout Client, alice: Client, drew: Client,
+                                       casey: Client, roster: GroupAudience) async throws {
+        let first = try await alice.state().enrolled().card.id
+        let later = try await drew.state().enrolled().card.id
+        let (clip, metadata, _) = try await video(bob.vault.videoFiles)
+        let parts = clip.manifest.parts
+        let message = try await bob.exchange.sendVideo(clip, draft: metadata, to: .group(roster.id),
+                                                        playback: .loop, retention: .saved,
+                                                        expectedPolicy: roster.policy, audience: roster)
+        evidence += try await inspect(endpoint, parts: [])
+        try await bob.sync()
+        let interrupted = try await bob.state()
+        let send = try XCTUnwrap(interrupted.videoOutbox[clip.assetID])
+        XCTAssertEqual(send.lastPart, 0)
+        XCTAssertNotNil(send.uploadID)
+        XCTAssertEqual(send.messageID, message)
+        XCTAssertEqual(send.copies.count, 2)
+        let a = try XCTUnwrap(send.copies.first { $0.peer.id == first }?.deliveryID)
+        let d = try XCTUnwrap(send.copies.first { $0.peer.id == later }?.deliveryID)
+        XCTAssertNotEqual(a, d)
+        evidence += try await inspect(endpoint, parts: [try XCTUnwrap(parts.first)])
+
+        // Relaunch with only the first part in R2. Resume the same reservation,
+        // then publish a separate Signal packet to each current member.
+        bob = try Client(bobNamespace, endpoint)
+        try await bob.sync()
+        let resumed = try await bob.state().videoOutbox[clip.assetID]
+        XCTAssertTrue(resumed?.uploadID == send.uploadID && resumed?.lastPart == 1)
+        try await bob.sync()
+        let sent = try await bob.state()
+        XCTAssertEqual(sent.history[clip.assetID]?.status, .sent)
+        XCTAssertTrue(sent.videoOutbox.isEmpty)
+        evidence += try await inspect(endpoint, group: roster.id, recipients: [first, later], video: send, parts: parts)
+        try await casey.sync()
+        let excluded = try await casey.state()
+        XCTAssertTrue(excluded.videos.isEmpty && excluded.videoInbox.isEmpty)
+        for delivery in [a, d] { try await casey.expectVideoDenied(delivery) }
+
+        try await alice.sync()
+        let partial = try await alice.state()
+        XCTAssertTrue(partial.videos.isEmpty && partial.videoDownloads.values.first == clip.manifest)
+        evidence += try await inspect(endpoint, group: roster.id, recipients: [first, later], video: send, parts: parts)
+        try await alice.sync()
+        try await alice.expectVideoDenied(a)
+        try await alice.expectVideoDenied(d)
+        evidence += try await inspect(endpoint, group: roster.id, recipients: [later], video: send, parts: parts)
+        try await checkSavedVideo(alice, delivery: a, send: send, clip: clip, roster: roster)
+
+        // Drew was offline for Alice's entire receipt. Later text must decrypt
+        // even while Drew is still staging the first part.
+        let body = "After video \(UUID())"
+        sensitive.append(Data(body.utf8))
+        let text = try await bob.exchange.sendGroup(.text(body), expected: roster)
+        try await bob.sync()
+        for phone in [alice, drew] {
+            try await phone.sync()
+            let state = try await phone.state()
+            XCTAssertTrue(state.history.values.contains { $0.group?.messageID == text && $0.content == .text(body) })
+        }
+        let delayed = try await drew.state()
+        XCTAssertTrue(delayed.videos.isEmpty && delayed.videoDownloads.values.first == clip.manifest)
+        try await drew.sync()
+        try await drew.expectVideoDenied(d)
+        try await checkSavedVideo(drew, delivery: d, send: send, clip: clip, roster: roster)
+        evidence += try await inspect(endpoint, video: send)
+    }
+
+    private func checkSavedVideo(_ client: Client, delivery: UUID, send: VideoSend, clip: SealedVideo,
+                                 roster: GroupAudience) async throws {
+        let received = try await client.state()
+        let item = try XCTUnwrap(received.history.values.first { $0.group?.messageID == send.messageID })
+        XCTAssertTrue(item.isUnread)
+        XCTAssertNil(item.deadline)
+        XCTAssertEqual(item.policy, roster.policy)
+        var now = Date()
+        let descriptor = try XCTUnwrap(received.video(for: item.id, in: .group(roster.id), now: now))
+        XCTAssertTrue(descriptor.deliveryID == delivery && descriptor.manifest == clip.manifest && descriptor.key == clip.key)
+        XCTAssertTrue(descriptor.hasAudio && descriptor.quality == .hd60 && descriptor.playback == .loop)
+        let thread = try await client.vault.inspect { state, vault in
+            VerifiedThread(for: .group(roster.id), state: state, vault: vault)
+        }
+        let viewer = Viewer(vault: client.vault, wall: { now }, monotonic: { .now })
+        defer { viewer.setActive(false) }
+        viewer.update(thread, deadline: nil)
+        try await viewer.openVideo(item.id, now: now)
+        let player = try XCTUnwrap(viewer.video)
+        await player.play()
+        XCTAssertNotNil(player.layer.player?.currentItem)
+        let opened = try await client.state()
+        XCTAssertEqual(opened.history[item.id]?.deadline, now + 3600)
+        now += 3600
+        try await viewer.sweep()
+        XCTAssertNil(viewer.video)
+        let expired = try await client.state()
+        XCTAssertTrue(expired.history[item.id] == nil && expired.videos[item.id] == nil && expired.videoAssets[item.id] == nil)
+        let path = try client.vault.videoFiles.committed.appending(path: item.id.uuidString)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: path.path))
     }
 
     private func checkViews(_ client: Client, in id: UUID, text: UUID, body: String, policy: ChatPolicy,
@@ -390,11 +703,12 @@ final class IntegrationTests: XCTestCase {
         return try PhotoCodec.prepare(bytes)
     }
 
-    // The private probe returns the full tables (including serialized receipts),
-    // the R2 objects and the sealed control packets for a second, decoded scan.
+    // Video bytes stay in R2. The disposable probe reports their lengths and
+    // hashes alongside the routing tables, packets and photo ciphertext.
     private func inspect(_ endpoint: URL, packets: [UUID] = [], photos: [UUID: SealedPhoto] = [:],
                          group: UUID? = nil, recipients: Set<UUID> = [], members: Int = 3,
-                         verificationPeer: UUID? = nil, timer: UUID? = nil) async throws -> [Data] {
+                         verificationPeer: UUID? = nil, timer: UUID? = nil, video: VideoSend? = nil,
+                         parts: [VideoManifest.Part]? = nil) async throws -> [Data] {
         let session = URLSession(configuration: .ephemeral)
         defer { session.invalidateAndCancel() }
         let (bytes, _) = try await session.data(from: endpoint.appending(path: "inspection"))
@@ -403,8 +717,56 @@ final class IntegrationTests: XCTestCase {
         let controls = try XCTUnwrap(json["controls"] as? [String])
         let queues = try XCTUnwrap(json["queues"] as? [String: [[String: Any]]])
         let directory = try XCTUnwrap(json["directory"] as? [String: [[String: Any]]])
+        // Include nested JSON (such as a serialized reservation) in the scan.
+        let routing = String(decoding: bytes, as: UTF8.self).replacingOccurrences(of: "\\", with: "")
+        for field in ["quality", "hasAudio", "durationMS", "playback", "retention", "mediaType", "codec",
+                      "dynamicRange", "width", "height", "fps", "bitRate", "audioCodec", "audioBitRate"] {
+            XCTAssertFalse(routing.contains("\"\(field)\""), "Plaintext video field in relay storage")
+        }
+        if let video {
+            // Spent group grants persist for retries during the subsequent direct exchange.
+            let uploadID = try XCTUnwrap(video.uploadID).relayID
+            let grants = try XCTUnwrap(directory["video_grants"]).filter { $0["uploadID"] as? String == uploadID }
+            XCTAssertEqual(grants.count, video.copies.count)
+            for copy in video.copies {
+                let grant = try XCTUnwrap(grants.first { $0["deliveryID"] as? String == copy.deliveryID.relayID })
+                XCTAssertTrue(grant["recipient"] as? String == copy.peer.id.relayID)
+                XCTAssertTrue(grant["actor"] as? String == video.sender.id.relayID)
+                let expected = recipients.contains(copy.peer.id) ? "published" : "spent"
+                XCTAssertEqual(grant["state"] as? String, expected)
+            }
+        }
+        if let parts {
+            // The previous upload may still be awaiting its deletion alarm. The
+            // wrapper checks that all prefixes and delete jobs eventually disappear.
+            let pending = try XCTUnwrap(directory["video_deletes"]).compactMap { $0["prefix"] as? String }
+            let binaries = try XCTUnwrap(json["videoParts"] as? [String: [String: Any]]).filter { key, _ in
+                !pending.contains { key.hasPrefix($0 + "/") }
+            }
+            XCTAssertEqual(binaries.count, parts.count)
+            if !parts.isEmpty {
+                let uploadCopies = Set(binaries.keys.map { $0.split(separator: "/").dropLast().joined(separator: "/") }).count
+                XCTAssertEqual(uploadCopies, 1)
+                let uploads = try XCTUnwrap(directory["video_uploads"]).filter { $0["state"] as? String != "spent" }
+                XCTAssertEqual(uploads.count, 1)
+                let upload = try XCTUnwrap(uploads.first)
+                if let video {
+                    XCTAssertTrue(upload["uploadID"] as? String == video.uploadID?.relayID)
+                    XCTAssertEqual(upload["deadline"] as? Int64, video.deadline)
+                }
+                let prefix = try XCTUnwrap(upload["prefix"] as? String)
+                for part in parts {
+                    let object = try XCTUnwrap(binaries[prefix + "/\(part.index)"])
+                    XCTAssertEqual(object["size"] as? Int, part.size)
+                    XCTAssertTrue(object["digest"] as? String == part.digest.base64EncodedString())
+                }
+            }
+        }
         let decoded = try objects.mapValues { try XCTUnwrap(Data(base64Encoded: $0)) }
-        let messages = packets + photos.keys
+        var messages = packets + photos.keys
+        // A direct inbox row carries the delivery ID. A group receipt carries the shared message ID.
+        let videoID = video?.batch == nil ? video?.copies.first?.deliveryID : video?.messageID
+        if let videoID, !recipients.isEmpty { messages.append(videoID) }
         let copies = group == nil ? 1 : recipients.count
         XCTAssertEqual(objects.count, (messages.count + photos.count) * copies)
         var seen: [UUID: Set<String>] = [:]
@@ -430,7 +792,12 @@ final class IntegrationTests: XCTestCase {
                 let packet = try XCTUnwrap(decoded[prefix + "/packet"])
                 XCTAssertFalse(packet.isEmpty)
                 XCTAssertTrue(sealed.insert(packet).inserted)
-                XCTAssertEqual(row["attachmentID"] is String, photos[message] != nil)
+                let isVideo = videoID == message
+                XCTAssertEqual(row["attachmentID"] is String, photos[message] != nil || isVideo)
+                if isVideo, let video {
+                    XCTAssertTrue(row["videoUploadID"] as? String == video.uploadID?.relayID)
+                    XCTAssertTrue(video.copies.contains { $0.peer.id.relayID == recipient && $0.deliveryID == delivery })
+                }
                 XCTAssertTrue(decoded[prefix + "/attachment"] == photos[message]?.ciphertext)
             }
         }
