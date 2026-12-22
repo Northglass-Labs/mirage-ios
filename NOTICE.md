@@ -12,7 +12,7 @@ The [Mirage iOS repository](https://github.com/Northglass-Labs/mirage-ios) conta
 
 **22 December 2026 · Initial public source based on 0.1.0 (1).** This edition removes operator-specific relay and team settings, substitutes example bundle identifiers and a generic camera queue label, adds a client source notice in Settings, and adjusts local testing instructions for the standalone client. The app does not ship a relay implementation.
 
-**22 December 2026 · Local 0.1.0 (3) candidate.** Adds open account setup, single-use friend links with approval, encrypted video for direct and group chats, microphone and disk-space disclosures, updated protocol examples and tests. The [Associated Domains template](ios/Configuration/FriendLinks.entitlements.example) is optional. Signing and relay settings remain local.
+**22 December 2026 · 0.1.0 (3).** Adds open account setup, single-use friend links with approval, encrypted video for direct and group chats, microphone and disk-space disclosures, updated protocol examples and tests. Updates camera startup, full-screen review and the group creation button. The [Associated Domains template](ios/Configuration/FriendLinks.entitlements.example) supports opening friend links directly. Signing and relay settings remain local.
 
 ## libsignal and dependencies
 

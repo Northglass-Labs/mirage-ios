@@ -44,7 +44,7 @@ xcodebuild test -project ios/Mirage.xcodeproj -scheme Mirage \
   -parallel-testing-enabled NO
 ```
 
-For an unsigned device build of the local 0.1.0 (3) candidate, override the template’s build number on the command line.
+For an unsigned device build of Mirage 0.1.0 (3), override the template’s build number on the command line.
 
 ```sh
 xcodebuild build -project ios/Mirage.xcodeproj -scheme Mirage \
