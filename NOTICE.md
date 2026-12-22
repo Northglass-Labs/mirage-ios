@@ -1,0 +1,24 @@
+# Mirage for iOS
+
+Copyright © 2026 Mirage contributors
+
+SPDX-License-Identifier: AGPL-3.0-only
+
+You may redistribute and modify Mirage for iOS under version 3 of the GNU Affero General Public License. This program is distributed without warranty, including any implied warranty of merchantability or fitness for a particular purpose. See [LICENSE](LICENSE) for the complete terms. Third-party components retain their respective copyright and license notices.
+
+## Source and build information
+
+The [Mirage iOS repository](https://github.com/Northglass-Labs/mirage-ios) contains the app, SignalKit adapter, tests, Xcode project, build settings, protocol definitions and [build instructions](README.md). Use the source revision matching your build.
+
+**22 December 2026 · Initial public source based on 0.1.0 (1).** This edition removes operator-specific relay and team settings, substitutes example bundle identifiers and a generic camera queue label, adds a client source notice in Settings, and adjusts local testing instructions for the standalone client. The app does not ship a relay implementation.
+
+## libsignal and dependencies
+
+libsignal is copyright © 2020–2026 Signal Messenger, LLC. Mirage uses the unmodified Swift package and native iOS XCFramework at version 0.110.0 under [AGPL-3.0-only](https://github.com/signalapp/libsignal/blob/v0.110.0/LICENSE).
+
+- [Exact upstream source](https://github.com/signalapp/libsignal/tree/8e12b1526f34313ca1d5a59dcea355e47caecde8) and [SwiftPM revision](ios/Mirage.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved)
+- [Native artifact URL and checksum](ios/SignalKit/Package.swift), [Rust dependency lockfile](https://github.com/signalapp/libsignal/blob/v0.110.0/Cargo.lock) and [Swift integration guide](https://github.com/signalapp/libsignal/blob/v0.110.0/swift/README.md)
+- [Native library build script](https://github.com/signalapp/libsignal/blob/v0.110.0/swift/build_ffi.sh) and [XCFramework packaging script](https://github.com/signalapp/libsignal/blob/v0.110.0/swift/build_xcframework.py)
+- [Bundled license and dependency acknowledgments](ios/Mirage/Settings.bundle/Libsignal.plist), also available in iOS Settings under **Apps → Mirage → libsignal licenses**
+
+Signal does not support third-party use of libsignal. See the [upstream project](https://github.com/signalapp/libsignal/tree/v0.110.0).

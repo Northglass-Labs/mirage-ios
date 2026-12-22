@@ -1,0 +1,133 @@
+import Foundation
+import SignalKit
+
+enum GroupContent: Sendable {
+    case text(String)
+    case photo(SealedPhoto, seconds: Int?, retention: Retention)
+    case timer(ChatDuration)
+
+    var ciphertext: Data? {
+        if case let .photo(image, _, _) = self { return image.ciphertext }
+        return nil
+    }
+}
+
+// Only encoded inside Signal. Nesting the routing context keeps the wire shape
+// disjoint from direct messages, introductions and verification controls.
+struct GroupPacket: Codable, Sendable {
+    enum Payload: Codable, Sendable {
+        case text(String, ChatPolicy)
+        case photo(Snap)
+    }
+
+    let version: Int
+    let context: GroupMessageContext
+    let deliveryID: UUID
+    let issuedAt: Int64
+    let expiresAt: Int64
+    let payload: Payload
+
+    func validate(expected: GroupMessageContext, receipt: GroupReceipt, envelope: Envelope,
+                  now: Int64) throws -> (ChatItem.Content, ChatPolicy?, Snap?) {
+        guard version == 1, context == expected, deliveryID == receipt.deliveryID, expiresAt == receipt.expiresAt,
+              ChatPacket.validWindow(issuedAt: issuedAt, expiresAt: expiresAt,
+                                     relayExpiry: envelope.expiresAt, now: now) else {
+            throw Relay.Failure.invalidResponse
+        }
+        switch payload {
+        case let .text(text, policy):
+            guard ChatPacket.isValidText(text), envelope.ciphertext == nil, envelope.attachmentID == nil,
+                  receipt.expectedPolicy == PolicyStamp(policy), policy.revision != 0 || policy == .initial
+            else { throw Relay.Failure.invalidResponse }
+            return (.text(text), policy, nil)
+        case let .photo(snap):
+            guard let bytes = envelope.ciphertext, snap.groupID == context.groupID,
+                  snap.senderID == context.sender.id, snap.recipientID == context.owner.id,
+                  snap.messageID == context.messageID, snap.issuedAt == issuedAt, snap.expiresAt == expiresAt,
+                  snap.attachmentID.relayID == envelope.attachmentID,
+                  snap.policy.map(PolicyStamp.init) == receipt.expectedPolicy else {
+                throw Snap.Failure.invalidDescriptor
+            }
+            try PhotoCodec.verifyDigest(bytes, expected: snap.digest)
+            return (.photo(retention: snap.retention, seconds: snap.seconds), snap.policy, snap)
+        }
+    }
+}
+
+extension LocalState {
+    mutating func recordGroup(_ content: ChatItem.Content, context: GroupMessageContext, id: UUID,
+                              issuedAt: Int64, policy: ChatPolicy?, photo: Snap? = nil,
+                              progress: GroupProgress? = nil, verifiedSender: Contact? = nil) {
+        let outgoing = context.sender == context.owner
+        var expiry: Date?
+        if let photo {
+            attachmentIDs.insert(id)
+            if !outgoing || photo.retention == .saved { inbox.append(StoredPhoto(snap: photo, assetID: id)) }
+            if photo.retention != .saved { expiry = Date(timeIntervalSince1970: Double(photo.expiresAt) / 1000) }
+        }
+        history[id] = ChatItem(id: id, peer: context.groupID, issuedAt: issuedAt, content: content, policy: policy,
+                               temporaryExpiry: expiry, status: outgoing ? .queued : nil, group: context,
+                               senderGeneration: verifiedSender?.suspensionGeneration ?? viewingGrant(for: context),
+                               progress: progress)
+    }
+
+    mutating func receiveGroup(_ envelope: Envelope, receipt: GroupReceipt, localID: UUID,
+                               now: Int64, ready: Set<UUID>) throws -> Exchange.Action {
+        let me = try enrolled().card, peer = receipt.sender.id
+        guard envelope.group == receipt else { throw Relay.Failure.invalidResponse }
+        guard let group = groups[receipt.groupID], !group.active || ready.contains(receipt.groupID)
+        else { return .skip }
+        if receipt.verificationPeer != nil {
+            return try acceptVerification(receipt, envelope: envelope, now: now) ? .acknowledge : .skip
+        }
+        guard receipt.sender.id != me.id, receipt.recipient.id == me.id,
+              envelope.sender == peer.relayID, envelope.recipient == me.id.relayID,
+              envelope.deliveryID == receipt.deliveryID.relayID,
+              receipt.expectedPolicy?.valid != false,
+              try envelope.digest(sender: peer) == receipt.digest else { throw Relay.Failure.invalidResponse }
+
+        guard let contact = contacts[peer], let context = group.authorize(receipt, me: me, contact: contact, now: now)
+        else { return .deferContent }
+        // Active devices can still fetch a newer setting. After removal the
+        // snapshot is unavailable. For an authorized historical copy, validate
+        // its embedded policy against the admission below without promoting it.
+        if group.active, let stamp = receipt.expectedPolicy, stamp > PolicyStamp(group.roster.policy) {
+            return .deferContent
+        }
+        let packet = Packet(kind: envelope.kind, bytes: envelope.packet)
+        guard try checkIdentity(packet, from: peer) else { return .skip }
+        let engine = SignalEngine(id: me.id, records: records, pins: [peer: context.sender.card.identityKey])
+        let bytes = try engine.open(packet, from: peer)
+        let decoded = try JSONDecoder().decode(GroupPacket.self, from: bytes)
+        let (content, policy, photo) = try decoded.validate(expected: context, receipt: receipt,
+                                                            envelope: envelope, now: now)
+        if let policy, PolicyStamp(policy) == PolicyStamp(group.roster.policy), policy != group.roster.policy {
+            throw ChatPacket.Failure.invalidPolicy
+        }
+        // An embedded historical duration governs only this copy. Only a verified
+        // group-read setting may change the group policy.
+        let message = Receipt.group(id: receipt.groupID, sender: receipt.sender, message: receipt.messageID)
+        if receipts[message] == nil {
+            recordGroup(content, context: context, id: localID, issuedAt: decoded.issuedAt, policy: policy, photo: photo,
+                        verifiedSender: contact)
+        }
+        records = try engine.records()
+        receipts[message] = max(receipts[message] ?? 0, receipt.expiresAt)
+        receipts[.delivery(sender: peer, id: receipt.deliveryID)] = receipt.expiresAt
+        return .acknowledge
+    }
+}
+
+private extension GroupState {
+    func authorize(_ receipt: GroupReceipt, me: Card, contact: Contact, now: Int64) -> GroupMessageContext? {
+        guard let proof = receipt.proof(from: contact.card, to: me) else { return nil }
+        let context = GroupMessageContext(groupID: proof.groupID, revision: receipt.revision,
+                                          messageID: receipt.messageID, sender: proof.sender, owner: proof.recipient)
+        if active, context.matches(roster) {
+            return context.verified(by: contact, proofs: proofs) ? context : nil
+        }
+        guard let index = archivedIndex(for: proof, revision: receipt.revision, now: now),
+              context.verified(by: contact, proofs: previous[index].proofs) else { return nil }
+        return context
+    }
+}

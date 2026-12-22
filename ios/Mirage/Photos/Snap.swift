@@ -1,0 +1,93 @@
+import Foundation
+
+enum Retention: String, Codable, CaseIterable, Sendable {
+    case once
+    case replay
+    case saved
+}
+
+// Authenticated inside the Signal message. Attachment ciphertext travels separately.
+struct Snap: Codable, Sendable, Equatable {
+    static let lifetimeMilliseconds: Int64 = 86_400_000
+
+    let version: Int
+    let groupID: UUID?
+    let messageID: UUID
+    let attachmentID: UUID
+    let senderID: UUID
+    let recipientID: UUID
+    let issuedAt: Int64
+    let expiresAt: Int64
+    let mediaType: String
+    let digest: Data
+    let key: Data
+    let seconds: Int?
+    let retention: Retention
+    let policy: ChatPolicy?
+
+    enum Failure: Error {
+        case invalidDescriptor
+    }
+
+    init(senderID: UUID, recipientID: UUID, issuedAt: Int64,
+         digest: Data, key: Data, seconds: Int? = 10, retention: Retention = .once,
+         messageID: UUID = UUID(), attachmentID: UUID = UUID(), policy: ChatPolicy? = nil,
+         groupID: UUID? = nil) throws {
+        let (expiresAt, overflow) = issuedAt.addingReportingOverflow(Self.lifetimeMilliseconds)
+        guard !overflow else { throw Failure.invalidDescriptor }
+        self.version = groupID == nil ? 1 : 2
+        self.groupID = groupID
+        self.messageID = messageID
+        self.attachmentID = attachmentID
+        self.senderID = senderID
+        self.recipientID = recipientID
+        self.issuedAt = issuedAt
+        self.expiresAt = expiresAt
+        self.mediaType = "image/jpeg"
+        self.digest = digest
+        self.key = key
+        self.seconds = seconds
+        self.retention = retention
+        self.policy = retention == .saved ? policy ?? .initial : policy
+        try validate()
+    }
+
+    init(from decoder: any Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        version = try values.decode(Int.self, forKey: .version)
+        groupID = try values.decodeIfPresent(UUID.self, forKey: .groupID)
+        messageID = try values.decode(UUID.self, forKey: .messageID)
+        attachmentID = try values.decode(UUID.self, forKey: .attachmentID)
+        senderID = try values.decode(UUID.self, forKey: .senderID)
+        recipientID = try values.decode(UUID.self, forKey: .recipientID)
+        issuedAt = try values.decode(Int64.self, forKey: .issuedAt)
+        expiresAt = try values.decode(Int64.self, forKey: .expiresAt)
+        mediaType = try values.decode(String.self, forKey: .mediaType)
+        digest = try values.decode(Data.self, forKey: .digest)
+        key = try values.decode(Data.self, forKey: .key)
+        seconds = try values.decodeIfPresent(Int.self, forKey: .seconds)
+        retention = try values.decode(Retention.self, forKey: .retention)
+        policy = try values.decodeIfPresent(ChatPolicy.self, forKey: .policy)
+        try validate()
+    }
+
+    private func validate() throws {
+        guard version == (groupID == nil ? 1 : 2), mediaType == "image/jpeg",
+              digest.count == 32, key.count == 32,
+              issuedAt >= 0, expiresAt > issuedAt,
+              expiresAt - issuedAt <= Self.lifetimeMilliseconds else {
+            throw Failure.invalidDescriptor
+        }
+        if let seconds, !(1...10).contains(seconds) {
+            throw Failure.invalidDescriptor
+        }
+        guard (retention == .saved) == (policy != nil) else { throw Failure.invalidDescriptor }
+        if let policy, groupID != nil {
+            guard PolicyStamp(policy).valid, policy.revision > 0 || policy == .initial else {
+                throw Failure.invalidDescriptor
+            }
+        } else if policy?.isValid(between: senderID, and: recipientID) == false {
+            throw Failure.invalidDescriptor
+        }
+    }
+}

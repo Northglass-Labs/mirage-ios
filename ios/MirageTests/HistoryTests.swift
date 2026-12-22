@@ -1,0 +1,228 @@
+import Security
+import SignalKit
+import XCTest
+@testable import Mirage
+
+@MainActor
+final class HistoryTests: XCTestCase {
+    private let namespace = UUID()
+    private let me = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
+    private let peer = UUID(uuidString: "00000000-0000-0000-0000-000000000002")!
+    private let sent = Date(timeIntervalSince1970: 1_000)
+    private var short: ChatPolicy { ChatPolicy(duration: .fiveMinutes, revision: 1, author: me) }
+
+    override func tearDown() async throws {
+        SecItemDelete([kSecClass: kSecClassGenericPassword, kSecAttrService: "Mirage.Vault",
+                       kSecAttrAccount: namespace.uuidString] as CFDictionary)
+        try? FileManager.default.removeItem(at: URL.applicationSupportDirectory.appending(path: namespace.uuidString))
+    }
+
+    private func device(talkingTo other: UUID) -> LocalState {
+        var state = LocalState()
+        state.contacts[other] = Contact(card: Card(id: other, identityKey: Data()),
+                                        isFriend: true, localVerified: true, remoteVerified: true)
+        return state
+    }
+
+    func testChoicesAndFirstRead() throws {
+        XCTAssertEqual(ChatDuration.allCases.map(\.rawValue), [300, 3600, 86400, 604800, 1209600, 2592000, 0])
+        for invalid in ["-300", "1", "301"] {
+            XCTAssertThrowsError(try JSONDecoder().decode(ChatDuration.self, from: Data(invalid.utf8)))
+        }
+        let firstRead = sent + 600
+        for duration in ChatDuration.allCases {
+            let id = UUID()
+            var sender = device(talkingTo: peer)
+            var receiver = device(talkingTo: me)
+            XCTAssertEqual(sender.policy(for: peer).duration.rawValue, 86400)
+            let policy = ChatPolicy(duration: duration, revision: 1, author: me)
+            sender.record(.text("Hello"), id: id, peer: peer, issuedAt: 1_000_000, outgoing: true, policy: policy)
+            receiver.record(.text("Hello"), id: id, peer: me, issuedAt: 1_000_000, outgoing: false, policy: policy)
+            XCTAssertNil(receiver.sweepPhotos(at: firstRead))
+            XCTAssertEqual(receiver.history[id]?.isUnread, true)
+            receiver.markSeen(id, at: firstRead)
+            receiver.markSeen(id, at: firstRead + 60)
+            XCTAssertEqual(receiver.history[id]?.isUnread, false)
+            XCTAssertEqual(receiver.history[id]?.seenAt, firstRead)
+            let interval = TimeInterval(duration.rawValue)
+            XCTAssertEqual(sender.history[id]?.deadline, duration == .never ? nil : sent + interval)
+            XCTAssertEqual(receiver.history[id]?.deadline, duration == .never ? nil : firstRead + interval)
+        }
+    }
+
+    func testConcurrentSettingsAndSweep() {
+        var left = device(talkingTo: peer)
+        var right = device(talkingTo: me)
+        let never = ChatPolicy(duration: .never, revision: 1, author: peer)
+        let old = UUID(), unread = UUID(), neverExpires = UUID()
+        left.record(.text("Old"), id: old, peer: peer, issuedAt: 1_000_000, outgoing: true, policy: short)
+        left.merge(never, for: peer)
+        right.merge(never, for: me)
+        right.merge(short, for: me)
+        XCTAssertEqual(left.policy(for: peer), right.policy(for: me))
+        XCTAssertEqual(left.policy(for: peer), never)
+
+        left.record(.text("Kept"), id: neverExpires, peer: peer, issuedAt: 1_001_000, outgoing: true, policy: never)
+        left.record(.text("Unread"), id: unread, peer: peer, issuedAt: 1_000_000, outgoing: false, policy: short)
+        XCTAssertEqual(left.policy(for: peer), never)
+        XCTAssertEqual(left.sweepPhotos(at: sent + 299), sent + 300)
+        XCTAssertNil(left.sweepPhotos(at: sent + 300))
+        XCTAssertEqual(Set(left.history.keys), [unread, neverExpires])
+        let newer = ChatPolicy(duration: .oneHour, revision: 2, author: me)
+        left.merge(newer, for: peer)
+        left.merge(never, for: peer)
+        XCTAssertEqual(left.policy(for: peer), newer)
+        left.markSeen(unread, at: sent + 400)
+        XCTAssertNil(left.sweepPhotos(at: sent + 700))
+        XCTAssertEqual(Set(left.history.keys), [neverExpires])
+    }
+
+    func testRestartAndStatus() async throws {
+        let vault = try Vault(namespace: namespace)
+        let notice = UUID(), text = UUID(), now = sent, other = peer, policy = short
+        let initial = device(talkingTo: peer)
+        let packet = Outgoing(deliveryID: notice, expiresAt: 87_400_000,
+                              packet: Packet(kind: 2, bytes: Data([1])), attachmentID: nil)
+        try await vault.transaction { state in
+            state = initial
+            state.record(.setting, id: notice, peer: other, issuedAt: 1_000_000, outgoing: true, policy: policy)
+            state.contacts[other]?.outbox.append(packet)
+            state.statuses[notice] = SendRecord(recipient: other, issuedAt: 1_000_000, status: .queued)
+            state.finish(packet, peer: other, status: .sent)
+            state.record(.text("Hello"), id: text, peer: other, issuedAt: 1_000_000, outgoing: false, policy: policy)
+            state.markSeen(text, at: now + 60)
+        }
+        let restarted = try Vault(namespace: namespace)
+        var state = try await restarted.transaction { $0 }
+        XCTAssertEqual(state.history[notice]?.content, .setting)
+        XCTAssertEqual(state.history[notice]?.status, .sent)
+        XCTAssertEqual(state.statuses[notice]?.status, .sent)
+        XCTAssertEqual(state.policy(for: peer), short)
+        XCTAssertEqual(state.history[text]?.content, .text("Hello"))
+        state.markSeen(text, at: sent + 150)
+        XCTAssertEqual(state.history[text]?.deadline, sent + 360)
+        XCTAssertNil(state.sweepPhotos(at: sent + 360))
+        XCTAssertNil(state.history[text])
+    }
+
+    private func snap(_ retention: Retention, policy: ChatPolicy? = nil) throws -> Snap {
+        try Snap(senderID: me, recipientID: peer, issuedAt: 1_000_000, digest: Data(repeating: 1, count: 32),
+                 key: Data(repeating: 2, count: 32), retention: retention, policy: policy)
+    }
+
+    func testAuthenticatedSavedPolicyOnly() throws {
+        let saved = try snap(.saved, policy: short)
+        let encoded = try JSONEncoder().encode(saved)
+        XCTAssertEqual(try JSONDecoder().decode(Snap.self, from: encoded).policy, short)
+        XCTAssertNil(try snap(.once).policy)
+        XCTAssertThrowsError(try snap(.replay, policy: short))
+        XCTAssertThrowsError(try snap(.saved, policy: ChatPolicy(duration: .never, revision: 1, author: UUID())))
+        XCTAssertThrowsError(try snap(.saved, policy: ChatPolicy(duration: .never, revision: 0, author: nil)))
+        XCTAssertThrowsError(try snap(.saved, policy: ChatPolicy(duration: .oneHour, revision: 1, author: nil)))
+        var fields = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        fields["retention"] = "once"
+        XCTAssertThrowsError(try JSONDecoder().decode(Snap.self, from: JSONSerialization.data(withJSONObject: fields)))
+        fields["retention"] = "saved"
+        fields["policy"] = nil
+        XCTAssertThrowsError(try JSONDecoder().decode(Snap.self, from: JSONSerialization.data(withJSONObject: fields)))
+    }
+
+    func testSenderMarkerSurvivesUploadWithoutRetainingPhoto() throws {
+        var state = device(talkingTo: peer)
+        let snap = try snap(.once)
+        let id = snap.attachmentID
+        let upload = Outgoing(deliveryID: UUID(), expiresAt: snap.expiresAt,
+                              packet: Packet(kind: 2, bytes: Data([1])), attachmentID: id)
+        state.recordPhoto(StoredPhoto(snap: snap, assetID: id), outgoing: true)
+        state.contacts[peer]?.outbox.append(upload)
+        XCTAssertTrue(state.inbox.isEmpty)
+        XCTAssertEqual(state.history[id]?.status, .queued)
+        state.finish(upload, peer: peer, status: .sent)
+        XCTAssertTrue(state.attachmentIDs.isEmpty)
+        XCTAssertEqual(state.history[id]?.status, .sent)
+        XCTAssertEqual(state.sweepPhotos(at: sent + 86_399), sent + 86_400)
+        XCTAssertNil(state.sweepPhotos(at: sent + 86_400))
+        XCTAssertTrue(state.history.isEmpty)
+    }
+
+    func testQueuedSavedCopyLosesKeyBeforeDelivery() async throws {
+        let vault = try Vault(namespace: namespace)
+        let snap = try snap(.saved, policy: short)
+        let id = snap.attachmentID, other = peer, now = sent
+        let outgoing = Outgoing(deliveryID: UUID(), expiresAt: snap.expiresAt,
+                                packet: Packet(kind: 2, bytes: Data([1])), attachmentID: id)
+        let initial = device(talkingTo: peer)
+        try await vault.transaction(staging: Data([9]), id: id) { state in
+            state = initial
+            state.recordPhoto(StoredPhoto(snap: snap, assetID: id), outgoing: true)
+            state.contacts[other]?.outbox.append(outgoing)
+            state.statuses[outgoing.deliveryID] = SendRecord(recipient: other, issuedAt: 1_000_000,
+                                                              status: .queued, assetID: id)
+        }
+        let expired = try await vault.transaction { state in
+            _ = state.sweepPhotos(at: now + 300)
+            return state
+        }
+        XCTAssertTrue(expired.inbox.isEmpty)
+        XCTAssertNil(expired.history[id])
+        XCTAssertNil(expired.statuses[outgoing.deliveryID]?.assetID)
+        XCTAssertEqual(expired.contacts[peer]?.outbox.first?.attachmentID, id)
+        let file = try await vault.read(id)
+        XCTAssertEqual(file, Data([9]))
+        try await vault.transaction { $0.finish(outgoing, peer: other, status: .sent) }
+        let removed = try? await vault.read(id)
+        XCTAssertNil(removed)
+    }
+
+    func testPhotoClocksAndSpentMarkers() throws {
+        var state = device(talkingTo: me)
+        let saved = StoredPhoto(snap: try snap(.saved, policy: short), assetID: UUID())
+        let replay = StoredPhoto(snap: try snap(.replay), assetID: UUID())
+        for photo in [saved, replay] {
+            state.recordPhoto(photo, outgoing: false)
+            state.receipts[.message(sender: me, id: photo.snap.messageID)] = photo.snap.expiresAt
+        }
+        XCTAssertNil(state.history[saved.id]?.deadline)
+        state.contacts[me]?.changed = true
+        state.markSeen(saved.id, at: sent)
+        XCTAssertEqual(state.sweepPhotos(at: sent + 600), sent + 86_400)
+        XCTAssertEqual(state.history[saved.id]?.isUnread, true)
+        state.contacts[me]?.changed = false
+        state.markSeen(saved.id, at: sent + 600)
+        state.spend(replay, at: sent + 700)
+        XCTAssertEqual(state.history[replay.id]?.isUnread, false)
+        XCTAssertEqual(state.history[replay.id]?.deadline, sent + 86_400)
+        XCTAssertEqual(state.sweepPhotos(at: sent + 700), sent + 900)
+        XCTAssertEqual(state.sweepPhotos(at: sent + 900), sent + 86_400)
+        XCTAssertTrue(state.inbox.isEmpty)
+        XCTAssertTrue(state.attachmentIDs.isEmpty)
+        XCTAssertEqual(state.receipts.count, 2)
+        let setting = try XCTUnwrap(state.history.values.first { $0.content == .setting })
+        XCTAssertEqual(Set(state.history.keys), [setting.id, replay.id])
+        XCTAssertNil(state.sweepPhotos(at: sent + 86_400))
+        XCTAssertEqual(state.history, [setting.id: setting])
+        XCTAssertTrue(state.receipts.isEmpty)
+    }
+
+    func testEarlierPhotoOrControlRepositionsNoticeWithoutChangingReadOrSendStatus() throws {
+        var state = device(talkingTo: me)
+        let other = UUID(), otherText = UUID(), text = UUID(), control = UUID()
+        state.contacts[other] = Contact(card: Card(id: other, identityKey: Data()),
+                                        isFriend: true, localVerified: true, remoteVerified: true)
+        let dayTwo: Int64 = 88_000_000
+        state.record(.text("later"), id: text, peer: me, issuedAt: dayTwo, outgoing: false, policy: short)
+        state.record(.text("different chat"), id: otherText, peer: other, issuedAt: dayTwo, outgoing: false,
+                     policy: ChatPolicy(duration: .never, revision: 1, author: other))
+        let notice = try XCTUnwrap(state.history.values.first { $0.peer == me && $0.content == .setting })
+        state.markSeen(notice.id, at: sent)
+        state.recordPhoto(StoredPhoto(snap: try snap(.saved, policy: short), assetID: UUID()), outgoing: false)
+        XCTAssertEqual(state.history[notice.id]?.issuedAt, 1_000_000)
+        state.record(.setting, id: control, peer: me, issuedAt: 500_000, outgoing: false, policy: short)
+        state.record(.setting, id: UUID(), peer: me, issuedAt: 500_000, outgoing: false, policy: short)
+        XCTAssertEqual(state.history[notice.id]?.issuedAt, 500_000)
+        XCTAssertEqual(state.history[notice.id]?.seenAt, sent)
+        XCTAssertNil(state.history[notice.id]?.status)
+        XCTAssertEqual(state.history.values.filter { $0.content == .setting }.count, 2)
+        XCTAssertEqual(state.history[text]?.issuedAt, dayTwo)
+    }
+}

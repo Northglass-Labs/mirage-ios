@@ -1,0 +1,88 @@
+import Foundation
+
+enum ChatDuration: Int, CaseIterable, Codable, Sendable {
+    case fiveMinutes = 300
+    case oneHour = 3_600
+    case oneDay = 86_400
+    case sevenDays = 604_800
+    case fourteenDays = 1_209_600
+    case thirtyDays = 2_592_000
+    case never = 0
+}
+
+struct ChatPolicy: Codable, Sendable, Equatable {
+    static let initial = ChatPolicy(duration: .oneDay, revision: 0, author: nil)
+
+    let duration: ChatDuration
+    let revision: UInt64
+    let author: UUID?
+
+    func isValid(between first: UUID, and second: UUID) -> Bool {
+        if revision == 0 { return self == .initial }
+        return revision < .max && (author == first || author == second)
+    }
+
+    func supersedes(_ other: ChatPolicy) -> Bool {
+        if revision != other.revision { return revision > other.revision }
+        return (author?.uuidString ?? "") > (other.author?.uuidString ?? "")
+    }
+}
+
+// Keep the grant for this particular copy, including both membership periods.
+// A future roster may no longer include the author or this device.
+struct GroupMessageContext: Codable, Equatable, Sendable {
+    let groupID: UUID
+    let revision: UInt64
+    let messageID: UUID
+    let sender: GroupMember
+    let owner: GroupMember
+
+    func matches(_ roster: GroupAudience) -> Bool {
+        groupID == roster.id && revision <= roster.revision &&
+            revision >= max(sender.startRevision, owner.startRevision) &&
+            roster.member(sender.id) == sender && roster.member(owner.id) == owner
+    }
+
+    func verified(by contact: Contact, proofs: Set<GroupProof>) -> Bool {
+        guard !contact.changed, contact.card == sender.card else { return false }
+        let proof = GroupProof(groupID: groupID, sender: sender, recipient: owner)
+        return contact.canSend || (proofs.contains(proof) && proofs.contains(proof.reversed))
+    }
+}
+
+struct ChatItem: Identifiable, Codable, Sendable, Equatable {
+    enum Content: Codable, Sendable, Equatable {
+        case text(String)
+        case setting
+        case photo(retention: Retention, seconds: Int?)
+    }
+
+    // Use local asset IDs for photos. History never contains the media key.
+    let id: UUID
+    let peer: UUID
+    var issuedAt: Int64
+    let content: Content
+    let policy: ChatPolicy?
+    let temporaryExpiry: Date?
+    var status: SendStatus?
+    var seenAt: Date?
+    var inferredNotice = false
+    var group: GroupMessageContext?
+    // A display grant for this authenticated copy, never a send or receive permission.
+    var senderGeneration: UUID?
+    var directAuthor: UUID?
+    var progress: GroupProgress?
+
+    var conversation: ConversationID { group.map { .group($0.groupID) } ?? .direct(peer) }
+    var author: UUID? { group?.sender.id ?? directAuthor ?? (outgoing ? nil : peer) }
+    var outgoing: Bool { status != nil }
+    var isUnread: Bool { !outgoing && seenAt == nil }
+    var sent: Date { Date(timeIntervalSince1970: Double(issuedAt) / 1000) }
+
+    var deadline: Date? {
+        if let temporaryExpiry { return temporaryExpiry }
+        guard content != .setting, let policy, policy.duration != .never,
+              let start = outgoing ? sent : seenAt else { return nil }
+        return start.addingTimeInterval(TimeInterval(policy.duration.rawValue))
+    }
+}

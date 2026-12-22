@@ -1,0 +1,378 @@
+{
+  "version": 1,
+  "transport": "Authenticated HTTPS POST with application/json and the existing X-Mirage-Device and Authorization headers. Keep IDs and credentials out of URLs. All UUIDs are lowercase, all bytes use standard padded Base64, and all times are integer Unix milliseconds. Examples use synthetic bytes.",
+  "limits": {
+    "minimumAtCreation": 3,
+    "capacity": 16,
+    "controlPacketBytes": 16384,
+    "changeRequestBytes": 524288,
+    "listAndReadRequestBytes": 8192,
+    "summariesPerPage": 25,
+    "openGroupsPerCreator": 100,
+    "recentChangeDigestsPerActor": 120,
+    "admissionRequestBytes": 8192,
+    "timerRequestBytes": 524288,
+    "uploadRequestBytes": 8388608,
+    "packetBytes": 65536,
+    "attachmentBytes": 5242908,
+    "outstandingManifestsPerSender": 2880,
+    "deliveriesPerSenderPerRollingHour": 120,
+    "pendingDeliveriesPerInbox": 100,
+    "deliveryWindowMilliseconds": 86400000,
+    "clockSkewMilliseconds": 300000,
+    "maximumRevision": 9007199254740991
+  },
+  "schemas": {
+    "UUID": "A lowercase 8-4-4-4-12 hexadecimal UUID string.",
+    "Revision": "A safe integer from 0 through maximumRevision. A membership revision starts at 1. expectedRevision must allow one more increment.",
+    "PolicyStamp": {
+      "revision": "Revision",
+      "author?": "UUID. Omit at revision 0 (default 24 hours). Required for all other revisions."
+    },
+    "GroupMember": {
+      "id": "Enrolled account UUID",
+      "period": "Random UUIDv4",
+      "startRevision": "Membership revision when this period began"
+    },
+    "ControlPacket": {
+      "kind": "2 (SignalMessage) or 3 (PreKeySignalMessage)",
+      "packet": "1–16384 decoded bytes of Signal ciphertext"
+    },
+    "GroupChange": {
+      "groupID": "UUID",
+      "changeID": "Random UUID",
+      "operation": "create | replace | remove | leave | close",
+      "target?": "GroupMember required only on remove. Match the entire active membership period.",
+      "expectedRevision": "Revision",
+      "expectedPolicy": "PolicyStamp",
+      "members?": "GroupMember[] required only on create and replace",
+      "copies?": "Object keyed by recipient UUID with ControlPacket values. Required only on create and replace."
+    },
+    "GroupHead": {
+      "groupID": "UUID",
+      "creator": "UUID",
+      "revision": "Revision",
+      "members": "GroupMember[]",
+      "policy": "PolicyStamp",
+      "closed": "Boolean"
+    },
+    "GroupPage": {
+      "capacity": "Maximum number of accounts per group including the creator",
+      "entries": "Array of objects with groupID, revision and policy from GroupHead",
+      "cursor?": "UUID of the last returned group when more entries remain"
+    },
+    "GroupSnapshot": {
+      "head": "GroupHead",
+      "introductionRevision": "Revision of the last create or replace, unchanged on leave or remove",
+      "copies": "A single entry keyed by the caller's UUID with a ControlPacket value. Empty object for the creator.",
+      "timer?": "TimerSetting for the caller only, when a later sealed setting exists. Its winning stamp is head.policy."
+    },
+    "GroupEntry": {
+      "recipient": "GroupMember",
+      "deliveryID": "Random UUID distinct for each recipient and delivery",
+      "digest": "Base64 of the SHA-256 delivery digest"
+    },
+    "GroupBatch": {
+      "groupID": "UUID",
+      "revision": "Membership revision",
+      "sender": "GroupMember for the authenticated account",
+      "messageID": "Random UUID unique to this logical message for this sender",
+      "expiresAt": "Original requested delivery expiry in Unix milliseconds",
+      "expectedPolicy?": "PolicyStamp required for texts, saved photos and timers. Omit for temporary photos and scoped verification.",
+      "verificationPeer?": "UUID of the sole intended peer for a scoped verification. Omit for all other batches.",
+      "entries": "GroupEntry[] sorted strictly by recipient.id in ascending lowercase UUID order"
+    },
+    "GroupAdmission": {
+      "messageID": "UUID from the admitted GroupBatch",
+      "deadline": "Earlier of the requested expiry and first admission plus 86400000 milliseconds"
+    },
+    "GroupUpload": {
+      "groupID": "UUID",
+      "messageID": "UUID of an admitted GroupBatch",
+      "delivery": "Existing /v1/send request from v1.json with the original expiresAt, deliveryID, recipient UUID, kind, packet and optional attachmentID and ciphertext together"
+    },
+    "GroupReceipt": {
+      "groupID": "UUID",
+      "revision": "Admitted membership revision",
+      "sender": "GroupMember at admission",
+      "messageID": "UUID",
+      "expiresAt": "Originally requested expiry, even if the effective delivery deadline is earlier",
+      "expectedPolicy?": "PolicyStamp when present in the batch",
+      "verificationPeer?": "UUID when present in the batch",
+      "recipient": "GroupMember at admission",
+      "deliveryID": "UUID",
+      "digest": "Base64 delivery digest for this recipient"
+    },
+    "TimerChange": {
+      "batch": "GroupBatch with expectedPolicy covering every other active member",
+      "policy": "PolicyStamp with revision expectedPolicy.revision + 1 and author sender.id",
+      "copies": "Object keyed by recipient UUID with one ControlPacket per entry. Compute each entry digest with that packet and no attachment."
+    },
+    "TimerSetting": {
+      "group": "GroupReceipt for the admitted setting",
+      "copy": "ControlPacket for the caller"
+    }
+  },
+  "membership": {
+    "create": "Choose a fresh groupID and submit expectedRevision 0, expectedPolicy revision 0 and 3–16 unique enrolled, unrevoked accounts including the caller. The authenticated caller becomes the creator. Revision 1 starts every period.",
+    "replace": "Only the creator may supply a replacement roster of 1–16 active accounts including the creator. A lone creator can manage the group but cannot post. Every change must match the current revision and policy stamp, and advances the membership revision by one.",
+    "periods": "Before sealing introductions, generate a fresh random UUIDv4 for each joining account and set startRevision to expectedRevision + 1. Keep both fields unchanged for continuous members. Period UUIDs must be unique within a roster. Additions cannot take any existing period. Always bind a membership to (groupID, id, period, startRevision), including for a returning member. An old startRevision is invalid on re-entry.",
+    "introductions": "Supply exactly one sealed copy per non-creator member. Include groupID, creator, recipient, new revision, members with periods and public cards, title and effective timer inside the ciphertext. Store the creator's copy locally. The relay keeps the latest copies independently of the inbox deadline. No plaintext title, duration, history or extra fields.",
+    "remove": "Only the creator may remove one other active member. Supply target with the exact id, period and startRevision, current expectedRevision and expectedPolicy. Omit members and copies. As with leave, advance the membership revision, prune the target's copies and preserve all surviving introductions and timer copies. A successful receipt has empty members and closed false. Read the current snapshot after success.",
+    "leave": "A non-creator may remove only themselves. Omit members and copies. Surviving introductions are valid only for the subset that still matches the current head. A successful leave receipt has empty members and closed false.",
+    "close": "The creator may close permanently. Omit members and copies. Clear all memberships and introductions. The receipt has empty members and closed true.",
+    "retry": "Persist the complete mutation before sending. The most recent 120 accepted changes per actor bind changeID to a SHA-256 digest of all validated fields, including member order and exact packets. JSON object key order is immaterial. Exact retries return the original receipt without reapplied changes. A receipt is not a current snapshot. Refresh before using it."
+  },
+  "digestVector": {
+    "tupleJSON": "[\"11111111-1111-4111-8111-111111111111\",\"22222222-2222-4222-8222-222222222222\",1800000000000,2,\"/+8=\",null,null]",
+    "digest": "CIY7vNVnnJSl/ChIynfedb4jndk2ptC/bqBpOWCASwg="
+  },
+  "delivery": {
+    "admit": "Freeze the displayed roster, timer and original expiry. All active members except the authenticated sender must appear exactly once with matching id, period and startRevision. A lone creator cannot send. Persist the exact batch and bytes before admission.",
+    "verification": "Only a verificationPeer batch can address a subset. Supply exactly one entry matching that other active member. Omit expectedPolicy and attachments. Phones must verify the encrypted confirmation binds the group and both identities and periods. A scoped receipt cannot carry user content.",
+    "policy": "The relay checks supplied policy stamps at admission. A batch without a stamp or verificationPeer can upload only a photo with an attachment. Recipients must also match encrypted content type and policy to the receipt, including the distinction between temporary and saved photos.",
+    "digest": "Use compact UTF-8 JSON of [sender.id,recipient.id,expiresAt,kind,packet,attachmentID,ciphertext] with unescaped slashes, no whitespace and explicit nulls for both missing attachment fields. Use the standard padded Base64 packet and ciphertext strings directly. Base64-encode the SHA-256 bytes. The manifest binds the deliveryID and group context separately.",
+    "expiry": "Request an expiry in the future up to 86400000 milliseconds plus 300000 milliseconds of clock skew. The immutable delivery deadline is capped at 24 hours from first admission. Use this deadline for delivery, list, fetch and retries. Compare encrypted context against the original expiry in group.expiresAt.",
+    "retry": "Resolve a lost admission by resubmitting exactly the same batch. Object field order is immaterial. During the original window an accepted batch can finish even after membership or policy changes. Each upload still checks authenticated sender, target revocation and exact bytes. Retry only outstanding recipients. Expired records are removed by alarm.",
+    "reservation": "Admission binds a group manifest but does not reserve its delivery IDs. For each sender, the first reservation in the shared ledger makes the ID exclusive to that DM, group delivery or timer copy for the life of the reservation. DMs and group deliveries reserve on upload after the inbox capacity check. Timer copies reserve when the setting is submitted. Conflicting use of a reserved ID returns 409 even for an earlier admitted manifest.",
+    "quota": "Reserving an ordinary or group delivery consumes one slot in the shared rolling sender quota after checking inbox space. Admission alone consumes one outstanding manifest. A full inbox uses no sender slot. The sender receives 204 only after the corresponding inbox accepts the upload. ACK and R2 retention follow v1.json.",
+    "fetch": "Authenticated /v1/fetch adds group containing the GroupReceipt only on group deliveries. /v1/list stays unchanged. Use the authenticated receipt and verify every encrypted routing field and both membership periods before showing content. Reject group packets on ordinary deliveries and the reverse."
+  },
+  "timers": {
+    "change": "Submit only /v1/group-timer for settings. Change membership, author, policy or bytes only in a fresh operation. The relay validates admission, charges each setting once and updates the winning snapshot in one transaction. It stores no setting in the message inbox. Never send plaintext duration.",
+    "creatorReset": "If only the creator remains and a departed author's setting cannot be verified, the creator can explicitly select a replacement duration. Submit the current membership revision and exact expectedPolicy to /v1/group-timer with entries [] and copies {}. Advance the policy revision by one and name the creator as author. Persist the proposal locally and confirm the winner before introducing new members. Empty /v1/group-admit requests remain forbidden.",
+    "order": "Start from the current expectedPolicy. Concurrent proposals for the same audience and base stamp use the greater revision then the lexicographically greater author UUID. The response is the winner at this operation. An exact retry within the window returns its original result. Refresh the head for the current winner.",
+    "recovery": "Keep the author's proposed setting locally. Each other member reads only their winning timer copy from group-read. The original deadline limits the mutation and retries. The winning setting remains current beyond that deadline and survives the author's departure. Verify the sealed setting against its receipt and head.policy, and apply it once.",
+    "membership": "Leave and remove prune only the departing person's copy. If the author's setting cannot be verified after departure, pause content and allow a fresh, explicit setting by a verified remaining member against the current stamp. Never infer a fallback duration. Replacement requires the current stamp and embeds the effective timer in every new introduction. Replacement and closure discard all old timer copies. The creator keeps the effective timer locally."
+  },
+  "routes": {
+    "/v1/group-change": {
+      "requestSchema": "GroupChange",
+      "responseSchema": "GroupHead",
+      "status": 200,
+      "request": {
+        "groupID": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        "changeID": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+        "operation": "create",
+        "expectedRevision": 0,
+        "expectedPolicy": { "revision": 0 },
+        "members": [
+          { "id": "11111111-1111-4111-8111-111111111111", "period": "44444444-4444-4444-8444-444444444444", "startRevision": 1 },
+          { "id": "22222222-2222-4222-8222-222222222222", "period": "55555555-5555-4555-8555-555555555555", "startRevision": 1 },
+          { "id": "33333333-3333-4333-8333-333333333333", "period": "66666666-6666-4666-8666-666666666666", "startRevision": 1 }
+        ],
+        "copies": {
+          "22222222-2222-4222-8222-222222222222": { "kind": 2, "packet": "AQI=" },
+          "33333333-3333-4333-8333-333333333333": { "kind": 3, "packet": "AwQ=" }
+        }
+      },
+      "response": {
+        "groupID": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        "creator": "11111111-1111-4111-8111-111111111111",
+        "revision": 1,
+        "members": [
+          { "id": "11111111-1111-4111-8111-111111111111", "period": "44444444-4444-4444-8444-444444444444", "startRevision": 1 },
+          { "id": "22222222-2222-4222-8222-222222222222", "period": "55555555-5555-4555-8555-555555555555", "startRevision": 1 },
+          { "id": "33333333-3333-4333-8333-333333333333", "period": "66666666-6666-4666-8666-666666666666", "startRevision": 1 }
+        ],
+        "policy": { "revision": 0 },
+        "closed": false
+      }
+    },
+    "/v1/group-list": {
+      "request": {},
+      "responseSchema": "GroupPage",
+      "status": 200,
+      "response": {
+        "capacity": 16,
+        "entries": [
+          { "groupID": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "revision": 1, "policy": { "revision": 0 } }
+        ]
+      },
+      "notes": "Only active memberships in ascending groupID order. For the next page pass only cursor. Start each sync with an empty object and check missing groups individually. Capacity is present even with no entries."
+    },
+    "/v1/group-read": {
+      "request": { "groupID": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" },
+      "responseSchema": "GroupSnapshot",
+      "status": 200,
+      "response": {
+        "head": {
+          "groupID": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+          "creator": "11111111-1111-4111-8111-111111111111",
+          "revision": 1,
+          "members": [
+            { "id": "11111111-1111-4111-8111-111111111111", "period": "44444444-4444-4444-8444-444444444444", "startRevision": 1 },
+            { "id": "22222222-2222-4222-8222-222222222222", "period": "55555555-5555-4555-8555-555555555555", "startRevision": 1 },
+            { "id": "33333333-3333-4333-8333-333333333333", "period": "66666666-6666-4666-8666-666666666666", "startRevision": 1 }
+          ],
+          "policy": { "revision": 0 },
+          "closed": false
+        },
+        "introductionRevision": 1,
+        "copies": {
+          "22222222-2222-4222-8222-222222222222": { "kind": 2, "packet": "AQI=" }
+        }
+      }
+    },
+    "/v1/group-admit": {
+      "requestSchema": "GroupBatch",
+      "responseSchema": "GroupAdmission",
+      "status": 200,
+      "request": {
+        "groupID": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        "revision": 1,
+        "sender": {
+          "id": "11111111-1111-4111-8111-111111111111",
+          "period": "44444444-4444-4444-8444-444444444444",
+          "startRevision": 1
+        },
+        "messageID": "99999999-9999-4999-8999-999999999999",
+        "expiresAt": 1800000000000,
+        "expectedPolicy": {
+          "revision": 0
+        },
+        "entries": [
+          {
+            "recipient": {
+              "id": "22222222-2222-4222-8222-222222222222",
+              "period": "55555555-5555-4555-8555-555555555555",
+              "startRevision": 1
+            },
+            "deliveryID": "77777777-7777-4777-8777-777777777777",
+            "digest": "CIY7vNVnnJSl/ChIynfedb4jndk2ptC/bqBpOWCASwg="
+          },
+          {
+            "recipient": {
+              "id": "33333333-3333-4333-8333-333333333333",
+              "period": "66666666-6666-4666-8666-666666666666",
+              "startRevision": 1
+            },
+            "deliveryID": "88888888-8888-4888-8888-888888888888",
+            "digest": "Bbo18Kc4uPqFLB0dvBGuaKA5HDpq1kywogJ8ru19mgg="
+          }
+        ]
+      },
+      "response": {
+        "messageID": "99999999-9999-4999-8999-999999999999",
+        "deadline": 1800000000000
+      }
+    },
+    "/v1/group-send": {
+      "requestSchema": "GroupUpload",
+      "status": 204,
+      "request": {
+        "groupID": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        "messageID": "99999999-9999-4999-8999-999999999999",
+        "delivery": {
+          "deliveryID": "77777777-7777-4777-8777-777777777777",
+          "recipient": "22222222-2222-4222-8222-222222222222",
+          "expiresAt": 1800000000000,
+          "kind": 2,
+          "packet": "/+8="
+        }
+      }
+    },
+    "/v1/fetch": {
+      "request": {
+        "deliveryID": "77777777-7777-4777-8777-777777777777"
+      },
+      "status": 200,
+      "response": {
+        "deliveryID": "77777777-7777-4777-8777-777777777777",
+        "recipient": "22222222-2222-4222-8222-222222222222",
+        "expiresAt": 1800000000000,
+        "kind": 2,
+        "packet": "/+8=",
+        "sender": "11111111-1111-4111-8111-111111111111",
+        "group": {
+          "groupID": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+          "revision": 1,
+          "sender": {
+            "id": "11111111-1111-4111-8111-111111111111",
+            "period": "44444444-4444-4444-8444-444444444444",
+            "startRevision": 1
+          },
+          "messageID": "99999999-9999-4999-8999-999999999999",
+          "expiresAt": 1800000000000,
+          "expectedPolicy": {
+            "revision": 0
+          },
+          "recipient": {
+            "id": "22222222-2222-4222-8222-222222222222",
+            "period": "55555555-5555-4555-8555-555555555555",
+            "startRevision": 1
+          },
+          "deliveryID": "77777777-7777-4777-8777-777777777777",
+          "digest": "CIY7vNVnnJSl/ChIynfedb4jndk2ptC/bqBpOWCASwg="
+        }
+      }
+    },
+    "/v1/group-timer": {
+      "requestSchema": "TimerChange",
+      "responseSchema": "PolicyStamp",
+      "status": 200,
+      "request": {
+        "batch": {
+          "groupID": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+          "revision": 1,
+          "sender": {
+            "id": "11111111-1111-4111-8111-111111111111",
+            "period": "44444444-4444-4444-8444-444444444444",
+            "startRevision": 1
+          },
+          "messageID": "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+          "expiresAt": 1800000000000,
+          "expectedPolicy": {
+            "revision": 0
+          },
+          "entries": [
+            {
+              "recipient": {
+                "id": "22222222-2222-4222-8222-222222222222",
+                "period": "55555555-5555-4555-8555-555555555555",
+                "startRevision": 1
+              },
+              "deliveryID": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+              "digest": "Ych2fbulJ6rrvwQjD82BEdRGJelBm3vld1SXd8kpnFI="
+            },
+            {
+              "recipient": {
+                "id": "33333333-3333-4333-8333-333333333333",
+                "period": "66666666-6666-4666-8666-666666666666",
+                "startRevision": 1
+              },
+              "deliveryID": "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+              "digest": "TQhkTMhZop4wFqURQ/7rw9UsjtcKySdAY5T2/WwzjfI="
+            }
+          ]
+        },
+        "policy": {
+          "revision": 1,
+          "author": "11111111-1111-4111-8111-111111111111"
+        },
+        "copies": {
+          "22222222-2222-4222-8222-222222222222": {
+            "kind": 2,
+            "packet": "AQM="
+          },
+          "33333333-3333-4333-8333-333333333333": {
+            "kind": 2,
+            "packet": "BAU="
+          }
+        }
+      },
+      "response": {
+        "revision": 1,
+        "author": "11111111-1111-4111-8111-111111111111"
+      }
+    }
+  },
+  "errors": {
+    "400": "Malformed request, roster, manifest or packet",
+    "401": "Missing, invalid or revoked credentials",
+    "403": "Forbidden role or unavailable membership",
+    "409": "Unknown or revoked member, conflicting revision, stamp, period, group ID, digest, expiry or retry",
+    "413": "Request or packet too large",
+    "429": "Open group, outstanding manifest, pending inbox or sender limit reached"
+  }
+}

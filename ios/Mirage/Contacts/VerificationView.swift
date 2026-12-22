@@ -1,0 +1,307 @@
+import AVFoundation
+import CoreImage.CIFilterBuiltins
+import SignalKit
+import SwiftUI
+import VisionKit
+
+private enum Code {
+    static let contact = "mirage-card-v1."
+    static let proof = "mirage-verify-v1."
+
+    static func decode(_ text: String, prefix: String) -> Data? {
+        let code = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard code.utf8.count < 1024, code.hasPrefix(prefix) else { return nil }
+        return Data(base64Encoded: String(code.dropFirst(prefix.count)))
+    }
+}
+
+private struct QR: View {
+    let text: String
+    var body: some View {
+        let generator = CIFilter.qrCodeGenerator()
+        let _ = generator.message = Data(text.utf8)
+        if let result = generator.outputImage, let image = CIContext().createCGImage(result, from: result.extent) {
+            Image(decorative: image, scale: 1)
+                .interpolation(.none).resizable().scaledToFit().frame(maxWidth: 215)
+                .padding(16).background(.white, in: RoundedRectangle(cornerRadius: 20))
+                .frame(maxWidth: .infinity)
+        }
+    }
+}
+
+struct AddFriendView: View {
+    @Environment(Session.self) private var session
+    @State private var name = ""
+    @State private var text = ""
+    @State private var saving = false
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                Text("Your public card").font(.title2.bold())
+                Text("Exchange cards with your friend first. You’ll verify each other next.")
+                    .foregroundStyle(Color.muted)
+                if let card = session.inbox.card, let data = try? JSONEncoder().encode(card) {
+                    let code = Code.contact + data.base64EncodedString()
+                    QR(text: code)
+                    Button("Copy my card", systemImage: "doc.on.doc") {
+                        UIPasteboard.general.setItems([["public.utf8-plain-text": code]],
+                            options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(300)])
+                    }.frame(maxWidth: .infinity, minHeight: 44)
+                }
+                Divider()
+                Text("Their public card").font(.title2.bold())
+                TextField("Name on this iPhone", text: $name)
+                    .textFieldStyle(.roundedBorder).controlSize(.large).autocorrectionDisabled()
+                TextField("Paste their card", text: $text)
+                    .textFieldStyle(.roundedBorder).controlSize(.large)
+                    .autocorrectionDisabled().textInputAutocapitalization(.never)
+                ScanButton(title: "Scan their card") { text = $0 }
+                Button("Review identity") { save() }.buttonStyle(PrimaryAction())
+                    .disabled(text.isEmpty || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || saving)
+            }.padding(24)
+        }
+        .background(Color.ink).navigationTitle("Add a friend")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func save() {
+        guard let bytes = Code.decode(text, prefix: Code.contact),
+              let card = try? JSONDecoder().decode(Card.self, from: bytes),
+              card.id != session.inbox.card?.id else {
+            session.alert = "Use your friend’s complete Mirage card. Your own card won’t work."
+            return
+        }
+        let label = String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(45))
+        guard !session.inbox.friends.contains(where: { $0.id != card.id && $0.name.caseInsensitiveCompare(label) == .orderedSame }) else {
+            session.alert = "Choose a different name so you can tell these friends apart."
+            return
+        }
+        saving = true
+        Task {
+            defer { saving = false }
+            do {
+                try await session.pairing.addFriend(card, name: label)
+                await session.refresh()
+                session.path = [.verify(card.id)]
+            } catch {
+                await session.refresh()
+                session.alert = "Couldn’t add this card. Check it with your friend and try again."
+            }
+        }
+    }
+}
+
+struct VerificationView: View {
+    @Environment(Session.self) private var session
+    let id: UUID
+    var group: UUID?
+
+    var body: some View {
+        ScrollView {
+            if let group {
+                if let person = session.details(for: group)?.members.first(where: { $0.id == id }),
+                   let review = person.review, let summary = session.inbox.groups.first(where: { $0.id == group }) {
+                    VerificationForm(friend: VerificationTarget(card: review.proof.recipient.card, name: person.name,
+                        state: person.status, changed: person.changed, waiting: person.waiting, verified: person.verified,
+                        group: summary.title, review: review)).id(review)
+                } else {
+                    Text("This check is unavailable. Review the current group members.").padding()
+                }
+            } else if let friend = session.friend(id) {
+                VerificationForm(friend: VerificationTarget(card: friend.card, name: friend.name,
+                    state: friend.state, changed: friend.changed, waiting: friend.waiting, verified: friend.verified,
+                    group: nil, review: nil)).id(friend.card)
+            }
+        }
+        .background(Color.ink).navigationTitle(group == nil ? "Verification" : "Verify in group")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+private struct VerificationTarget {
+    let card: Card
+    let name: String
+    let state: String
+    let changed: Bool
+    let waiting: Bool
+    let verified: Bool
+    let group: String?
+    let review: GroupReview?
+}
+
+private struct VerificationForm: View {
+    @Environment(Session.self) private var session
+    let friend: VerificationTarget
+    @State private var fingerprint: FingerprintView?
+    @State private var comparing = false
+    @State private var sending = false
+    @State private var resent = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            Text(friend.name).font(.largeTitle.bold())
+            Label(friend.state, systemImage: friend.changed ? "exclamationmark.shield" : "shield")
+                .foregroundStyle(friend.changed ? .orange : Color.glow)
+            if let group = friend.group {
+                Text("This check applies only to \(group). It doesn’t add a friend or allow direct messages.")
+                    .foregroundStyle(Color.muted)
+            }
+            if friend.changed {
+                Text("This person’s identity changed. Sending and viewing are blocked. Confirm the new card and compare again before trusting it.")
+            } else if friend.waiting && !friend.verified {
+                Text("They still need to verify you. You can resend your confirmation if it expired.")
+            } else {
+                Text("Scan each other’s verification code in person or compare every digit on a trusted call.")
+                    .foregroundStyle(Color.muted)
+            }
+            if let fingerprint {
+                QR(text: Code.proof + fingerprint.scannable.base64EncodedString())
+                ScanButton(title: "Scan verification code") { code in
+                    guard let proof = Code.decode(code, prefix: Code.proof) else {
+                        session.alert = "Scan the verification code, after exchanging cards."
+                        return
+                    }
+                    submit(friend, proof: .qr(proof))
+                }
+                Button("Compare safety number") { comparing = true }
+                    .buttonStyle(PrimaryAction())
+                if friend.waiting || (friend.review == nil && friend.verified) {
+                    Button(resent ? "Confirmation queued" : "Resend verification") {
+                        submit(friend, proof: nil)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .disabled(resent)
+                }
+            }
+            if friend.review == nil { BlockedCopies(peer: friend.card.id) }
+        }
+        .disabled(sending).padding(24)
+        .task(id: friend.card.identityKey) {
+            do { fingerprint = try await session.pairing.fingerprint(for: friend.card, review: friend.review) }
+            catch { session.alert = "Can’t read this identity. Exchange cards again." }
+        }
+        .sheet(isPresented: $comparing) {
+            if let fingerprint {
+                ScrollView {
+                    VStack(spacing: 22) {
+                        Text("Safety number").font(.title.bold())
+                        Text("Compare every digit with \(friend.name) on a trusted call. Both screens must match exactly.")
+                        let digits = Array(fingerprint.number.filter(\.isNumber))
+                        ForEach(Array(stride(from: 0, to: digits.count, by: 15)), id: \.self) { start in
+                            let line = digits.dropFirst(start).prefix(15)
+                            Text(stride(from: 0, to: line.count, by: 5).map {
+                                String(line.dropFirst($0).prefix(5))
+                            }.joined(separator: "  "))
+                            .font(.title3.monospaced().bold()).multilineTextAlignment(.center)
+                            .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Button("All digits match") {
+                            comparing = false
+                            submit(friend, proof: .number(fingerprint.number))
+                        }.buttonStyle(PrimaryAction())
+                        Button("Cancel", role: .cancel) { comparing = false }.frame(minHeight: 44)
+                    }.padding(28)
+                }
+                .defaultScrollAnchor(.center, for: .alignment)
+            }
+        }
+    }
+
+    private func submit(_ friend: VerificationTarget, proof: Proof?) {
+        guard !sending else { return }
+        sending = true
+        Task {
+            defer { sending = false }
+            do {
+                if let review = friend.review {
+                    let group = review.proof.groupID
+                    if let proof {
+                        try await session.pairing.verify(friend.card, proof: proof, in: group, review: review)
+                    } else {
+                        try await session.pairing.resend(friend.card, in: group, review: review)
+                        resent = true
+                    }
+                } else if let proof {
+                    try await session.pairing.verify(friend.card, proof: proof)
+                } else {
+                    try await session.pairing.resend(friend.card)
+                    resent = true
+                }
+                await session.refresh()
+                session.sync()
+            } catch Pairing.Failure.invalidProof {
+                session.alert = "Verification codes don’t match. Check your cards together."
+            } catch {
+                await session.refresh()
+                session.alert = "Couldn’t verify. Check your connection and your friend’s current card."
+            }
+        }
+    }
+}
+
+private struct ScanButton: View {
+    @Environment(Session.self) private var session
+    let title: String
+    let receive: (String) -> Void
+    @State private var showing = false
+
+    var body: some View {
+        Button(title, systemImage: "qrcode.viewfinder") {
+            Task {
+                #if DEBUG
+                if session.camera.synthetic != nil { return }
+                #endif
+                guard DataScannerViewController.isSupported,
+                      await AVCaptureDevice.requestAccess(for: .video),
+                      DataScannerViewController.isAvailable else {
+                    session.alert = "Camera unavailable. Paste a public card or compare safety numbers instead."
+                    return
+                }
+                showing = true
+            }
+        }
+        .frame(maxWidth: .infinity, minHeight: 44)
+        .sheet(isPresented: $showing) {
+            ZStack(alignment: .topTrailing) {
+                Scanner { value in
+                    showing = false
+                    if let value { receive(value) }
+                    else { session.alert = "Couldn’t scan. Use the manual option instead." }
+                }
+                Button("Close", systemImage: "xmark") { showing = false }
+                    .labelStyle(.iconOnly).buttonStyle(CircleControl()).padding()
+            }
+        }
+        .onChange(of: session.active) { if !session.active { showing = false } }
+    }
+}
+
+private struct Scanner: UIViewControllerRepresentable {
+    let completion: (String?) -> Void
+
+    func makeUIViewController(context: Context) -> DataScannerViewController {
+        let scanner = DataScannerViewController(recognizedDataTypes: [.barcode(symbologies: [.qr])])
+        scanner.delegate = context.coordinator
+        Task { @MainActor in
+            do { try scanner.startScanning() }
+            catch { completion(nil) }
+        }
+        return scanner
+    }
+
+    func updateUIViewController(_ scanner: DataScannerViewController, context: Context) {}
+    func makeCoordinator() -> Delegate { Delegate(self) }
+
+    @MainActor final class Delegate: NSObject, DataScannerViewControllerDelegate {
+        let owner: Scanner
+        init(_ owner: Scanner) { self.owner = owner }
+
+        func dataScanner(_ scanner: DataScannerViewController, didAdd addedItems: [RecognizedItem],
+                         allItems: [RecognizedItem]) {
+            guard case .barcode(let code) = addedItems.first, let text = code.payloadStringValue else { return }
+            scanner.stopScanning()
+            owner.completion(text)
+        }
+    }
+}

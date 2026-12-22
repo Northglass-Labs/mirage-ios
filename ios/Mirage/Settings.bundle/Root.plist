@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>PreferenceSpecifiers</key>
+    <array>
+        <dict>
+            <key>Type</key>
+            <string>PSGroupSpecifier</string>
+            <key>Title</key>
+            <string>Open source</string>
+            <key>FooterText</key>
+            <string>Mirage for iOS © 2026 Mirage contributors. Licensed under GNU AGPL version 3 only, without warranty. You may modify and redistribute it under that license. Source and license at https://github.com/Northglass-Labs/mirage-ios</string>
+        </dict>
+        <dict>
+            <key>Type</key>
+            <string>PSGroupSpecifier</string>
+            <key>Title</key>
+            <string>Third-party software</string>
+            <key>FooterText</key>
+            <string>Mirage uses libsignal 0.110.0, copyright 2020–2026 Signal Messenger, LLC, licensed under the GNU Affero General Public License v3. Source available at https://github.com/signalapp/libsignal/tree/v0.110.0</string>
+        </dict>
+        <dict>
+            <key>Type</key>
+            <string>PSChildPaneSpecifier</string>
+            <key>Title</key>
+            <string>libsignal licenses</string>
+            <key>File</key>
+            <string>Libsignal</string>
+        </dict>
+    </array>
+</dict>
+</plist>

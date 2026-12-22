@@ -1,0 +1,2 @@
+# Preserve the exact acknowledgments file from the pinned libsignal release.
+ios/Mirage/Settings.bundle/Libsignal.plist -text linguist-vendored

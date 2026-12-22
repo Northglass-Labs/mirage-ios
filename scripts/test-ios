@@ -1,0 +1,10 @@
+#!/bin/bash
+set -eu
+cd "$(dirname "$0")/.."
+args=()
+for suite in "$@"; do
+    args+=("-only-testing:MirageTests/$suite")
+done
+exec xcodebuild test -project ios/Mirage.xcodeproj -scheme Mirage \
+    -destination 'platform=iOS Simulator,name=iPhone 17,OS=26.2' \
+    -parallel-testing-enabled NO ${args[@]+"${args[@]}"}

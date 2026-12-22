@@ -1,0 +1,150 @@
+import CryptoKit
+import Foundation
+import ImageIO
+import UniformTypeIdentifiers
+
+struct SealedPhoto: Sendable, Equatable {
+    let ciphertext: Data
+    let digest: Data
+    let key: Data
+}
+
+enum PhotoCodec {
+    static let maximumEdge = 2048
+    private static let maximumCaptureBytes = 32 * 1024 * 1024
+    static let maximumJPEGBytes = 5 * 1024 * 1024
+    // AES.GCM's combined representation includes a 12-byte nonce and 16-byte tag.
+    static let maximumCiphertextBytes = maximumJPEGBytes + 28
+
+    enum Failure: Error {
+        case invalidSize
+        case invalidImage
+        case invalidDigest
+        case invalidKey
+        case encodingFailed
+    }
+
+    static func prepare(_ source: Data) throws -> SealedPhoto {
+        let image = try jpegSource(source, limit: maximumCaptureBytes)
+        _ = try dimensions(of: image)
+        let upright = try downsample(image, edge: maximumEdge)
+
+        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(data: nil, width: upright.width, height: upright.height,
+                                      bitsPerComponent: 8, bytesPerRow: 0, space: colorSpace,
+                                      bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else {
+            throw Failure.encodingFailed
+        }
+        context.draw(upright, in: CGRect(x: 0, y: 0, width: upright.width, height: upright.height))
+        guard let pixels = context.makeImage() else { throw Failure.encodingFailed }
+
+        let bytes = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(bytes, UTType.jpeg.identifier as CFString, 1, nil) else {
+            throw Failure.encodingFailed
+        }
+        // Only the upright pixels enter the destination; no source metadata is copied.
+        CGImageDestinationAddImage(destination, pixels, [
+            kCGImageDestinationLossyCompressionQuality: 0.85
+        ] as CFDictionary)
+        guard CGImageDestinationFinalize(destination) else { throw Failure.encodingFailed }
+        guard bytes.length <= maximumJPEGBytes else { throw Failure.invalidSize }
+
+        let jpeg = try withoutExif(bytes as Data)
+        let key = SymmetricKey(size: .bits256)
+        guard let ciphertext = try AES.GCM.seal(jpeg, using: key).combined else {
+            throw Failure.encodingFailed
+        }
+        return SealedPhoto(ciphertext: ciphertext, digest: Data(SHA256.hash(data: ciphertext)),
+                           key: key.withUnsafeBytes { Data($0) })
+    }
+
+    static func verifyDigest(_ ciphertext: Data, expected digest: Data) throws {
+        guard ciphertext.count > 28, ciphertext.count <= maximumCiphertextBytes else {
+            throw Failure.invalidSize
+        }
+        guard digest == Data(SHA256.hash(data: ciphertext)) else {
+            throw Failure.invalidDigest
+        }
+    }
+
+    static func render(_ photo: SealedPhoto) throws -> CGImage {
+        let source = try authenticatedSource(photo)
+        guard let image = CGImageSourceCreateImageAtIndex(source, 0, [
+            kCGImageSourceShouldCacheImmediately: true
+        ] as CFDictionary) else { throw Failure.invalidImage }
+        return image
+    }
+
+    nonisolated static func preview(_ photo: SealedPhoto) async throws -> CGImage {
+        try Task.checkCancellation()
+        return try downsample(authenticatedSource(photo), edge: 768)
+    }
+
+    // ImageIO downsamples without first creating a full-sized CGImage.
+    private static func downsample(_ source: CGImageSource, edge: Int) throws -> CGImage {
+        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: edge,
+            kCGImageSourceShouldCacheImmediately: true
+        ] as CFDictionary), image.width <= edge, image.height <= edge else { throw Failure.invalidImage }
+        return image
+    }
+
+    private static func authenticatedSource(_ photo: SealedPhoto) throws -> CGImageSource {
+        guard photo.key.count == 32 else { throw Failure.invalidKey }
+        try verifyDigest(photo.ciphertext, expected: photo.digest)
+        let sealed = try AES.GCM.SealedBox(combined: photo.ciphertext)
+        let jpeg = try AES.GCM.open(sealed, using: SymmetricKey(data: photo.key))
+
+        let source = try jpegSource(jpeg, limit: maximumJPEGBytes)
+        let (width, height) = try dimensions(of: source)
+        guard width <= maximumEdge, height <= maximumEdge else { throw Failure.invalidSize }
+        return source
+    }
+
+    // ImageIO creates an EXIF dictionary even for a fresh raster. Remove APP1
+    // segments from the JPEG headers before encrypting our own encoder output.
+    private static func withoutExif(_ jpeg: Data) throws -> Data {
+        guard jpeg.starts(with: [0xff, 0xd8]) else { throw Failure.encodingFailed }
+        var clean = jpeg
+        var offset = 2
+        while offset + 4 <= clean.count {
+            guard clean[offset] == 0xff else { throw Failure.encodingFailed }
+            let marker = clean[offset + 1]
+            // The scan contains compressed pixels; header segments end here.
+            if marker == 0xda { return clean }
+            let length = Int(clean[offset + 2]) * 256 + Int(clean[offset + 3])
+            let end = offset + 2 + length
+            guard length >= 2, end <= clean.count else { throw Failure.encodingFailed }
+            if marker == 0xe1 {
+                clean.removeSubrange(offset..<end)
+            } else {
+                offset = end
+            }
+        }
+        throw Failure.encodingFailed
+    }
+
+    private static func jpegSource(_ bytes: Data, limit: Int) throws -> CGImageSource {
+        guard !bytes.isEmpty, bytes.count <= limit else { throw Failure.invalidSize }
+        guard let source = CGImageSourceCreateWithData(bytes as CFData, [
+            kCGImageSourceShouldCache: false
+        ] as CFDictionary),
+              CGImageSourceGetType(source) as String? == UTType.jpeg.identifier,
+              CGImageSourceGetCount(source) == 1 else {
+            throw Failure.invalidImage
+        }
+        return source
+    }
+
+    private static func dimensions(of source: CGImageSource) throws -> (Int, Int) {
+        guard let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any],
+              let width = properties[kCGImagePropertyPixelWidth as String] as? Int,
+              let height = properties[kCGImagePropertyPixelHeight as String] as? Int,
+              width > 0, height > 0 else {
+            throw Failure.invalidImage
+        }
+        return (width, height)
+    }
+}
