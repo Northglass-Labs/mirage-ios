@@ -356,7 +356,9 @@ private struct MediaGlyph: View {
                 RoundedRectangle(cornerRadius: size * 0.22).strokeBorder(lineWidth: size * 0.12)
             }
             if video {
-                Image(systemName: "play.fill").font(.system(size: size * 0.39))
+                Image(systemName: "play.fill")
+                    .font(.system(size: size * (outgoing ? 0.60 : 0.39)))
+                    .offset(x: outgoing ? -size * 0.08 : 0)
                     .foregroundStyle(outgoing || unopened ? Color.ink : Color.glow)
             }
         }
