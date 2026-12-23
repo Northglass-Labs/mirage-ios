@@ -342,27 +342,33 @@ private struct MediaGlyph: View {
     var body: some View {
         ZStack {
             if outgoing {
-                Path { path in
+                let arrow = Path { path in
                     path.move(to: CGPoint(x: 0, y: 0))
                     path.addLine(to: CGPoint(x: size * 1.15, y: size / 2))
                     path.addLine(to: CGPoint(x: 0, y: size))
                     path.addLine(to: CGPoint(x: size * 0.17, y: size / 2))
                     path.closeSubpath()
                 }
-                .flipsForRightToLeftLayoutDirection(true)
+                if video {
+                    // Keep the inner half of the stroke, including the notch.
+                    arrow.stroke(style: StrokeStyle(lineWidth: size * 0.18, lineJoin: .miter))
+                        .clipShape(arrow)
+                } else {
+                    arrow
+                }
             } else if unopened {
                 RoundedRectangle(cornerRadius: size * 0.22).fill()
             } else {
                 RoundedRectangle(cornerRadius: size * 0.22).strokeBorder(lineWidth: size * 0.12)
             }
-            if video {
+            if video && !outgoing {
                 Image(systemName: "play.fill")
-                    .font(.system(size: size * (outgoing ? 0.60 : 0.39)))
-                    .offset(x: outgoing ? -size * 0.08 : 0)
-                    .foregroundStyle(outgoing || unopened ? Color.ink : Color.glow)
+                    .font(.system(size: size * 0.39))
+                    .foregroundStyle(unopened ? Color.ink : Color.glow)
             }
         }
         .frame(width: outgoing ? size * 1.15 : size, height: size)
+        .flipsForRightToLeftLayoutDirection(outgoing)
         .accessibilityHidden(true)
     }
 }
