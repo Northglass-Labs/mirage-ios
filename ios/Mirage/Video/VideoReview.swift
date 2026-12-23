@@ -21,12 +21,16 @@ final class VideoReview {
     }
     var capabilityError: CapabilityError?
     let draft: VideoDraft
+    /// The recording ended early because something took the microphone.
+    let soundLost: Bool
     let layer = AVPlayerLayer()
     var playback = VideoPlayback.loop
     private(set) var muted: Bool
     private(set) var playing = false
     private(set) var failed = false
     private var discarded = false
+    /// The app became inactive. Nothing starts until the session knows that it is back to stay.
+    @ObservationIgnored private var suspended = false
     @ObservationIgnored private var output: Output?
     private var access: ViewingAccess?
     var hasAccess: Bool { access?.isValid != false }
@@ -59,11 +63,12 @@ final class VideoReview {
         }
     }
 
-    init(_ draft: VideoDraft, access: ViewingAccess?) {
+    init(_ draft: VideoDraft, access: ViewingAccess?, soundLost: Bool = false) {
         self.draft = draft
+        self.soundLost = soundLost
         self.access = access
         muted = !draft.hasAudio
-        layer.videoGravity = .resizeAspect
+        layer.videoGravity = VideoFraming.gravity(for: draft.picture)
     }
 
     deinit {
@@ -95,6 +100,7 @@ final class VideoReview {
     }
 
     func start() {
+        guard !suspended else { return }
         prepare(autoplay: true)
     }
 
@@ -185,6 +191,16 @@ final class VideoReview {
         playing = false
         output = nil
     }
+
+    /// The app is inactive. Nothing plays, and a send that isn't queued yet stops.
+    func suspend() {
+        submission?.cancel()
+        suspended = true
+        stop()
+    }
+
+    /// Lets the preview start again. It is up to the caller to start it if it is on screen.
+    func resume() { suspended = false }
 
     func discard() {
         discarded = true

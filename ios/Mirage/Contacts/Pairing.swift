@@ -280,6 +280,10 @@ extension LocalState {
     mutating func suspend(_ peer: UUID) {
         guard let contact = contacts[peer] else { return }
         for item in contact.outbox where !item.isConfirmation { finish(item, peer: peer, status: .failed) }
+        // The next sync fails any upload that still needed its key.
+        for (id, send) in videoOutbox where send.copies.contains(where: { $0.peer.id == peer }) {
+            videoOutbox[id]?.forgetKey()
+        }
         contacts[peer] = Contact(card: contact.card, isFriend: contact.isFriend, changed: true)
         clearFriendControls(for: peer)
         clearGroupTrust(for: peer)

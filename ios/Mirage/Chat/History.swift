@@ -56,6 +56,7 @@ struct ChatItem: Identifiable, Codable, Sendable, Equatable {
         case setting
         case photo(retention: Retention, seconds: Int?)
         case video(retention: Retention, playback: VideoPlayback, durationMS: Int)
+        case savedNotice(SavedKind)
     }
 
     // Use local asset IDs for media. History never contains the media key.
@@ -79,16 +80,31 @@ struct ChatItem: Identifiable, Codable, Sendable, Equatable {
     var openNotified: Bool?
     var openTargets: [UUID: OpenTarget]?
     var openedBy: Set<UUID>?
+    // The authenticated message ID of a direct text, photo or video. Group items
+    // have theirs in the context. Build 6 kept neither value for direct items.
+    var directMessage: UUID?
+    var directGeneration: UUID?
+    var reactions: [UUID: Reaction]?
+    // Its author is told once, however often it's saved.
+    var saveNotice: UUID?
     var openedCount: Int { openedBy?.count ?? 0 }
 
     var conversation: ConversationID { group.map { .group($0.groupID) } ?? .direct(peer) }
     var author: UUID? { group?.sender.id ?? directAuthor ?? (outgoing ? nil : peer) }
     var outgoing: Bool { status != nil }
     var isUnread: Bool { !outgoing && seenAt == nil }
+    /// A line about the chat, not a message in it.
+    var isNotice: Bool {
+        switch content {
+        case .setting, .savedNotice: true
+        case .text, .photo, .video: false
+        }
+    }
     var sent: Date { Date(timeIntervalSince1970: Double(issuedAt) / 1000) }
 
     var deadline: Date? {
         if let temporaryExpiry { return temporaryExpiry }
+        if case .savedNotice = content { return seenAt?.addingTimeInterval(86_400) }
         guard content != .setting, let policy, policy.duration != .never,
               let start = outgoing ? sent : seenAt else { return nil }
         return start.addingTimeInterval(TimeInterval(policy.duration.rawValue))

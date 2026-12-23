@@ -77,7 +77,11 @@ struct MirageApp: App {
                 if let url = activity.webpageURL { launch.open(url) }
             }
             .onChange(of: phase, initial: true) {
-                if phase == .active { recover() } else { privacy.cover() }
+                switch phase {
+                case .active: recover()
+                case .background: privacy.leave()
+                default: privacy.cover()
+                }
             }
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
                 if UIApplication.shared.applicationState == .active { recover() }
@@ -133,36 +137,90 @@ private struct RootView: View {
                             }
                         }
                 }
-                .disabled(session.viewer.isPresenting)
-                .accessibilityHidden(session.viewer.isPresenting)
-                if session.viewer.isPresenting {
-                    Color.black.ignoresSafeArea()
-                    if let image = session.viewer.image {
-                        Image(image, scale: 1, label: Text("Opened snap"))
-                            .resizable().scaledToFit()
-                            .onAppear { session.viewer.didDisplay() }
-                    } else if let video = session.viewer.video {
-                        VideoSurface(video: video)
-                            .id(ObjectIdentifier(video))
-                            .ignoresSafeArea()
-                            .accessibilityLabel("Opened video")
-                            .task { await video.play() }
-                            .onDisappear { video.stop() }
-                    }
-                    VStack {
-                        HStack {
-                            Spacer()
-                            Button("Close", systemImage: "xmark") { session.viewer.dismiss() }
-                                .labelStyle(.iconOnly).buttonStyle(CircleControl())
-                        }
-                        Spacer()
-                    }.padding()
+                .disabled(session.showsSnaps || session.saves.showsCard)
+                .accessibilityHidden(session.showsSnaps || session.saves.showsCard)
+                .allowsHitTesting(!session.saves.covers)
+                if session.showsSnaps {
+                    SnapView()
+                        .disabled(session.saves.showsCard)
+                        .accessibilityHidden(session.saves.showsCard)
+                        .allowsHitTesting(!session.saves.covers)
                 }
+                SaveStatus()
             }
         }
         .task(id: session.readyFriendLinkID) { await session.reviewFriendLink() }
         .alert("Mirage", isPresented: Binding(get: { session.alert != nil }, set: { if !$0 { session.alert = nil } })) {
             Button("OK") { session.alert = nil }
         } message: { Text(session.alert ?? "") }
+    }
+}
+
+/// An opened snap. A tap closes it, and from Chats shows the next one.
+struct SnapView: View {
+    @Environment(Session.self) private var session
+
+    var body: some View {
+        ZStack {
+            ZStack {
+                Color.black.ignoresSafeArea()
+                if let image = session.viewer.image {
+                    named(Image(image, scale: 1, label: Text("Opened snap"))
+                        .resizable().scaledToFit())
+                        .onAppear { session.viewer.didDisplay() }
+                        // Every snap has to appear by itself, or its timer would not start.
+                        .id(session.viewer.appearance)
+                } else if let video = session.viewer.video {
+                    named(VideoSurface(video: video).accessibilityLabel("Opened video"))
+                        .overlay { text(on: video) }
+                        .ignoresSafeArea()
+                        .task { await video.play() }
+                        .onDisappear { video.stop() }
+                        .id(ObjectIdentifier(video))
+                    if session.viewer.isWaitingForFrame { ProgressView().tint(.white) }
+                } else {
+                    ProgressView().tint(.white)
+                }
+            }
+            .contentShape(Rectangle())
+            .onTapGesture { session.viewer.tap() }
+            VStack {
+                HStack {
+                    if let item = session.viewer.savedItem {
+                        Button("Save to camera roll", systemImage: "square.and.arrow.down") {
+                            Task { await session.saveItem(item) }
+                        }
+                        .labelStyle(.iconOnly).buttonStyle(CircleControl())
+                        .disabled(session.saves.busy)
+                    }
+                    Spacer()
+                    Button("Close", systemImage: "xmark") { session.closeSnap() }
+                        .labelStyle(.iconOnly).buttonStyle(CircleControl())
+                        .opacity(session.closeRequested ? 0.45 : 1)
+                        .accessibilityValue(session.closeRequested ? "Closing" : "")
+                }
+                Spacer()
+            }.padding()
+        }
+        .accessibilityAction(.escape) { session.closeSnap() }
+    }
+
+    private func text(on video: VideoPlayer) -> some View {
+        GeometryReader { geometry in
+            if let caption = session.viewer.caption, let picture = video.picture {
+                named(CaptionOverlay(caption: caption, picture: VideoFraming.frame(for: picture, in: geometry.size),
+                                     label: "Text on video"))
+            }
+        }
+    }
+
+    /// VoiceOver also finds Next on the snap. Close is the button.
+    @ViewBuilder private func named(_ snap: some View) -> some View {
+        if session.inSnapSequence {
+            snap.accessibilityAddTraits(.isButton)
+                .accessibilityHint("Shows the next snap, or returns to Chats")
+                .accessibilityAction { session.viewer.tap() }
+                .accessibilityAction(named: "Next") { session.viewer.tap() }
+        } else { snap }
     }
 }

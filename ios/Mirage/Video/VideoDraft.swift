@@ -5,24 +5,30 @@ final class VideoDraft: Sendable {
     let quality: VideoQuality
     let hasAudio: Bool
     let durationMS: Int
+    /// The size of the picture as it was held.
+    let picture: CGSize
     private let files: VideoFiles
 
-    private init(files: VideoFiles, url: URL, quality: VideoQuality, hasAudio: Bool, durationMS: Int) {
+    private init(files: VideoFiles, url: URL, quality: VideoQuality, hasAudio: Bool, durationMS: Int,
+                 picture: CGSize) {
         self.files = files
         self.url = url
         self.quality = quality
         self.hasAudio = hasAudio
         self.durationMS = durationMS
+        self.picture = picture
     }
 
     deinit { discard() }
 
+    var metadata: VideoMetadata { VideoMetadata(quality: quality, durationMS: durationMS, hasAudio: hasAudio) }
+
     func discard() { try? FileManager.default.removeItem(at: url) }
 
-    static func checkBounds(bytes: Int, duration: CMTime) throws {
-        guard bytes <= VideoParts.maximumClearSize else { throw VideoCaptureError.tooLarge }
+    static func checkBounds(bytes: Int, duration: CMTime, quality: VideoQuality) throws {
+        guard bytes <= VideoLimit.bytes else { throw VideoCaptureError.tooLarge }
         guard bytes > 0, duration.isNumeric, duration > .zero,
-              duration <= CMTime(value: Int64(VideoDescriptor.maximumDurationMS), timescale: 1000)
+              duration <= CMTime(value: Int64(quality.maximumDurationMS), timescale: 1000)
         else { throw VideoCaptureError.invalid }
     }
 
@@ -33,15 +39,15 @@ final class VideoDraft: Sendable {
         try Task.checkCancellation()
         try ProtectedFiles.protect(url)
         let bytes = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
-        try checkBounds(bytes: bytes, duration: duration)
+        try checkBounds(bytes: bytes, duration: duration, quality: quality)
         let asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
         let (playable, length, tracks) = try await asset.load(.isPlayable, .duration, .tracks)
-        try checkBounds(bytes: bytes, duration: length)
+        try checkBounds(bytes: bytes, duration: length, quality: quality)
         guard playable, tracks.count == (audio ? 2 : 1),
               let video = tracks.first(where: { $0.mediaType == .video }),
               abs((length - duration).seconds) < 0.002 else { throw VideoCaptureError.invalid }
-        let (formats, rate, range, orientation) = try await video.load(
-            .formatDescriptions, .nominalFrameRate, .timeRange, .preferredTransform
+        let (formats, rate, range, stored, orientation) = try await video.load(
+            .formatDescriptions, .nominalFrameRate, .timeRange, .naturalSize, .preferredTransform
         )
         guard formats.count == 1, let format = formats.first, format.mediaSubType == .hevc,
               format.dimensions.width == quality.width, format.dimensions.height == quality.height,
@@ -60,7 +66,18 @@ final class VideoDraft: Sendable {
         }
         try Task.checkCancellation()
         return VideoDraft(files: files, url: url, quality: quality, hasAudio: audio,
-                          durationMS: Int((length.seconds * 1000).rounded()))
+                          durationMS: Int((length.seconds * 1000).rounded()),
+                          picture: VideoFraming.picture(stored: stored, transform: orientation))
+    }
+
+    /// The clear file stays until its sealed copy is queued. Muting writes one more clear copy.
+    /// Recording stops with 50 MB to spare, so a clip cut short by a full phone still passes unmuted.
+    func requireSpaceToSeal(muted: Bool) throws {
+        let bytes = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+        try files.requireSpace(bytes + 10_000_000)
+        guard muted, hasAudio else { return }
+        do { try files.requireSpace(2 * bytes + 10_000_000) }
+        catch CocoaError.fileWriteOutOfSpace { throw VideoCaptureError.insufficientSpaceToMute }
     }
 
     func mutedCopy() async throws -> VideoDraft {
@@ -81,7 +98,7 @@ final class VideoDraft: Sendable {
         export.metadata = []
         export.directoryForTemporaryFiles = files.scratch
         let bytes = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
-        try Self.checkBounds(bytes: bytes, duration: range.duration)
+        try Self.checkBounds(bytes: bytes, duration: range.duration, quality: quality)
         let target: URL
         do { target = try files.newRecording(reserving: bytes) }
         catch CocoaError.fileWriteOutOfSpace { throw VideoCaptureError.insufficientSpace }

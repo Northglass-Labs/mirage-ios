@@ -2,9 +2,21 @@
 
 # Mirage for iPhone
 
-Mirage is a SwiftUI messenger for a small circle of friends. Tap the shutter for a photo, hold it for up to 60 seconds of video, or swipe right to catch up on chats. Text and media messages use end-to-end encryption through [libsignal](https://github.com/signalapp/libsignal/tree/v0.110.0).
+Mirage is a SwiftUI messenger for a small circle of friends. Tap the shutter for a photo, hold it to record video, or swipe right to catch up on chats. Text and media messages use end-to-end encryption through [libsignal](https://github.com/signalapp/libsignal/tree/v0.110.0).
 
 This repository contains the iOS client, tests and relay protocol. You can explore the app offline using the simulator. Live messaging requires a compatible relay, which is operated separately.
+
+**New in Build 7**
+
+- **Longer videos.** There is no quality setting or fixed length. A clip can be up to 500 MB, about 8 minutes. Clips of up to 60 seconds and 100 MB stay in 4K when the camera supports it. Others become 1080p.
+- **Hands-free recording.** While holding the shutter, slide left onto the padlock and let go. Tap to stop.
+- **Text.** Tap a photo or video in review to write on it.
+- **Library photos.** Send up to 10 photos from a conversation. Location and other metadata are removed.
+- **Reactions.** Long-press a text, photo or video to react with any supported emoji.
+- **Save to your camera roll.** Save your own shots in review, or anything sent as **Save in chat**. Saving a friend’s item tells them.
+- **Tap through snaps.** When you open snaps from **Chats**, a tap shows the next one.
+
+Reactions, saving a friend’s item, 1080p clips and videos with text need Build 7 on every recipient’s phone. After opening Build 7, don’t go back to an earlier build on that phone. Build 6 may be unable to read the stored data.
 
 **Open receipts.** The first time a new photo or video appears on your screen, including a saved photo shown inline, Mirage queues an encrypted receipt for its sender. No receipts go to other group members. Texts, downloads and replays don’t generate receipts. Both people need Build 6 or later for this feature. The relay still sees routing, timing and size.
 
@@ -19,7 +31,7 @@ This repository contains the iOS client, tests and relay protocol. You can explo
 
 Try `-mirage-ui capture` to record and review a synthetic clip or `-mirage-ui friendRequests` to review requests in **Chats**. The [simulator scenarios](ios/Mirage/SyntheticScenario.swift) use a test transport. Disable the launch argument before connecting to a relay. Use a physical iPhone for camera testing.
 
-Hold the shutter and slide up to zoom in, slide down to zoom out, and release to review. On supported cameras, the lightning bolt toggles photo flash and video light. Choose 4K at 30 fps or 1080p at 60 fps under **Camera settings**. Videos default to **Loop**. Tap the repeat icon to switch to **Play once**. Saving a photo in chat shows it inline and applies the conversation’s deletion timer.
+Hold the shutter and slide up to zoom in, slide down to zoom out, and release to review. On supported cameras, the lightning bolt toggles photo flash and video light. Videos default to **Loop**. Tap the repeat icon to switch to **Play once**. Saving a photo in chat shows it inline and applies the conversation’s deletion timer.
 
 ## Connect a test device
 
@@ -50,13 +62,15 @@ xcodebuild test -project ios/Mirage.xcodeproj -scheme Mirage \
   -parallel-testing-enabled NO
 ```
 
-To build Mirage 0.1.1 (6) for a device without signing, run this command.
+To build Mirage 0.1.1 (7) for a device without signing, run this command.
 
 ```sh
 xcodebuild build -project ios/Mirage.xcodeproj -scheme Mirage \
   -configuration Release -destination 'generic/platform=iOS' \
   CODE_SIGNING_ALLOWED=NO COMPILER_INDEX_STORE_ENABLE=NO
 ```
+
+[scripts/build-emoji](scripts/build-emoji) makes the emoji list from Unicode Emoji 17.0 and CLDR 48.
 
 The offline exchange integration test skips unless a separate local test harness provides `MIRAGE_EXCHANGE`. It requires an isolated loopback relay, disposable accounts and test-only storage inspection. Keep that inspection interface off any shared service.
 

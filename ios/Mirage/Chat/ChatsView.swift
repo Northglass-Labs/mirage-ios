@@ -126,6 +126,13 @@ private struct ChatRow: View {
     private var activity: ChatActivity? { chat.activity }
     private var unread: Int { activity?.unread ?? 0 }
 
+    private var opensSnaps: Bool { friend?.canSend != false && (activity?.snaps ?? 0) > 0 }
+
+    private func enter() {
+        if let friend, !friend.canSend { session.path.append(.verify(friend.id)) }
+        else { session.path.append(.conversation(chat.id)) }
+    }
+
     private var state: (label: String, icon: String) {
         switch chat {
         case .friend(let friend, _):
@@ -161,6 +168,7 @@ private struct ChatRow: View {
             MediaGlyph(outgoing: false, filled: kind == .newSnap || kind == .newVideo, video: video, size: iconSize)
                 .foregroundStyle(video ? Color.glow : MediaGlyph.photoColor)
         case .timer: Image(systemName: "timer")
+        case .photoSaved, .videoSaved: Image(systemName: "square.and.arrow.down")
         case .failed: Image(systemName: "exclamationmark.circle")
         case .queued, .partial: Image(systemName: "clock")
         case nil: Image(systemName: state.icon)
@@ -214,17 +222,24 @@ private struct ChatRow: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            Button {
-                if let friend, !friend.canSend { session.path.append(.verify(friend.id)) }
-                else { session.path.append(.conversation(chat.id)) }
-            } label: {
-                HStack(spacing: 12) {
+            Button(action: enter) {
+                Group {
                     if let friend {
                         Initials(name: friend.name, highlighted: unread > 0, diameter: 56)
                     } else {
                         GroupIcon(highlighted: unread > 0).scaleEffect(1.18)
                             .frame(width: 64, height: 64)
                     }
+                }
+                .padding(.vertical, 9).contentShape(Rectangle())
+            }
+            .accessibilityLabel("Open chat with \(chat.name)")
+            // Without verification both controls do the same.
+            .accessibilityHidden(friend?.canSend == false)
+            Button {
+                if opensSnaps { session.openSnaps(in: chat.id) } else { enter() }
+            } label: {
+                HStack(spacing: 12) {
                     details
                     Spacer(minLength: 0)
                     if friend?.canSend == false {
@@ -232,9 +247,11 @@ private struct ChatRow: View {
                             .frame(width: 44)
                     }
                 }
-                .padding(.vertical, 9).contentShape(Rectangle())
+                .padding(.vertical, 9).padding(.leading, 4)
+                .frame(maxHeight: .infinity).contentShape(Rectangle())
             }
             .accessibilityLabel(chat.name).accessibilityValue(description)
+            .accessibilityHint(opensSnaps ? "Opens the new snaps" : "")
             if let friend, friend.canSend {
                 Button { session.capture(for: .direct(friend.id)) } label: {
                     Image(systemName: "camera")

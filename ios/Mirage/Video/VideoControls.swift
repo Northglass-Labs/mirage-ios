@@ -1,49 +1,23 @@
 import AVFoundation
 import SwiftUI
 
-extension VideoQuality {
-    var label: String { self == .uhd30 ? "4K · 30 fps" : "1080p · 60 fps" }
-    var estimate: String { self == .uhd30 ? "About 201 MiB per minute" : "About 87 MiB per minute" }
-}
+/// Tells zooming from locking while a finger holds the shutter. Left and up are positive.
+struct RecordingDrag {
+    enum Axis { case undecided, zoom, lock }
+    /// How far left of the shutter the padlock is.
+    static let lockDistance: CGFloat = 72
+    private(set) var axis = Axis.undecided
 
-struct VideoQualityPicker: View {
-    let supported: Set<VideoQuality>
-    let selected: VideoQuality?
-    let choose: (VideoQuality) -> Void
-    @Environment(\.dismiss) private var dismiss
-
-    var body: some View {
-        NavigationStack {
-            List {
-                ForEach(VideoQuality.allCases.filter(supported.contains), id: \.self) { item in
-                    Button {
-                        choose(item)
-                        dismiss()
-                    } label: {
-                        HStack {
-                            VStack(alignment: .leading, spacing: 6) {
-                                Text(item.label).font(.headline).foregroundStyle(.white)
-                                Text(item.estimate).font(.subheadline).foregroundStyle(Color.muted)
-                            }
-                            Spacer()
-                            if selected == item { Image(systemName: "checkmark") }
-                        }.padding(.vertical, 6)
-                    }
-                    .accessibilityLabel(item.label)
-                    .accessibilityValue(item.estimate)
-                    .accessibilityAddTraits(item == selected ? .isSelected : [])
-                }
-                if supported.isEmpty {
-                    Text("This camera doesn’t support either video quality. You can still take photos.")
-                } else if selected == nil {
-                    Text("Switch cameras to keep your current quality, or choose a supported format here.")
-                }
-            }
-            .navigationTitle("Video quality")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar { Button("Done") { dismiss() } }
+    mutating func update(_ travel: CGSize) -> (zoom: CGFloat, lock: CGFloat) {
+        // The first clear movement decides for the whole press, so zooming never locks by accident.
+        if axis == .undecided, max(abs(travel.width), abs(travel.height)) >= 12 {
+            axis = travel.width > abs(travel.height) ? .lock : .zoom
         }
-        .presentationDetents([.medium, .large])
+        switch axis {
+        case .undecided: return (0, 0)
+        case .zoom: return (travel.height, 0)
+        case .lock: return (0, min(1, max(0, travel.width / Self.lockDistance)))
+        }
     }
 }
 
@@ -51,7 +25,8 @@ struct VideoQualityPicker: View {
 // press or late finger lift after auto-stop must never trigger a still photo.
 struct CameraShutter: UIViewRepresentable {
     var down: () -> UUID?
-    var move: (UUID, CGFloat) -> Void
+    /// Left and up are positive.
+    var move: (UUID, CGSize) -> Void
     var up: (UUID) -> Void
     var cancel: (UUID) -> Void
     var activate: () -> Void
@@ -60,10 +35,10 @@ struct CameraShutter: UIViewRepresentable {
     final class Control: UIControl {
         var actions: CameraShutter?
         private var press: UUID?
-        private var startY: CGFloat = 0
+        private var start = CGPoint.zero
 
         override func beginTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
-            startY = touch.location(in: nil).y
+            start = touch.location(in: nil)
             press = actions?.down()
             return press != nil
         }
@@ -71,7 +46,8 @@ struct CameraShutter: UIViewRepresentable {
         override func continueTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
             guard let press else { return false }
             // Window coordinates stay stable even when the recording UI changes.
-            actions?.move(press, startY - touch.location(in: nil).y)
+            let point = touch.location(in: nil)
+            actions?.move(press, CGSize(width: start.x - point.x, height: start.y - point.y))
             return true
         }
 
@@ -115,26 +91,108 @@ struct CameraShutter: UIViewRepresentable {
     }
 }
 
+/// Covers the viewfinder while a recording is locked. A drag zooms, and cannot swipe the camera
+/// away and lose the clip.
+struct ZoomSurface: UIViewRepresentable {
+    let zoom: CGFloat
+    var change: (CGFloat) -> Void
+
+    final class Control: UIControl {
+        var zoom: ((CGFloat) -> Void)?
+        // Each drag continues from the last one.
+        private var travel: CGFloat = 0
+        private var lastY: CGFloat = 0
+
+        private func move(_ distance: CGFloat) {
+            travel = min(max(0, travel + distance), RecordingZoom.travel)
+            zoom?(travel)
+        }
+
+        override func beginTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
+            lastY = touch.location(in: nil).y
+            return true
+        }
+
+        override func continueTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
+            let y = touch.location(in: nil).y
+            move(lastY - y)
+            lastY = y
+            return true
+        }
+
+        // The pages of the home screen would follow a swipe that starts here.
+        override func gestureRecognizerShouldBegin(_ recognizer: UIGestureRecognizer) -> Bool {
+            !(recognizer is UIPanGestureRecognizer)
+        }
+
+        override func accessibilityIncrement() { move(RecordingZoom.travel / 6) }
+        override func accessibilityDecrement() { move(-RecordingZoom.travel / 6) }
+    }
+
+    func makeUIView(context: Context) -> Control {
+        let control = Control()
+        control.isAccessibilityElement = true
+        control.accessibilityTraits = .adjustable
+        control.accessibilityLabel = "Zoom"
+        return control
+    }
+
+    func updateUIView(_ view: Control, context: Context) {
+        view.zoom = change
+        view.accessibilityValue = VideoElapsed.text(zoom: zoom)
+    }
+}
+
+/// Sits left of the shutter. Sliding onto it locks the recording.
+struct RecordingLock: View {
+    let locked: Bool
+    /// How far the finger has come, up to 1.
+    let progress: CGFloat
+
+    var body: some View {
+        Image(systemName: locked ? "lock.fill" : "lock.open.fill")
+            .font(.system(size: 20, weight: .semibold))
+            .foregroundStyle(locked ? Color.ink : .white)
+            .frame(width: 48, height: 48)
+            .background(locked ? Color.glow : .black.opacity(0.72), in: Circle())
+            .overlay(Circle().strokeBorder(.white.opacity(0.3)))
+            .overlay {
+                Circle().inset(by: 1.5).trim(from: 0, to: locked ? 0 : progress)
+                    .stroke(Color.glow, style: StrokeStyle(lineWidth: 3, lineCap: .round))
+                    .rotationEffect(.degrees(-90))
+            }
+            .offset(x: -RecordingDrag.lockDistance)
+            .allowsHitTesting(false)
+            .accessibilityLabel("Recording locked")
+            .accessibilityHidden(!locked)
+    }
+
+    /// iOS holds back haptics while the microphone records, unless asked for a moment.
+    @MainActor static func confirm() {
+        AccessibilityNotification.Announcement("Recording locked").post()
+        let audio = AVAudioSession.sharedInstance()
+        try? audio.setAllowHapticsAndSystemSoundsDuringRecording(true)
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        Task {
+            try? await Task.sleep(for: .milliseconds(300))
+            try? audio.setAllowHapticsAndSystemSoundsDuringRecording(false)
+        }
+    }
+}
+
 struct VideoRing: View {
-    let started: ContinuousClock.Instant?
+    let recording: Bool
     let preparing: Bool
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1 / 30, paused: started == nil)) { _ in
-            let elapsed = started.map { $0.duration(to: .now).components }
-            let seconds = min(60, Int(elapsed?.seconds ?? 0))
-            let fraction = Double(elapsed?.attoseconds ?? 0) / 1e18
-            ZStack {
+        ZStack {
+            if recording {
+                Circle().strokeBorder(.red, lineWidth: 5)
+                RoundedRectangle(cornerRadius: 8).fill(.red).frame(width: 42, height: 42)
+            } else {
                 Circle().strokeBorder(Color.glow, lineWidth: 4)
-                if started != nil {
-                    Circle().inset(by: 2).trim(from: 0, to: min(1, (Double(seconds) + fraction) / 60))
-                        .stroke(.red, style: StrokeStyle(lineWidth: 5, lineCap: .round))
-                        .rotationEffect(.degrees(-90))
-                    RoundedRectangle(cornerRadius: 8).fill(.red).frame(width: 42, height: 42)
-                } else {
-                    Circle().fill(.white).padding(8)
-                    if preparing { ProgressView().tint(.ink) }
-                }
+                Circle().fill(.white).padding(8)
+                if preparing { ProgressView().tint(.ink) }
             }
         }.allowsHitTesting(false)
     }
@@ -143,23 +201,46 @@ struct VideoRing: View {
 struct VideoElapsed: View {
     let started: ContinuousClock.Instant
     let zoom: CGFloat
+    let secondsRemaining: Int?
+
+    static func text(_ seconds: Int) -> String { String(format: "%d:%02d", seconds / 60, seconds % 60) }
+    static func text(zoom: CGFloat) -> String { String(format: "%.1f×", zoom) }
 
     var body: some View {
+        // Large text needs a second line for the countdown.
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) { content }
+            VStack(spacing: 8) { content }
+        }
+        .font(.headline.monospacedDigit())
+    }
+
+    @ViewBuilder private var content: some View {
         TimelineView(.periodic(from: .now, by: 1)) { _ in
-            let seconds = min(60, Int(started.duration(to: .now).components.seconds))
-            let time = String(format: "%d:%02d", seconds / 60, seconds % 60)
-            let magnification = String(format: "%.1f×", zoom)
+            let time = Self.text(Int(started.duration(to: .now).components.seconds))
+            let magnification = Self.text(zoom: zoom)
             HStack(spacing: 10) {
                 Circle().fill(.red).frame(width: 8, height: 8)
                 Text(time)
                 if zoom > 1 { Text(magnification).foregroundStyle(Color.glow) }
             }
-                .font(.headline.monospacedDigit()).fixedSize()
-                .padding(.vertical, 5).padding(.horizontal, 12).frame(minHeight: 44)
-                .background(.black.opacity(0.72), in: Capsule())
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel("Recording time")
-                .accessibilityValue(zoom > 1 ? "\(time), \(magnification)" : time)
+            .pill()
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Recording time")
+            .accessibilityValue(zoom > 1 ? "\(time), \(magnification)" : time)
         }
+        if let secondsRemaining {
+            Text("Ends in \(secondsRemaining) s")
+                .pill()
+                .accessibilityLabel("Recording ends in \(secondsRemaining) second\(secondsRemaining == 1 ? "" : "s")")
+        }
+    }
+}
+
+private extension View {
+    func pill() -> some View {
+        fixedSize()
+            .padding(.vertical, 5).padding(.horizontal, 12).frame(minHeight: 44)
+            .background(.black.opacity(0.72), in: Capsule())
     }
 }

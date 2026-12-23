@@ -22,7 +22,13 @@ struct Composer: View {
         if case .group = thread { return group?.canSend == true && change == nil }
         return true
     }
-    private var canSend: Bool { ready && !sending && ChatPacket.isValidText(text) }
+    private var library: LibraryTray { session.library }
+    private var blank: Bool { text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    /// Waits for every photo, so none is left behind or arrives out of order.
+    private var canSend: Bool {
+        guard ready, !sending, !library.sending, !library.isLoading else { return false }
+        return library.hasPhotos && blank || ChatPacket.isValidText(text)
+    }
 
     var body: some View {
         @Bindable var controls = controls
@@ -46,23 +52,19 @@ struct Composer: View {
                 Text("Message too long. Shorten it to send.")
                     .font(.footnote).foregroundStyle(.orange)
             }
-            HStack(alignment: .bottom, spacing: 10) {
-                Button {
-                    session.capture(for: thread)
-                } label: {
-                    Image(systemName: "camera.fill")
-                        .font(.title3).dynamicTypeSize(...DynamicTypeSize.xxxLarge)
-                        .frame(width: 46, height: 46)
-                        .background(Color.lagoon, in: Circle())
-                }
-                .accessibilityLabel("Camera")
-                .disabled(sending || !ready)
+            let photos = session.libraryItems(for: thread)
+            if !photos.isEmpty { LibraryTrayView(tray: library, items: photos) }
+            HStack(alignment: .bottom, spacing: 8) {
+                source("Camera", icon: "camera.fill") { session.capture(for: thread) }
+                    .disabled(sending || library.sending || !ready)
+                source("Photo library", icon: "photo.on.rectangle") { session.openLibrary(for: thread) }
+                    .disabled(sending || library.sending || library.isFull || !ready)
 
                 HStack(alignment: .bottom, spacing: 4) {
                     TextField("Message", text: session.message(for: thread),
                               prompt: Text("Message").foregroundStyle(Color.muted.opacity(0.84)), axis: .vertical)
                         .lineLimit(1...5)
-                        .disabled(group?.details.active == false || (sending && group != nil))
+                        .disabled(group?.details.active == false || (sending && group != nil) || library.sending)
                         .padding(.leading, 16)
                         .padding(.vertical, 11)
                         .frame(minHeight: 46)
@@ -74,7 +76,7 @@ struct Composer: View {
                             .background(canSend ? Color.glow : .white.opacity(0.1), in: Circle())
                             .frame(width: 46, height: 46).contentShape(Rectangle())
                     }
-                    .accessibilityLabel("Send message")
+                    .accessibilityLabel(library.hasPhotos ? "Send photos" : "Send message")
                     .disabled(!canSend)
                 }
                 .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 23))
@@ -82,6 +84,16 @@ struct Composer: View {
             }
         }
         .padding(.horizontal, 16).padding(.vertical, 8)
+    }
+
+    private func source(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.title3).dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                .frame(width: 46, height: 46)
+                .background(Color.lagoon, in: Circle())
+        }
+        .accessibilityLabel(title)
     }
 
     @ViewBuilder private func options(_ group: GroupDestination, inline: Bool) -> some View {
@@ -103,6 +115,10 @@ struct Composer: View {
         sending = true
         Task { [text, group] in
             defer { sending = false }
+            if library.hasPhotos {
+                await session.sendLibrary(library, then: blank ? "" : text, to: thread, policy: policy, audience: group?.roster)
+                return
+            }
             switch thread {
             case .direct(let peer):
                 await session.sendMessage(to: peer, expectedPolicy: policy)

@@ -7,6 +7,8 @@ struct ChatActivity: Sendable {
         case partial = "Partially sent"
         case failed = "Send failed"
         case timer = "Chat timer changed"
+        case photoSaved = "Saved your photo"
+        case videoSaved = "Saved your video"
         case messageSent = "Message sent"
         case photoSent = "Photo sent"
         case videoSent = "Video sent"
@@ -20,6 +22,8 @@ struct ChatActivity: Sendable {
 
     let sent: Date
     let unread: Int
+    /// Unopened photos and videos, which can be opened from Chats.
+    let snaps: Int
     let kind: Kind
     let opened: String?
 
@@ -55,12 +59,15 @@ struct ChatActivity: Sendable {
         guard let latest = items.max(by: ChatItem.earlier) else { return nil }
         sent = latest.sent
         unread = items.count(where: \.isUnread)
+        snaps = items.count(where: \.isUnopenedSnap)
         opened = latest.openedLabel
         kind = switch (latest.content, latest.status) {
         case (_, .queued): .queued
         case (_, .partial): .partial
         case (_, .failed): .failed
         case (.setting, _): .timer
+        case (.savedNotice(.photo), _): .photoSaved
+        case (.savedNotice(.video), _): .videoSaved
         case (.text, .sent): .messageSent
         case (.photo, .sent): .photoSent
         case (.video, .sent): .videoSent
@@ -116,7 +123,7 @@ extension ChatItem {
     var openedLabel: String? {
         guard openedCount > 0, outgoing else { return nil }
         switch content {
-        case .text, .setting: return nil
+        case .text, .setting, .savedNotice: return nil
         case .photo, .video: break
         }
         guard group != nil else { return status == .sent ? "Opened" : nil }
@@ -134,9 +141,16 @@ extension ChatItem {
         deadline.map { now < $0 } ?? true
     }
 
+    var isUnopenedSnap: Bool {
+        switch content {
+        case .photo, .video: isUnread
+        case .text, .setting, .savedNotice: false
+        }
+    }
+
     var inline: Bool {
         switch content {
-        case .text, .setting, .photo(.saved, nil): true
+        case .text, .setting, .savedNotice, .photo(.saved, nil): true
         case .photo, .video: false
         }
     }

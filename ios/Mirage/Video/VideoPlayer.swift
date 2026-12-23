@@ -1,8 +1,30 @@
 @preconcurrency import AVFoundation
 import SwiftUI
 
+/// Portrait video fills the screen, as the camera preview did. Anything else is fitted.
+enum VideoFraming {
+    /// The camera stores every clip sideways, so only the transform tells how it was held.
+    static func picture(stored: CGSize, transform: CGAffineTransform) -> CGSize {
+        CGRect(origin: .zero, size: stored).applying(transform).size
+    }
+
+    static func gravity(for picture: CGSize) -> AVLayerVideoGravity {
+        picture.height > picture.width ? .resizeAspectFill : .resizeAspect
+    }
+
+    /// Where the layer puts the picture. Part of one that fills the screen can be outside it.
+    static func frame(for picture: CGSize, in screen: CGSize) -> CGRect {
+        guard picture.width > 0, picture.height > 0 else { return .zero }
+        let across = screen.width / picture.width, down = screen.height / picture.height
+        let scale = gravity(for: picture) == .resizeAspectFill ? max(across, down) : min(across, down)
+        let size = CGSize(width: picture.width * scale, height: picture.height * scale)
+        return CGRect(x: (screen.width - size.width) / 2, y: (screen.height - size.height) / 2,
+                      width: size.width, height: size.height)
+    }
+}
+
 /// A single presentation. Never reuse an item, layer or loader for a replay.
-@MainActor
+@MainActor @Observable
 final class VideoPlayer {
     let layer = AVPlayerLayer()
     let loader: VideoResourceLoader
@@ -12,6 +34,9 @@ final class VideoPlayer {
     private let playback: VideoPlayback
     private let authorized: () -> Bool
     private let finished: (VideoPlayer, Bool) -> Void
+    var caption: SnapCaption? { metadata.caption }
+    /// Known once the clip is about to play.
+    private(set) var picture: CGSize?
     private var started = false
     private var status: NSKeyValueObservation?
     private var observers: [NSObjectProtocol] = []
@@ -31,17 +56,17 @@ final class VideoPlayer {
         self.finished = finished
         output = AVPlayer()
         loader = try VideoResourceLoader(video: video, root: root, read: read, authorized: authorized)
-        layer.videoGravity = .resizeAspect
     }
 
     // Only the mounted full-screen view starts playback.
     func play() async {
         guard !started, authorized() else { return }
         started = true
+        loader.onProgress?()
         let asset = loader.makeAsset()
         self.asset = asset
         do {
-            try await validate(asset)
+            let picture = try await validate(asset)
             try Task.checkCancellation()
             guard self.asset === asset, authorized(), !Self.usesAirPlay else { throw CancellationError() }
             let item = AVPlayerItem(asset: asset)
@@ -50,16 +75,23 @@ final class VideoPlayer {
             output.actionAtItemEnd = .pause
             watch(item)
             output.replaceCurrentItem(with: item)
+            // Frame the picture before the layer has anything to show.
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer.videoGravity = VideoFraming.gravity(for: picture)
             layer.player = output
+            CATransaction.commit()
+            self.picture = picture
             resume()
         } catch {
             if self.asset === asset { finished(self, true) }
         }
     }
 
-    private func validate(_ asset: AVURLAsset) async throws {
+    /// Returns the size of the picture as it was held.
+    private func validate(_ asset: AVURLAsset) async throws -> CGSize {
         let (playable, protected, length, tracks) = try await asset.load(.isPlayable, .hasProtectedContent, .duration, .tracks)
-        try VideoDraft.checkBounds(bytes: Int(loader.total), duration: length)
+        try VideoDraft.checkBounds(bytes: Int(loader.total), duration: length, quality: metadata.quality)
         guard playable, !protected, Int((length.seconds * 1000).rounded()) == metadata.durationMS,
               tracks.count == (metadata.hasAudio ? 2 : 1),
               let video = tracks.first(where: { $0.mediaType == .video }) else { throw Viewer.Failure.unavailable }
@@ -89,11 +121,13 @@ final class VideoPlayer {
                   abs((timing.end - length).seconds) <= VideoAudioTiming.packet.seconds
             else { throw Viewer.Failure.unavailable }
         }
+        return frame.size
     }
 
     private func watch(_ item: AVPlayerItem) {
         status = item.observe(\.status) { [weak self] item, _ in
             if item.status == .failed { Task { @MainActor in self?.ended(failed: true) } }
+            else if item.status == .readyToPlay { Task { @MainActor in self?.ready() } }
         }
         for name in [AVPlayerItem.didPlayToEndTimeNotification, AVPlayerItem.failedToPlayToEndTimeNotification,
                      AVPlayerItem.playbackStalledNotification] {
@@ -102,6 +136,12 @@ final class VideoPlayer {
             }
             observers.append(token)
         }
+    }
+
+    /// It can play now, so more bytes bring the first frame no closer.
+    private func ready() {
+        loader.onProgress?()
+        loader.onProgress = nil
     }
 
     private func ended(failed: Bool) {

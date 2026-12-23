@@ -80,11 +80,12 @@ actor Exchange {
     }
 
     func send(_ photo: SealedPhoto, to peer: UUID, seconds: Int?, retention: Retention,
-              expectedPolicy: ChatPolicy? = nil) async throws -> UUID {
+              expectedPolicy: ChatPolicy? = nil, access: ViewingAccess? = nil) async throws -> UUID {
         let issuedAt = Int64(Date().timeIntervalSince1970 * 1000)
         try PhotoCodec.verifyDigest(photo.ciphertext, expected: photo.digest)
         let id = UUID(), delivery = UUID()
         return try await vault.transaction(staging: photo.ciphertext, id: id) { state in
+            guard access?.isValid != false else { throw Pairing.Failure.notReady }
             let me = try state.enrolled().card
             guard let contact = state.contacts[peer], contact.canSend else { throw Pairing.Failure.notReady }
             if retention == .saved, expectedPolicy != contact.policy { throw Failure.policyChanged }
@@ -104,8 +105,23 @@ actor Exchange {
         }
     }
 
+    /// Throws the first failure, even if video could go on.
     @discardableResult
     func sync(now: Date) async throws -> Bool {
+        let result = try await syncAll(now: now)
+        if let failure = result.failure { throw failure }
+        return result.moreVideo
+    }
+
+    struct SyncResult: Sendable {
+        /// The first error from the steps before video. It didn't stop the others.
+        let failure: Error?
+        /// More video work is ready now.
+        let moreVideo: Bool
+    }
+
+    /// Throws only if the sync couldn't go on, or if video itself has to wait.
+    func syncAll(now: Date) async throws -> SyncResult {
         let clock = SyncTime(now)
         if syncing { await withCheckedContinuation { waiting.append($0) } }
         syncing = true
@@ -116,6 +132,7 @@ actor Exchange {
         let (account, queue) = try await vault.transaction { state in
             state.pruneFriendLinks(now: clock.milliseconds)
             state.pruneOpens(now: clock.milliseconds)
+            state.pruneEvents(now: clock.milliseconds)
             state.receipts = state.receipts.filter { $0.value > clock.milliseconds }
             _ = state.sweepVideoTransfers(at: clock.milliseconds)
             return (try state.enrolled(), state.contacts.flatMap { peer, contact in
@@ -144,9 +161,24 @@ actor Exchange {
         do { try await uploadGroups(account: account, clock: clock, ready: refreshed) }
         catch { failure = failure ?? error }
 
+        // Trust may have changed since a video began to move. Build 6 also left downloaded packets
+        // sealed until the last part, so open them before newer messages age them further.
+        if try await vault.inspect({ state, _ in !state.videoInbox.isEmpty || !state.videoOutbox.isEmpty }) {
+            let ready = refreshed
+            do {
+                _ = try await vault.transaction { state in
+                    state.pruneUploads(now: clock.milliseconds, ready: ready)
+                    return try state.prepareDownloads(account: account, now: clock.milliseconds, ready: ready)
+                }
+            } catch { failure = failure ?? error }
+        }
+
         var cursor: Int?
         var deferred: [Entry] = []
         var candidates: [Entry] = []
+        // Senders whose deliveries couldn't all be taken. One may be the item of a held reaction.
+        var arriving = Set<UUID>()
+        var listed = false, unreadable = false
         // 100 outstanding reservations, 25 entries per page.
         for _ in 0..<4 {
             let page: Page
@@ -154,16 +186,27 @@ actor Exchange {
             catch { failure = failure ?? error; break }
             for row in page.entries {
                 try Task.checkCancellation()
-                guard let entry = row.entry else { failure = failure ?? Relay.Failure.invalidResponse; continue }
+                guard let entry = row.entry else {
+                    failure = failure ?? Relay.Failure.invalidResponse
+                    unreadable = true
+                    continue
+                }
                 do {
                     switch try await receive(entry, account: account, client: client, clock: clock, groupsReady: refreshed) {
                     case .deferContent: deferred.append(entry)
                     case .candidate: candidates.append(entry)
+                    case .skip: arriving.insert(entry.sender)
                     default: break
                     }
-                } catch { failure = failure ?? error }
+                } catch {
+                    arriving.insert(entry.sender)
+                    failure = failure ?? error
+                }
             }
-            guard let next = page.cursor, next > (cursor ?? 0) else { break }
+            guard let next = page.cursor, next > (cursor ?? 0) else {
+                listed = !unreadable
+                break
+            }
             cursor = next
         }
         if try await vault.inspect({ state, _ in
@@ -187,13 +230,29 @@ actor Exchange {
         for entry in deferred {
             try Task.checkCancellation()
             do {
-                _ = try await receive(entry, account: account, client: client, clock: clock, groupsReady: refreshed)
-            } catch { failure = failure ?? error }
+                if try await receive(entry, account: account, client: client, clock: clock,
+                                     groupsReady: refreshed) != .acknowledge { arriving.insert(entry.sender) }
+            } catch {
+                arriving.insert(entry.sender)
+                failure = failure ?? error
+            }
         }
         try Task.checkCancellation()
+        if try await vault.inspect({ state, _ in state.heldEvents?.isEmpty == false || state.holdsOpens }) {
+            let (ready, unread) = (refreshed, listed ? arriving : nil)
+            do {
+                try await vault.transaction { state in
+                    try state.requireCurrentAccount(account)
+                    state.settleEvents(now: clock.milliseconds, ready: ready, arriving: unread)
+                    state.settleOpens(now: clock.milliseconds, ready: ready)
+                }
+            } catch { failure = failure ?? error }
+        }
         do { try await syncFriendControls(account: account, clock: clock) }
         catch { failure = failure ?? error }
         do { try await syncOpens(account: account, clock: clock, ready: refreshed) }
+        catch { failure = failure ?? error }
+        do { try await syncEvents(account: account, clock: clock, ready: refreshed) }
         catch { failure = failure ?? error }
         // The issuer may have just one free inbox slot. Its confirmation
         // must reach the relay before any chat that depends on it.
@@ -211,11 +270,9 @@ actor Exchange {
         }
         // A relay without the optional video routes must still carry chat.
         try Task.checkCancellation()
-        _ = try? await client.videoSupport([])
+        try? await syncCapabilities(account: account)
         let transfer = VideoTransfer(vault: vault, relay: relay, ready: refreshed)
-        let more = try await transfer.step(clock: clock)
-        if let failure { throw failure }
-        return more
+        return SyncResult(failure: failure, moreVideo: try await transfer.step(clock: clock))
     }
 
     private func upload(_ item: Outgoing, to peer: UUID, client: Relay, clock: SyncTime) async throws {
@@ -248,8 +305,30 @@ actor Exchange {
 
     enum Action { case skip, fetch, acknowledge, deferContent, candidate }
 
+    /// Signal can't open a packet that waited through a long conversation. Report it once and leave
+    /// it until it expires. Trying again can't help, and would show Mirage as offline for the next day.
     private func receive(_ entry: Entry, account: Account, client: Relay, clock: SyncTime,
                          groupsReady: Set<UUID>, inspectCandidate: Bool = false) async throws -> Action {
+        do {
+            return try await accept(entry, account: account, client: client, clock: clock,
+                                    groupsReady: groupsReady, inspectCandidate: inspectCandidate)
+        } catch let error as UnreadablePacket {
+            let receipt = Receipt.delivery(sender: entry.sender, id: entry.deliveryID)
+            try await vault.transaction { state in
+                // A video's own rejection may allow a corrected envelope. One that is still downloading
+                // is fine, and the error came from an older one.
+                guard state.isCurrentAccount(account), state.videoRejections[receipt] == nil,
+                      !state.videoInbox.values.contains(where: { $0.receipt == receipt }) else { return }
+                var rejection = RejectedVideo(deadline: entry.expiresAt)
+                rejection.retry.after = rejection.deadline
+                state.videoRejections[receipt] = rejection
+            }
+            throw error
+        }
+    }
+
+    private func accept(_ entry: Entry, account: Account, client: Relay, clock: SyncTime,
+                        groupsReady: Set<UUID>, inspectCandidate: Bool) async throws -> Action {
         guard entry.expiresAt > clock.milliseconds else { return .skip }
         let peer = entry.sender
         let receipt = Receipt.delivery(sender: peer, id: entry.deliveryID)
@@ -281,13 +360,17 @@ actor Exchange {
             if let manifest = envelope.videoManifest {
                 guard envelope.attachmentID == manifest.attachmentID.relayID, envelope.ciphertext == nil
                 else { throw Relay.Failure.invalidResponse }
-                return try await vault.transaction { state in
-                    guard state.canFinishFetch(account, peer: peer, pin: pin) else { return .skip }
-                    let deferred = try state.queueDownload(envelope, from: peer, deliveryID: entry.deliveryID,
-                                                           owner: account.card, manifest: manifest,
-                                                           now: clock.milliseconds, ready: groupsReady)
-                    return deferred ? .deferContent : .skip
+                let (result, invalid) = try await vault.transaction { state -> (Action, Error?) in
+                    guard state.canFinishFetch(account, peer: peer, pin: pin) else { return (.skip, nil) }
+                    let now = clock.milliseconds
+                    guard try !state.queueDownload(envelope, from: peer, deliveryID: entry.deliveryID,
+                                                   owner: account.card, manifest: manifest,
+                                                   now: now, ready: groupsReady) else { return (.deferContent, nil) }
+                    return (.skip, try state.prepareDownloads(account: account, now: now, ready: groupsReady))
                 }
+                // Thrown only now, so the rejection is saved.
+                if let invalid { throw invalid }
+                return result
             }
             guard (envelope.attachmentID == nil) == (envelope.ciphertext == nil)
             else { throw Relay.Failure.invalidResponse }

@@ -1,3 +1,4 @@
+import PhotosUI
 import SwiftUI
 
 extension ChatDuration {
@@ -20,15 +21,63 @@ final class ThreadControls {
     var timer = false
     var recipients = false
     var deletion: UUID?
-    var replacement: (asset: UUID, replay: UUID)?
-    var covered: Bool { timer || recipients || deletion != nil || replacement != nil }
+    struct Menu {
+        let id: UUID
+        let support: ReactionSupport
+    }
+    var menu: Menu?
+    /// At the end of the list, so new messages scroll into view.
+    @ObservationIgnored private var nearBottom = true
+    @ObservationIgnored private var missed = false
+    /// The item to choose any emoji for.
+    var picking: UUID?
+    /// The item whose reactions are listed.
+    var reactors: UUID?
+    var covered: Bool {
+        timer || recipients || deletion != nil || menu != nil || picking != nil || reactors != nil
+    }
+
+    /// Only the user's own scrolling changes whether to follow.
+    func scrolled(moving: Bool, distance: CGFloat) {
+        if moving { nearBottom = false }
+        // The end moved away under an open menu, not the user.
+        else if !missed { nearBottom = distance < 60 }
+    }
+
+    /// The end of the list moved. Scrolling under an open menu could make the lazy list drop its row.
+    func follow() -> Bool {
+        guard nearBottom else { return false }
+        if menu != nil { missed = true }
+        return menu == nil
+    }
+
+    /// The menu closed.
+    func catchUp() -> Bool {
+        defer { missed = false }
+        return missed && nearBottom
+    }
 }
 
 struct ConversationView: View {
     @Environment(Session.self) private var session
     let thread: ConversationID
+    @State private var chosen: [PhotosPickerItem] = []
 
     var body: some View {
+        @Bindable var library = session.library
+        // Attached here because the thread itself goes away while the app is inactive. Control Center
+        // must not close the picker.
+        page.photosPicker(isPresented: $library.picking, selection: $chosen,
+                          maxSelectionCount: max(1, LibraryTray.limit - library.items.count),
+                          selectionBehavior: .ordered, matching: .images, preferredItemEncoding: .current)
+            .onChange(of: chosen) {
+                guard !chosen.isEmpty else { return }
+                session.addLibrary(chosen, to: thread)
+                chosen = []
+            }
+    }
+
+    @ViewBuilder private var page: some View {
         switch thread {
         case .direct(let id): direct(id)
         case .group(let id):
@@ -86,7 +135,6 @@ private struct ThreadView: View {
     @Environment(Session.self) private var session
     let target: Target
     @State private var controls = ThreadControls()
-    @State private var nearBottom = true
     @State private var titleWidth: CGFloat = 168
     @FocusState private var typing: Bool
 
@@ -111,6 +159,20 @@ private struct ThreadView: View {
                 history(items)
             }
             Composer(thread: target.id, policy: policy).focused($typing)
+        }
+        .accessibilityHidden(controls.menu != nil)
+        .modifier(ItemMenuHost(controls: controls) { menu, frame in
+            if let item = items.first(where: { $0.id == menu.id }) {
+                itemMenu(item, support: menu.support, frame: frame)
+            }
+        })
+        .animation(.easeOut(duration: 0.15), value: controls.menu?.id)
+        .sensoryFeedback(.impact, trigger: controls.menu?.id) { $1 != nil }
+        .onChange(of: items.map(\.id)) { _, ids in
+            // It can expire or be removed while its menu is open.
+            if let id = controls.menu?.id, !ids.contains(id) { controls.menu = nil }
+            if let id = controls.picking, !ids.contains(id) { controls.picking = nil }
+            if let id = controls.reactors, !ids.contains(id) { controls.reactors = nil }
         }
         .environment(controls)
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
@@ -153,6 +215,7 @@ private struct ThreadView: View {
                     let duration = policy.duration
                     Button {
                         typing = false
+                        controls.menu = nil
                         controls.timer = true
                     } label: {
                         HStack(spacing: 4) {
@@ -167,19 +230,58 @@ private struct ThreadView: View {
         .sheet(isPresented: $controls.timer) {
             ChatTimer(thread: target.id)
         }
-        .confirmDeletion($controls.deletion)
-        .alert("Give up your current replay?", isPresented: Binding(
-            get: { controls.replacement != nil }, set: { if !$0 { controls.replacement = nil } }
-        ), presenting: controls.replacement) { choice in
-            Button("Give up replay and open", role: .destructive) {
-                session.openSnap(choice.asset, in: target.id, replacing: choice.replay)
+        .sheet(isPresented: Binding(get: { controls.picking != nil }, set: { if !$0 { controls.picking = nil } })) {
+            EmojiPanel(current: items.first { $0.id == controls.picking }?.reaction(of: session.inbox.card?.id)) { emoji in
+                if let item = items.first(where: { $0.id == controls.picking }) {
+                    react(item.reaction(of: session.inbox.card?.id) == emoji ? nil : emoji, to: item)
+                }
+                controls.picking = nil
             }
-            Button("Cancel", role: .cancel) {}
-        } message: { _ in
-            Text("Opening this snap replaces your unused replay. You can replay the earlier snap first.")
         }
+        .sheet(isPresented: Binding(get: { controls.reactors != nil }, set: { if !$0 { controls.reactors = nil } })) {
+            if let item = items.first(where: { $0.id == controls.reactors }) { ReactorList(item: item) }
+        }
+        .confirmDeletion($controls.deletion)
         .onChange(of: controls.covered || session.viewer.isOpening || session.viewer.isPresenting) {
             typing = false
+        }
+    }
+
+    private func react(_ emoji: String?, to item: ChatItem) {
+        Task { await session.react(emoji, to: item.id) }
+    }
+
+    private func itemMenu(_ item: ChatItem, support: ReactionSupport, frame: CGRect) -> some View {
+        let mine = item.reaction(of: session.inbox.card?.id)
+        let audience = if case .friend(let friend) = target { friend.name } else { "the group" }
+        return ItemMenu(frame: frame, trailing: item.outgoing, support: support, mine: mine, audience: audience) { emoji in
+            controls.menu = nil
+            react(emoji, to: item)
+        } more: {
+            controls.menu = nil
+            controls.picking = item.id
+        } close: {
+            controls.menu = nil
+        } actions: {
+            // The bar can't show a choice that came from the full panel.
+            if support == .ready, let mine, !Emoji.defaults.contains(mine) {
+                MenuAction(title: "Remove reaction", icon: "minus.circle") {
+                    controls.menu = nil
+                    react(nil, to: item)
+                }
+            }
+            if item.savedKind != nil {
+                MenuAction(title: "Save to camera roll", icon: "square.and.arrow.down") {
+                    controls.menu = nil
+                    Task { await session.saveItem(item.id) }
+                }
+            }
+            if item.canDelete {
+                MenuAction(title: "Delete", icon: "trash", destructive: true) {
+                    controls.menu = nil
+                    controls.deletion = item.id
+                }
+            }
         }
     }
 
@@ -237,22 +339,26 @@ private struct ThreadView: View {
             }
             .defaultScrollAnchor(.bottom, for: .initialOffset)
             .defaultScrollAnchor(.bottom, for: .alignment)
-            // Only user scrolling changes whether to follow.
             .onScrollPhaseChange { _, phase, context in
-                if phase == .interacting || phase == .decelerating {
-                    nearBottom = false
-                } else if phase == .idle {
-                    let geometry = context.geometry
-                    nearBottom = geometry.contentSize.height - geometry.visibleRect.maxY < 60
-                }
+                let moving = phase == .interacting || phase == .decelerating
+                guard moving || phase == .idle else { return }
+                let geometry = context.geometry
+                controls.scrolled(moving: moving, distance: geometry.contentSize.height - geometry.visibleRect.maxY)
             }
             // LazyVStack revises its height estimates while scrolling. Feeding those
             // changes back into scrollTo can trap iOS 18 in a layout loop.
             .onChange(of: items.last?.id) {
-                if nearBottom { proxy.scrollTo("latest", anchor: .bottom) }
+                if controls.follow() { proxy.scrollTo("latest", anchor: .bottom) }
+            }
+            // Counts make a row taller. Someone at the end stays there, and nobody else moves.
+            .onChange(of: items.count(where: \.hasReactions)) {
+                if controls.follow() { proxy.scrollTo("latest", anchor: .bottom) }
             }
             .onScrollGeometryChange(for: CGFloat.self) { $0.containerSize.height } action: { _, _ in
-                if nearBottom { proxy.scrollTo("latest", anchor: .bottom) }
+                if controls.follow() { proxy.scrollTo("latest", anchor: .bottom) }
+            }
+            .onChange(of: controls.menu == nil) { _, closed in
+                if closed, controls.catchUp() { proxy.scrollTo("latest", anchor: .bottom) }
             }
             .scrollDismissesKeyboard(.interactively)
             .simultaneousGesture(TapGesture().onEnded { typing = false })

@@ -1,5 +1,6 @@
 @preconcurrency import AVFoundation
 import SwiftUI
+import Synchronization
 
 struct Draft {
     let photo: SealedPhoto
@@ -14,10 +15,32 @@ struct Draft {
 enum RecordingZoom {
     // Ignore a small amount of thumb movement. A constant finger speed
     // then produces an approximately constant *relative* change in scale.
+    private static let slack: CGFloat = 8
+    /// How far up reaches the closest zoom.
+    static let travel: CGFloat = 268
+
     static func factor(travel: CGFloat, maximum: CGFloat) -> CGFloat {
-        let fraction = min(1, max(0, (travel - 8) / 260))
+        let fraction = min(1, max(0, (travel - slack) / (Self.travel - slack)))
         let limit = max(1, min(maximum, 6))
         return min(limit, pow(limit, fraction))
+    }
+}
+
+/// The writing of a clip. Whoever ended the recording can cancel it, until someone else keeps the clip.
+private final class ClipEnding: Sendable {
+    private let task: Task<VideoDraft, Error>
+    private let kept = Mutex(false)
+    var isKept: Bool { kept.withLock { $0 } }
+
+    init(_ task: Task<VideoDraft, Error>) { self.task = task }
+
+    var draft: VideoDraft { get async throws { try await task.value } }
+
+    func cancel() { if !isKept { task.cancel() } }
+
+    func keep() -> Task<VideoDraft, Error> {
+        kept.withLock { $0 = true }
+        return task
     }
 }
 
@@ -26,6 +49,8 @@ final class Camera {
     enum State { case starting, ready, denied, unavailable }
     private let device = CaptureDevice()
     private(set) var generation = UUID()
+    /// Changes even if what stopped the camera is over at once, so that the camera screen starts it again.
+    private(set) var stops = 0
     private(set) var state = State.starting
     private(set) var front = false
     private(set) var flashAvailable = false
@@ -35,9 +60,29 @@ final class Camera {
     fileprivate let surface = CameraSurface.Surface()
     @ObservationIgnored private var vault: Vault?
     @ObservationIgnored private var interruptions: [NSObjectProtocol] = []
-    @ObservationIgnored private var finishing: Task<VideoDraft, Error>?
-    @ObservationIgnored private var videoID: UUID?
+    @ObservationIgnored private var finishing: ClipEnding?
+    // The clip of a recording that the user did not end.
+    @ObservationIgnored private var kept: (id: UUID, interruptions: [NSObjectProtocol], lost: @MainActor () -> Void)?
+    @ObservationIgnored lazy var calls = CallMonitor()
+    @ObservationIgnored lazy var callInProgress: @MainActor () -> Bool = { [calls] in calls.inProgress }
+    // A long recording must not let the phone lock. Every way out clears this.
+    @ObservationIgnored private var videoID: UUID? {
+        didSet { UIApplication.shared.isIdleTimerDisabled = videoID != nil }
+    }
+    @ObservationIgnored private var began = false
+    @ObservationIgnored private var filmed = false
+    /// There is a clip to keep. The first frame can be written before `beginVideo` returns.
+    var recorded: Bool { began && filmed }
+    // What happened since the latest recording began. A call can be announced before or after it
+    // takes the microphone.
+    @ObservationIgnored private var called = false
+    @ObservationIgnored private var microphoneTaken = false
+    /// A call began during the latest recording and goes on. It may not have taken anything yet.
+    var callGoesOn: Bool { called && callInProgress() }
     @ObservationIgnored var onVideoLimit: (@MainActor () -> Void)?
+    /// Siri, an alarm or a call that is not known yet took the microphone, or no more sound arrives.
+    @ObservationIgnored var onMicrophoneTaken: (@MainActor () -> Void)?
+    @ObservationIgnored var onVideoStatus: (@MainActor (RecordingStatus) -> Void)?
     @ObservationIgnored var onVideoInterruption: (@MainActor (VideoCaptureError) -> Void)?
 
     init() {
@@ -49,6 +94,9 @@ final class Camera {
 
     #if DEBUG
     var synthetic: SyntheticScenario?
+    var captureSession: AVCaptureSession { device.session }
+    var isFinishingVideo: Bool { finishing != nil }
+    var releaseTime: CMTime? { (videoID ?? kept?.id).flatMap(device.release.time) }
     @ObservationIgnored private let simulatedPreview = UIImageView()
     @ObservationIgnored private var generatedVideo: Task<VideoDraft, Error>?
 
@@ -122,8 +170,39 @@ final class Camera {
         flashEnabled = false
         flashAvailable = false
         generation = UUID()
+        stops += 1
         state = .starting
-        device.stop()
+        device.stop(keeping: kept?.id)
+    }
+
+    /// Stops like `stop`, but ends a recording and gives its clip to the caller. Returns nil and does
+    /// nothing if there is no clip. Without `released` the clip keeps everything up to its last frame.
+    /// Cancelling the task removes the clip. `lost` runs if a call or the camera interrupts first. Call
+    /// `releaseKeptVideo` or `discardKeptVideo` when the clip has found its place.
+    func stopKeepingVideo(released: Bool, lost: @escaping @MainActor () -> Void) -> Task<VideoDraft, Error>? {
+        guard let id = videoID, recorded, kept == nil else { return nil }
+        if released { releaseVideo() }
+        let clip = (finishing ?? finishVideo(id)).keep()
+        // An interruption may already be on its way to the main actor, so keep watching for this clip.
+        kept = (id, interruptions, lost)
+        interruptions = []
+        finishing = nil
+        #if DEBUG
+        generatedVideo = nil
+        #endif
+        stop()
+        return clip
+    }
+
+    func releaseKeptVideo() {
+        kept?.interruptions.forEach(NotificationCenter.default.removeObserver)
+        kept = nil
+    }
+
+    func discardKeptVideo() {
+        guard let id = kept?.id else { return }
+        releaseKeptVideo()
+        device.cancelVideo(id: id)
     }
 
     func photoUnavailable(for request: UUID) {
@@ -156,7 +235,7 @@ final class Camera {
 
     var microphone: AVAuthorizationStatus {
         #if DEBUG
-        if let synthetic { return synthetic == .videoDenied ? .denied : .authorized }
+        if let synthetic { return [.videoDenied, .videoLightDenied].contains(synthetic) ? .denied : .authorized }
         #endif
         return AVCaptureDevice.authorizationStatus(for: .audio)
     }
@@ -176,37 +255,40 @@ final class Camera {
     func supportedVideoQualities() async -> Set<VideoQuality> {
         guard state == .ready, videoID == nil else { return [] }
         #if DEBUG
-        if let synthetic {
-            switch synthetic {
-            case .videoPhotoOnly: return front ? [.hd60] : []
-            case .videoLimit: return [.hd60]
-            case .videoLens where front: return [.hd60]
-            default: return Set(VideoQuality.allCases)
-            }
-        }
+        if let synthetic { return synthetic.videoQualities(front: front) }
         #endif
         let request = generation
         let available = await device.supportedVideoQualities()
         return generation == request && !Task.isCancelled ? available : []
     }
 
-    func beginVideo(quality: VideoQuality, audio: Bool) async throws {
+    /// The lens decides what to record. Finishing chooses the quality.
+    func beginVideo(audio: Bool) async throws {
         try Task.checkCancellation()
         guard state == .ready, videoID == nil, let vault, authorized
         else { throw VideoCaptureError.interrupted }
         guard !audio || microphone == .authorized else { throw VideoCaptureError.microphone }
         let id = UUID()
         videoID = id
+        called = false
+        microphoneTaken = false
         observeInterruptions(id: id, audio: audio)
         do {
-            let event: @MainActor @Sendable (VideoCaptureError?) -> Void = { [weak self] failure in
+            let event: @MainActor @Sendable (VideoStop) -> Void = { [weak self] stop in
                 guard let self, self.videoID == id else { return }
-                if let failure {
-                    self.interrupt(id, failure)
-                } else if self.finishing == nil {
+                switch stop {
+                case .failed(let failure): self.interrupt(id, failure)
+                case .soundLost: self.handle(.microphoneTaken, id)
+                case .limit where self.finishing == nil:
                     if let onVideoLimit = self.onVideoLimit { onVideoLimit() }
                     else { self.cancelVideo() }
+                case .limit: break
                 }
+            }
+            let status: @MainActor @Sendable (RecordingStatus) -> Void = { [weak self] value in
+                guard let self, self.videoID == id else { return }
+                self.filmed = true
+                if self.finishing == nil { self.onVideoStatus?(value) }
             }
             #if DEBUG
             if let synthetic {
@@ -215,25 +297,30 @@ final class Camera {
                     self.synthetic = .capture
                     throw VideoCaptureError.microphone
                 }
-                let untilLimit = synthetic == .videoLimit
+                let plan: RecordingPlan = synthetic.videoQualities(front: front).contains(.uhd30) ? .automatic : .hdOnly
+                let untilLimit = synthetic == .videoLimit, losingSound = synthetic == .videoSoundLost
                 generatedVideo = Task {
                     do {
-                        let draft = try await SyntheticScenario.movie(vault.videoFiles, quality: quality,
-                                                                      audio: audio, untilLimit: untilLimit)
-                        if untilLimit { event(nil) }
+                        let draft = try await SyntheticScenario.record(vault.videoFiles, plan: plan, audio: audio,
+                                                                       untilLimit: untilLimit, losingSound: losingSound,
+                                                                       footage: synthetic.footage,
+                                                                       status: status)
+                        if losingSound { event(.soundLost) } else if untilLimit { event(.limit) }
                         return draft
                     } catch {
-                        event(error as? VideoCaptureError ?? .invalid)
+                        event(.failed(error as? VideoCaptureError ?? .invalid))
                         throw error
                     }
                 }
+                began = true
                 return
             }
             #endif
-            let maximum = try await device.beginVideo(id: id, vault: vault, quality: quality, audio: audio,
-                                                      flash: flashEnabled, event: event)
+            let maximum = try await device.beginVideo(id: id, vault: vault, audio: audio, flash: flashEnabled,
+                                                      status: status, event: event)
             guard id == videoID, !Task.isCancelled else { throw CancellationError() }
             maximumZoom = maximum
+            began = true
         } catch {
             if id == videoID { cancelVideo() }
             else { device.cancelVideo(id: id) }
@@ -245,25 +332,36 @@ final class Camera {
         if let videoID { device.release.mark(videoID) }
     }
 
+    private func finishVideo(_ id: UUID) -> ClipEnding {
+        #if DEBUG
+        let task = generatedVideo ?? Task { [device] in try await device.endVideo(id: id) }
+        #else
+        let task = Task { [device] in try await device.endVideo(id: id) }
+        #endif
+        let ending = ClipEnding(task)
+        finishing = ending
+        return ending
+    }
+
     func endVideo() async throws -> VideoDraft {
         guard let id = videoID, finishing == nil else { throw CancellationError() }
-        releaseVideo()
         defer { if videoID == id { clearVideo() } }
-        let task: Task<VideoDraft, Error>
-        #if DEBUG
-        if let generatedVideo { task = generatedVideo }
-        else { task = Task { [device] in try await device.endVideo(id: id) } }
-        #else
-        task = Task { [device] in try await device.endVideo(id: id) }
-        #endif
-        finishing = task
+        releaseVideo()
+        let ending = finishVideo(id)
         let draft = try await withTaskCancellationHandler {
-            try await task.value
-        } onCancel: { task.cancel() }
+            try await ending.draft
+        } onCancel: { ending.cancel() }
+        // The app became inactive meanwhile and the clip belongs to someone else.
+        if ending.isKept { throw CancellationError() }
         guard id == videoID, !Task.isCancelled else {
             draft.discard()
             throw CancellationError()
         }
+        return try checked(draft)
+    }
+
+    /// Access can be withdrawn while a clip is written.
+    func checked(_ draft: VideoDraft) throws -> VideoDraft {
         guard authorized, !draft.hasAudio || microphone == .authorized else {
             draft.discard()
             throw VideoCaptureError.interrupted
@@ -284,6 +382,8 @@ final class Camera {
         generatedVideo = nil
         #endif
         videoID = nil
+        began = false
+        filmed = false
         finishing = nil
         maximumZoom = 1
         zoom = 1
@@ -292,26 +392,58 @@ final class Camera {
     }
 
     private func interrupt(_ id: UUID, _ failure: VideoCaptureError) {
+        if let kept, kept.id == id { return kept.lost() }
         guard videoID == id else { return }
         cancelVideo()
         onVideoInterruption?(failure)
     }
 
+    private enum Interruption { case lost, microphoneTaken, call }
+
+    private func handle(_ interruption: Interruption, _ id: UUID) {
+        switch interruption {
+        case .lost: interrupt(id, .interrupted)
+        case .call:
+            // A call that never takes the microphone, such as a silenced one, does not end a recording.
+            if kept?.id == id || microphoneTaken { interrupt(id, .interrupted) }
+            else if videoID == id { called = true }
+        case .microphoneTaken:
+            if kept?.id != id, videoID != id { return }
+            microphoneTaken = true
+            if callInProgress() || kept == nil && !recorded { interrupt(id, .interrupted) }
+            else if videoID == id, finishing == nil {
+                if let onMicrophoneTaken { onMicrophoneTaken() } else { cancelVideo() }
+            }
+        }
+    }
+
     private func observeInterruptions(id: UUID, audio: Bool) {
-        func watch(_ name: Notification.Name, object: AnyObject? = nil) {
-            let token = NotificationCenter.default.addObserver(forName: name, object: object, queue: nil) {
-                [weak self] _ in Task { @MainActor in self?.interrupt(id, .interrupted) }
+        func watch(_ name: Notification.Name, object: AnyObject? = nil,
+                   as interruption: @escaping @Sendable (Notification) -> Interruption? = { _ in .lost }) {
+            let token = NotificationCenter.default.addObserver(forName: name, object: object, queue: nil) { [weak self] note in
+                guard let interruption = interruption(note) else { return }
+                Task { @MainActor in self?.handle(interruption, id) }
             }
             interruptions.append(token)
         }
         watch(UIApplication.didEnterBackgroundNotification)
-        if audio { watch(AVAudioSession.interruptionNotification) }
+        _ = calls // Starts listening.
+        watch(CallMonitor.began) { _ in .call }
+        if audio {
+            watch(AVAudioSession.interruptionNotification) { note in
+                let type = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+                return type == AVAudioSession.InterruptionType.ended.rawValue ? nil : .microphoneTaken
+            }
+        }
+        watch(AVCaptureSession.wasInterruptedNotification, object: device.session) { note in
+            let reason = note.userInfo?[AVCaptureSessionInterruptionReasonKey] as? Int
+            return reason == AVCaptureSession.InterruptionReason.audioDeviceInUseByAnotherClient.rawValue ? .microphoneTaken : .lost
+        }
         #if DEBUG
         // The simulator's disconnected hardware session can report an error
         // asynchronously after preview setup. It isn't the generated source.
         if synthetic != nil { return }
         #endif
-        watch(AVCaptureSession.wasInterruptedNotification, object: device.session)
         watch(AVCaptureSession.runtimeErrorNotification, object: device.session)
     }
 }
@@ -368,16 +500,25 @@ private final class CaptureDevice: NSObject, AVCapturePhotoCaptureDelegate, @unc
         }
     }
 
-    func stop() {
+    /// Discards a recording, unless it is the one to keep. That one ends as a release ends it, and the
+    /// lens and microphone stop as soon as its last sound has arrived.
+    func stop(keeping id: UUID? = nil) {
         queue.async { [self] in
             unavailable = nil
-            discardRecording()
             for item in pending.values { item.resume(throwing: CancellationError()) }
             pending.removeAll()
             rotation = nil
-            if session.isRunning { session.stopRunning() }
+            guard let clip = recording, clip.id == id else {
+                discardRecording()
+                return stopSession()
+            }
+            clip.stopsSession = true
+            if clip.stopped { stopSession() }
+            else if !clip.recorder.drainingAudio { stopRecording(clip.recorder.recent(at: .now) ? nil : .interrupted) }
         }
     }
+
+    private func stopSession() { if session.isRunning { session.stopRunning() } }
 
     private var photoStatus: PhotoSessionStatus {
         let connection = output.connection(with: .video)
@@ -451,6 +592,12 @@ private final class CaptureDevice: NSObject, AVCapturePhotoCaptureDelegate, @unc
     }
 }
 
+/// Why a recording ended before the shutter was released. Only a failure loses the clip.
+private enum VideoStop: Sendable {
+    case limit, soundLost
+    case failed(VideoCaptureError)
+}
+
 // Each press gets fresh outputs. A frame already enqueued by a previous
 // connection can therefore never reach the next writer.
 private final class Recording {
@@ -458,14 +605,16 @@ private final class Recording {
     let video = AVCaptureVideoDataOutput()
     let sound: AVCaptureAudioDataOutput?
     let microphone: AVCaptureDeviceInput?
-    let recorder: VideoRecorder
-    let event: @MainActor @Sendable (VideoCaptureError?) -> Void
-    var finish: CheckedContinuation<VideoRecorder, Error>?
+    let recorder: AutomaticRecorder
+    let event: @MainActor @Sendable (VideoStop) -> Void
+    var finish: CheckedContinuation<AutomaticRecorder, Error>?
     var stopped = false
+    /// The app is inactive. Do not go back to taking photos after this clip.
+    var stopsSession = false
     var changedLens = false
 
-    init(id: UUID, audio: Bool, recorder: VideoRecorder,
-         event: @escaping @MainActor @Sendable (VideoCaptureError?) -> Void) throws {
+    init(id: UUID, audio: Bool, recorder: AutomaticRecorder,
+         event: @escaping @MainActor @Sendable (VideoStop) -> Void) throws {
         self.id = id
         self.recorder = recorder
         self.event = event
@@ -489,28 +638,44 @@ extension CaptureDevice: AVCaptureVideoDataOutputSampleBufferDelegate, AVCapture
         await withCheckedContinuation { continuation in
             queue.async { [self] in
                 guard session.isRunning, recording == nil, let lens else { return continuation.resume(returning: []) }
-                continuation.resume(returning: Set(VideoQuality.allCases.filter { $0.format(on: lens) != nil }))
+                continuation.resume(returning: Set([.uhd30, .hd30].filter { $0.format(on: lens) != nil }))
             }
         }
     }
 
-    func beginVideo(id: UUID, vault: Vault, quality: VideoQuality, audio: Bool, flash: Bool,
-                    event: @escaping @MainActor @Sendable (VideoCaptureError?) -> Void) async throws -> CGFloat {
+    private func plan(for lens: AVCaptureDevice) -> (RecordingPlan, AVCaptureDevice.Format)? {
+        for plan in [RecordingPlan.automatic, .hdOnly] {
+            if let format = plan.source.format(on: lens) { return (plan, format) }
+        }
+        return nil
+    }
+
+    func beginVideo(id: UUID, vault: Vault, audio: Bool, flash: Bool,
+                    status: @escaping @MainActor @Sendable (RecordingStatus) -> Void,
+                    event: @escaping @MainActor @Sendable (VideoStop) -> Void) async throws -> CGFloat {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<CGFloat, Error>) in
             queue.async { [self] in
                 do {
                     guard recording == nil, pending.isEmpty, checkPhotoSession(),
-                          let lens, let format = quality.format(on: lens), let rotation
+                          let lens, let (plan, format) = plan(for: lens), let rotation
                     else { throw VideoCaptureError.unsupported }
-                    let writer = try VideoRecorder(files: vault.videoFiles, quality: quality, audio: audio,
-                                                   angle: rotation.videoRotationAngleForHorizonLevelCapture,
-                                                   front: lens.position == .front)
+                    let interval = plan.source.frameInterval
+                    let writer = try AutomaticRecorder(
+                        files: vault.videoFiles, plan: plan, audio: audio,
+                        angle: rotation.videoRotationAngleForHorizonLevelCapture, front: lens.position == .front,
+                        released: { [release, session] in
+                            // Ask the clock only after a release. It can change when the microphone does.
+                            release.time(for: id).flatMap { lifted in
+                                session.synchronizationClock.map { CMClock.hostTimeClock.convertTime(lifted, to: $0) }
+                            }
+                        },
+                        status: { value in Task { @MainActor in status(value) } })
                     let clip = try Recording(id: id, audio: audio, recorder: writer, event: event)
                     recording = clip
-                    try configure(clip, lens: lens, format: format, quality: quality)
+                    try configure(clip, lens: lens, format: format, interval: interval)
                     guard session.isRunning, !session.isInterrupted, lens.activeFormat == format,
-                          lens.activeVideoMinFrameDuration == quality.frameInterval,
-                          lens.activeVideoMaxFrameDuration == quality.frameInterval
+                          lens.activeVideoMinFrameDuration == interval,
+                          lens.activeVideoMaxFrameDuration == interval
                     else { throw VideoCaptureError.unsupported }
                     if flash, lens.isTorchAvailable, lens.isTorchModeSupported(.on) {
                         try lens.lockForConfiguration()
@@ -518,13 +683,7 @@ extension CaptureDevice: AVCaptureVideoDataOutputSampleBufferDelegate, AVCapture
                         clip.changedLens = true
                         lens.unlockForConfiguration()
                     }
-                    // A missing camera stream must also stop. Reject a partial
-                    // minute if a hardware fault prevented the final frames.
-                    queue.asyncAfter(deadline: .now() + .seconds(VideoCaptureLimit.seconds)) { [weak self] in
-                        guard let self, let clip = self.recording, clip.id == id, !clip.stopped,
-                              !clip.recorder.drainingAudio else { return }
-                        self.stopRecording(clip.recorder.limit.deadlineError(at: .now))
-                    }
+                    watchFrames(id, startBy: .now + .seconds(3))
                     continuation.resume(returning: min(format.videoMaxZoomFactor, lens.maxAvailableVideoZoomFactor))
                 } catch {
                     if recording?.id == id {
@@ -537,8 +696,19 @@ extension CaptureDevice: AVCaptureVideoDataOutputSampleBufferDelegate, AVCapture
         }
     }
 
+    // Losing a frame is normal. Losing the camera is not, and then no frame arrives to notice it.
+    private func watchFrames(_ id: UUID, startBy: ContinuousClock.Instant) {
+        queue.asyncAfter(deadline: .now() + .seconds(1)) { [weak self] in
+            guard let self, let clip = self.recording, clip.id == id, !clip.stopped,
+                  !clip.recorder.drainingAudio else { return }
+            let live = clip.recorder.hasStarted ? clip.recorder.recent(at: .now) : .now < startBy
+            if live { self.watchFrames(id, startBy: startBy) }
+            else { self.stopRecording(.interrupted) }
+        }
+    }
+
     private func configure(_ clip: Recording, lens: AVCaptureDevice, format: AVCaptureDevice.Format,
-                           quality: VideoQuality) throws {
+                           interval: CMTime) throws {
         dispatchPrecondition(condition: .onQueue(queue))
         session.beginConfiguration()
         defer { session.commitConfiguration() }
@@ -549,8 +719,8 @@ extension CaptureDevice: AVCaptureVideoDataOutputSampleBufferDelegate, AVCapture
         lens.activeColorSpace = .sRGB
         lens.automaticallyAdjustsVideoHDREnabled = false
         lens.isVideoHDREnabled = false
-        lens.activeVideoMinFrameDuration = quality.frameInterval
-        lens.activeVideoMaxFrameDuration = quality.frameInterval
+        lens.activeVideoMinFrameDuration = interval
+        lens.activeVideoMaxFrameDuration = interval
         lens.unlockForConfiguration()
 
         let video = clip.video
@@ -624,63 +794,66 @@ extension CaptureDevice: AVCaptureVideoDataOutputSampleBufferDelegate, AVCapture
                        from connection: AVCaptureConnection) {
         guard let clip = recording, !clip.stopped, output === clip.video || output === clip.sound else { return }
         if !clip.recorder.drainingAudio, release.time(for: clip.id) != nil {
-            stopRecording(clip.recorder.limit.recent(at: .now) ? nil : .interrupted)
+            stopRecording(clip.recorder.recent(at: .now) ? nil : .interrupted)
             guard !clip.stopped else { return }
         }
         do {
             if output === clip.video {
                 if try clip.recorder.appendVideo(sampleBuffer) { stopRecording(nil) }
             } else if output === clip.sound {
-                try clip.recorder.appendAudio(sampleBuffer)
-                if clip.recorder.drainingAudio && clip.recorder.audioComplete { stopRecording(nil) }
+                let ended = try clip.recorder.appendAudio(sampleBuffer)
+                if ended || clip.recorder.drainingAudio && clip.recorder.audioComplete { stopRecording(nil) }
             }
         } catch {
             stopRecording(error as? VideoCaptureError ?? .invalid)
         }
     }
 
-    func captureOutput(_ output: AVCaptureOutput, didDrop sampleBuffer: CMSampleBuffer,
-                       from connection: AVCaptureConnection) {
-        guard let clip = recording, !clip.stopped, output === clip.video,
-              clip.recorder.hasStarted, !clip.recorder.drainingAudio, release.time(for: clip.id) == nil else { return }
-        stopRecording(.interrupted)
-    }
-
     private func stopRecording(_ failure: VideoCaptureError?) {
         guard let clip = recording else { return }
         let lifted = release.time(for: clip.id)
-        if failure == nil, !clip.stopped, !clip.recorder.drainingAudio,
-           let clock = session.synchronizationClock,
-           clip.recorder.waitForAudio(until: lifted.map { CMClock.hostTimeClock.convertTime($0, to: clock) } ?? clock.time) {
+        if failure == nil, !clip.stopped, !clip.recorder.drainingAudio, waitForAudio(clip, until: lifted) {
             resetLens(clip)
-            // Let the microphone callback run on this queue. A stalled mic
-            // still fails, and an old timeout cannot stop the next clip.
+            // Let the microphone callback run on this queue. Finish without a stalled
+            // mic, and never let an old timeout stop the next clip.
             queue.asyncAfter(deadline: .now() + .milliseconds(150)) { [weak self, id = clip.id] in
                 guard let self, let current = self.recording, current.id == id, !current.stopped else { return }
-                self.stopRecording(.interrupted)
+                self.stopRecording(current.recorder.drainTimedOut() ? nil : .interrupted)
             }
             return
         }
         restorePhoto(clip)
-        let result = checkPhotoSession() ? failure : VideoCaptureError.interrupted
+        // The clip is whole even if the camera cannot go back to taking photos, as when Siri has
+        // the microphone. Losing the camera while recording is reported separately.
+        if clip.stopsSession { stopSession() } else { checkPhotoSession() }
         if let finish = clip.finish {
             recording = nil
-            if let result {
+            if let failure {
                 clip.recorder.cancel()
-                finish.resume(throwing: result)
+                finish.resume(throwing: failure)
             } else {
                 finish.resume(returning: clip.recorder)
             }
             return
         }
-        if result != nil { discardRecording() }
+        if failure != nil { discardRecording() }
         else if lifted != nil { return } // Wait for the already-requested endVideo handoff.
-        Task { @MainActor [event = clip.event] in event(result) }
+        let stop = failure.map(VideoStop.failed) ?? (clip.recorder.soundLost ? .soundLost : .limit)
+        Task { @MainActor [event = clip.event] in event(stop) }
+    }
+
+    private func waitForAudio(_ clip: Recording, until lifted: CMTime?) -> Bool {
+        // A limit or a lost microphone ended this clip, so keep all of it. Do not ask
+        // the session clock, which can change when the microphone does.
+        guard let lifted else { return clip.recorder.waitForAudio(until: nil) }
+        guard let clock = session.synchronizationClock else { return false }
+        return clip.recorder.waitForAudio(until: CMClock.hostTimeClock.convertTime(lifted, to: clock))
     }
 
     private func discardRecording() {
         guard let clip = recording else { return }
         restorePhoto(clip)
+        if clip.stopsSession { stopSession() }
         recording = nil
         clip.recorder.cancel()
         clip.finish?.resume(throwing: CancellationError())
@@ -694,14 +867,14 @@ extension CaptureDevice: AVCaptureVideoDataOutputSampleBufferDelegate, AVCapture
     }
 
     func endVideo(id: UUID) async throws -> VideoDraft {
-        let recorder: VideoRecorder = try await withCheckedThrowingContinuation { continuation in
+        let recorder: AutomaticRecorder = try await withCheckedThrowingContinuation { continuation in
             queue.async { [self] in
                 guard let clip = recording, clip.id == id else { return continuation.resume(throwing: CancellationError()) }
                 clip.finish = continuation
-                // The frame limit may already have started draining audio or
+                // The size limit may already have started draining audio or
                 // restored the photo session before the finger was lifted.
                 if !clip.stopped && clip.recorder.drainingAudio { return }
-                stopRecording(clip.stopped || clip.recorder.limit.recent(at: .now) ? nil : .interrupted)
+                stopRecording(clip.stopped || clip.recorder.recent(at: .now) ? nil : .interrupted)
             }
         }
         return try await recorder.finish()

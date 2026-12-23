@@ -89,7 +89,7 @@ final class VideoPartsTests: XCTestCase {
     }
 
     func testRejectEmptyAndOverCapWithoutLeavingParts() throws {
-        for size: UInt64 in [0, 268_433_665] {
+        for size: UInt64 in [0, 503_313_121] {
             let file = try source(Data())
             let handle = try FileHandle(forWritingTo: file)
             try handle.truncate(atOffset: size)
@@ -102,6 +102,34 @@ final class VideoPartsTests: XCTestCase {
 }
 
 extension VideoPartsTests {
+    /// What this process uses now, and the most it has ever used.
+    private var footprint: (now: Int64, peak: Int64) {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
+        _ = withUnsafeMutablePointer(to: &info) { pointer in
+            pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+            }
+        }
+        return (Int64(info.phys_footprint), info.ledger_phys_footprint_peak)
+    }
+
+    // Seal and read in parts. Only the peak shows that nothing held the whole clip.
+    func testLargestClipFits120PartsWithoutLoadingIt() throws {
+        let file = try source(Data())
+        let handle = try FileHandle(forWritingTo: file)
+        try handle.truncate(atOffset: UInt64(VideoLimit.bytes))
+        try handle.close()
+        let before = footprint
+        let video = try VideoParts.seal(file: file, in: root, id: UUID())
+        XCTAssertEqual(video.manifest.parts.count, 120)
+        XCTAssertEqual(try video.manifest.validate(), 500_000_000)
+        try VideoParts.authenticate(video, in: root)
+        XCTAssertEqual(try VideoParts.read(499_999_999..<500_000_000, from: video, in: root), Data([0]))
+        // The peak is for the whole process. An earlier test that used more makes this weaker.
+        XCTAssertLessThan(footprint.peak - max(before.now, before.peak), 60_000_000)
+    }
+
     private func checkProtection(_ url: URL) throws {
         XCTAssertEqual(try url.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup, true)
         #if !targetEnvironment(simulator)
@@ -110,7 +138,7 @@ extension VideoPartsTests {
         #endif
     }
 
-    func testProtectedScratchConsumptionAndStartupSweep() throws {
+    func testSealingKeepsProtectedScratchUntilStartupSweep() throws {
         let storage = try Vault(namespace: namespace).videoFiles
         for folder in [storage.staging, storage.committed, storage.scratch] {
             try checkProtection(folder)
@@ -121,18 +149,19 @@ extension VideoPartsTests {
         let draft = try storage.newRecording(reserving: 100)
         try Data([1, 2, 3]).write(to: draft)
         let sealed = try storage.sealRecording(file: draft, id: UUID())
-        XCTAssertFalse(files.fileExists(atPath: draft.path))
+        XCTAssertEqual(try Data(contentsOf: draft), Data([1, 2, 3]))
         let staged = storage.staging.appending(path: sealed.assetID.uuidString)
         try checkProtection(staged)
         try checkProtection(staged.appending(path: "0.part"))
         let bad = try storage.newRecording(reserving: 100)
         try Data().write(to: bad)
         XCTAssertThrowsError(try storage.sealRecording(file: bad, id: UUID()))
-        XCTAssertFalse(files.fileExists(atPath: bad.path))
+        XCTAssertTrue(files.fileExists(atPath: bad.path))
+        XCTAssertEqual(try files.contentsOfDirectory(atPath: storage.staging.path), [sealed.assetID.uuidString])
         let interrupted = try storage.newRecording(reserving: 100)
         try Data([1]).write(to: interrupted)
         _ = try Vault(namespace: namespace)
-        XCTAssertFalse(files.fileExists(atPath: interrupted.path))
+        XCTAssertEqual(try files.contentsOfDirectory(atPath: storage.scratch.path), [])
         XCTAssertFalse(files.fileExists(atPath: staged.path))
     }
 

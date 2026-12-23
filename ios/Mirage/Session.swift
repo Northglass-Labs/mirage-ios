@@ -1,3 +1,4 @@
+import PhotosUI
 import SwiftUI
 
 struct Friend: Identifiable, Sendable {
@@ -22,7 +23,6 @@ struct Friend: Identifiable, Sendable {
 }
 
 struct Inbox: Sendable {
-    let videoQuality: VideoQuality?
     struct BlockedCopy: Identifiable, Sendable {
         let id: UUID
         let sent: Date
@@ -41,7 +41,6 @@ struct Inbox: Sendable {
     let creatingGroups: [String]
 
     init(_ state: LocalState) {
-        videoQuality = state.videoQuality
         enrollmentPending = state.account?.enrollmentPending == true
         card = try? state.enrolled().card
         requests = FriendRequests(state)
@@ -54,7 +53,7 @@ struct Inbox: Sendable {
                 switch item.content {
                 case .text, .photo(.saved, _), .video(.saved, _, _):
                     blocked[item.conversation, default: []].append(BlockedCopy(id: item.id, sent: item.sent))
-                case .setting, .photo, .video: break
+                case .setting, .savedNotice, .photo, .video: break
                 }
             }
         }
@@ -134,11 +133,16 @@ final class Session {
     let groups: GroupService
     let viewer: Viewer
     let camera: Camera
+    /// Photos chosen from the library for the open chat.
+    let library = LibraryTray()
+    /// Copies for the camera roll.
+    let saves = Saves()
     var page = HomePage.camera {
         didSet {
             if page != .camera && oldValue == .camera {
                 camera.stop()
                 captureID = nil
+                discardKeptClip()
                 if videoReview != nil { review = nil }
             }
         }
@@ -150,25 +154,32 @@ final class Session {
                     pendingFriendLink = nil
                     retryEvent = nil
                 }
-                if let thread = messageDraft?.thread {
-                    let sameGroup = messageDraft?.review.map { path.last?.groupID == $0.id } == true
-                    if path.first != .conversation(thread) ||
-                        (!sameGroup && path != [.conversation(thread)] && path != [.conversation(thread), .capture(thread)]) {
-                        messageDraft = nil
-                    }
-                }
+                if let draft = messageDraft, !staysIn(draft.thread, reviewed: draft.review) { messageDraft = nil }
+                library.picking = false
+                if let owner = libraryOwner, !staysIn(owner.thread, reviewed: owner.review) { clearLibrary() }
                 photoReview = nil
                 captureAccess = nil
                 threadAccess = nil
-                viewer.leaveConversation()
+                sequence = nil
+                // Replays from Chats wait for their chat. They end once it was open, or another one opens.
+                if case .conversation = oldValue.last { viewer.leaveConversation() }
+                else { viewer.leaveConversation(keepingReplays: true) }
+                if case .conversation(let thread) = path.last { viewer.dropReplays(outside: thread) }
                 camera.stop()
                 captureID = nil
+                discardKeptClip()
                 review = nil
                 destinations = destinations.filter { $0.key == path.last?.groupID }
                 if active, activeThread != nil || path.last?.groupID != nil { Task { await refresh() } }
                 if active, case .capture(.direct) = path.last { Task { await refresh() } }
             }
         }
+    }
+    /// What waits in the composer survives the camera reply, and in a group its details and checks.
+    private func staysIn(_ thread: ConversationID, reviewed: GroupDestination?) -> Bool {
+        guard path.first == .conversation(thread) else { return false }
+        return reviewed.map { path.last?.groupID == $0.id } == true
+            || path == [.conversation(thread)] || path == [.conversation(thread), .capture(thread)]
     }
     enum CaptureDraft {
         case photo(Draft)
@@ -177,15 +188,53 @@ final class Session {
     var captureID: UUID? {
         didSet {
             if captureID == nil {
+                recordingLocked = false
                 camera.onVideoLimit = nil
+                camera.onMicrophoneTaken = nil
+                camera.onVideoStatus = nil
                 camera.onVideoInterruption = nil
             }
         }
     }
-    var cameraIdle: Bool { captureID == nil && preparingPhoto != camera.generation && review == nil }
+    /// The tabs are hidden meanwhile, so that a stray tap can't leave the camera and lose the clip.
+    /// Lasts until the clip is written, then ends with the capture, however that happens.
+    private(set) var recordingLocked = false
+    func lockRecording() { recordingLocked = captureID != nil }
+    var cameraIdle: Bool { captureID == nil && preparingPhoto != camera.generation && review == nil && kept == nil }
+
+    /// The clip of a recording that the user did not end: the app became inactive, or something took the
+    /// microphone or the touch, often just before that. It waits out of sight, with the recipients it was
+    /// recorded for, and opens in review once it is written and the app has stayed active.
+    final class KeptClip {
+        fileprivate let target: GroupDestination?
+        fileprivate let access: ViewingAccess?
+        fileprivate let writing: Task<VideoDraft, Error>
+        fileprivate let soundLost: Bool
+        fileprivate(set) var result: Result<VideoDraft, Error>?
+        fileprivate(set) var settled = false
+        fileprivate var settling: Task<Void, Never>? {
+            didSet { oldValue?.cancel() }
+        }
+
+        fileprivate init(target: GroupDestination?, access: ViewingAccess?, writing: Task<VideoDraft, Error>, soundLost: Bool) {
+            self.target = target
+            self.access = access
+            self.writing = writing
+            self.soundLost = soundLost
+        }
+    }
+    private(set) var kept: KeptClip?
+    /// Changes even if a clip is kept and discarded at once, so that the camera screen notices.
+    private(set) var clipsKept = 0
+    /// How long the app has to stay active before a kept clip opens.
+    @ObservationIgnored var settleTime = Duration.milliseconds(300)
     private(set) var review: CaptureDraft? {
         didSet {
-            if case .video(let video) = oldValue { video.discard() }
+            if case .video(let video) = oldValue {
+                video.discard()
+                saves.reviewedVideoEnded()
+            }
+            captionDraft = CaptionDraft()
             if review != nil { camera.stop() }
             if path.isEmpty, review == nil {
                 photoReview = nil
@@ -202,6 +251,22 @@ final class Session {
         return nil
     }
     func discardReview() { review = nil }
+    /// The text on the photo or video in review. It waits and goes with it.
+    var captionDraft = CaptionDraft()
+    var videoMetadata: VideoMetadata? {
+        var metadata = videoReview?.draft.metadata
+        metadata?.caption = captionDraft.caption
+        return metadata
+    }
+
+    /// The photo in review as it is sent. Throws if it is gone, or waits for a return, once its text is drawn.
+    private func withText(_ photo: SealedPhoto) async throws -> SealedPhoto {
+        guard let caption = captionDraft.caption else { return photo }
+        let captioned = try await Task.detached { try PhotoCodec.adding(caption, to: photo) }.value
+        guard active, draft?.photo.digest == photo.digest else { throw CancellationError() }
+        return captioned
+    }
+
     private var uploads: [UUID: String] = [:]
     func videoProgress(for item: ChatItem) -> String? {
         guard isViewing(item.conversation), item.outgoing, case .video = item.content else { return nil }
@@ -221,6 +286,9 @@ final class Session {
         }
     }
 
+    /// The access that ends the review with it, if it has recipients already.
+    var reviewAccess: ViewingAccess? { photoReview?.access ?? captureAccess }
+
     var canReviewPhoto: Bool {
         guard active, review != nil else { return false }
         if case .capture(.group(let id)) = path.last { return photoReview?.id == id }
@@ -232,10 +300,18 @@ final class Session {
     var loaded = false
     var offline = false
     var alert: String?
+    /// A send that failed after the app became inactive. It is shown on return.
+    @ObservationIgnored private var missedAlert: String?
+    /// Becomes that alert if the photo in review goes before the return.
+    @ObservationIgnored private var alertIfLost: String?
     private var poll: Task<Void, Never>?
-    private var syncing: Task<Void, Never>?
+    private(set) var syncing: Task<Void, Never>?
     private var needsSync = false
-    private let wall: () -> Date
+    @ObservationIgnored private var reactionSync: Task<Void, Never>?
+    @ObservationIgnored private var reviewSettling: Task<Void, Never>?
+    /// Quick changes of mind become one delivery.
+    @ObservationIgnored var reactionDelay = Duration.seconds(1)
+    let wall: () -> Date
     private var threadAccess: ViewingAccess?
     private var captureAccess: ViewingAccess?
     private struct MessageDraft {
@@ -246,6 +322,13 @@ final class Session {
         var submission: UUID?
     }
     private var messageDraft: MessageDraft?
+    /// The chat, its access and the recipients the library photos were chosen for.
+    private struct LibraryOwner {
+        let thread: ConversationID
+        let access: ViewingAccess
+        var review: GroupDestination?
+    }
+    private var libraryOwner: LibraryOwner?
     private var submissions = 0
     private var preparingPhoto: UUID?
 
@@ -293,8 +376,11 @@ final class Session {
 
     var readyFriendLinkID: UUID? {
         guard let linkEvent, loaded, active, alert == nil,
-              submissions == 0, cameraIdle, messageDraft == nil,
-              !viewer.isOpening, !viewer.isPresenting, viewer.replayID == nil else { return nil }
+              submissions == 0, !saves.busy, saves.question == nil,
+              cameraIdle, messageDraft == nil, !library.hasPhotos, !library.picking,
+              !viewer.isOpening, !viewer.isPresenting, sequence == nil,
+              // Leaving Chats for the link keeps its replays. Leaving a chat does not.
+              activeThread == nil || viewer.replayIDs.isEmpty else { return nil }
         if path.isEmpty || path == [.add] || path.last == .reviewLink { return linkEvent.id }
         if case .conversation = path.last { return linkEvent.id }
         return nil
@@ -332,7 +418,7 @@ final class Session {
         exchange = Exchange(vault: vault, relay: relay)
         viewer = Viewer(vault: vault, wall: wall, monotonic: { .now })
         viewer.refreshSession = { [weak self] in await self?.refresh() }
-        viewer.playbackFailed = { [weak self] in self?.alert = "Couldn’t play this video." }
+        viewer.ended = { [weak self] in self?.snapEnded($0, visible: $1) }
     }
 
     static func make() async throws -> Session {
@@ -413,6 +499,83 @@ final class Session {
         review = .video(VideoReview(movie, access: photoReview?.access ?? captureAccess))
     }
 
+    /// Ends the recording and keeps its clip. `soundLost` means that the microphone is gone, which review
+    /// explains. The finger may still be down then. Returns false and does nothing if there is no clip.
+    @discardableResult
+    func keepRecording(soundLost: Bool = false) -> Bool {
+        guard captureID != nil, let writing = camera.stopKeepingVideo(released: !soundLost, lost: { [weak self] in
+            guard let self else { return }
+            discardKeptClip()
+            if active { alert = VideoCaptureError.interrupted.localizedDescription }
+        }) else { return false }
+        let clip = KeptClip(target: frozenPhotoReview, access: captureAccess, writing: writing, soundLost: soundLost)
+        kept = clip
+        clipsKept += 1
+        if active { settle(clip) }
+        Task {
+            let result = await writing.result
+            if kept === clip {
+                clip.result = result
+                showKeptClip()
+            } else if case .success(let draft) = result {
+                draft.discard()
+            }
+        }
+        return true
+    }
+
+    private func showKeptClip() {
+        guard active, let clip = kept, clip.settled, let result = clip.result else { return }
+        kept = nil
+        camera.releaseKeptVideo()
+        do {
+            let draft = try camera.checked(result.get())
+            // A group's review stays hidden until the refresh that follows every return has checked the group.
+            guard ownsCapture(camera.generation), directCapture == nil || clip.access?.isValid == true else {
+                draft.discard()
+                return
+            }
+            captureAccess = clip.access
+            review = .video(VideoReview(draft, access: clip.target?.access ?? clip.access, soundLost: clip.soundLost))
+        } catch {
+            // The camera drops a clip that lost its picture before it ended.
+            let failure = error is CancellationError ? VideoCaptureError.interrupted : error as? VideoCaptureError ?? .invalid
+            alert = failure.localizedDescription
+        }
+    }
+
+    /// Do not open the clip if the app is about to become inactive, or a call to be announced. Siri takes the
+    /// microphone first, and iOS makes the app active for an instant while Notification Center is pulled
+    /// down over it.
+    private func settle(_ clip: KeptClip) {
+        clip.settling = Task {
+            do { try await Task.sleep(for: settleTime) } catch { return }
+            guard !Task.isCancelled else { return }
+            clip.settled = true
+            showKeptClip()
+        }
+    }
+
+    /// A reviewed video waits in the same way before it plays again.
+    private func settle(_ video: VideoReview) {
+        reviewSettling = Task {
+            do { try await Task.sleep(for: settleTime) } catch { return }
+            guard !Task.isCancelled, active, videoReview === video else { return }
+            video.resume()
+            // A group's review comes back, and starts, once a refresh has checked the group.
+            if canReviewPhoto { video.start() }
+        }
+    }
+
+    private func discardKeptClip() {
+        guard let clip = kept else { return }
+        kept = nil
+        clip.settling = nil
+        clip.writing.cancel()
+        if case .success(let draft) = clip.result { draft.discard() }
+        camera.discardKeptVideo()
+    }
+
     private var directCapture: UUID? {
         guard active, case .capture(.direct(let id)) = path.last else { return nil }
         return id
@@ -448,8 +611,13 @@ final class Session {
 
     func isViewing(_ peer: UUID) -> Bool { isViewing(.direct(peer)) }
 
-    func isViewing(_ thread: ConversationID) -> Bool {
-        guard activeThread == thread, threadAccess?.isValid == true else { return false }
+    func isViewing(_ thread: ConversationID) -> Bool { activeThread == thread && canOpenSnaps(in: thread) }
+
+    /// The open chat, or the one whose snaps are being opened from Chats.
+    private var viewedThread: ConversationID? { activeThread ?? (active ? sequence?.thread : nil) }
+
+    private func canOpenSnaps(in thread: ConversationID) -> Bool {
+        guard viewedThread == thread, threadAccess?.isValid == true else { return false }
         if case .direct(let peer) = thread { return friend(peer)?.canSend == true }
         return true
     }
@@ -474,21 +642,59 @@ final class Session {
             else if self.messageDraft?.thread == thread {
                 self.messageDraft?.text = text
             } else {
-                self.messageDraft = MessageDraft(thread: thread, access: access, review: displayed, text: text)
+                // One review covers the text and the photos it follows.
+                let review = self.library.hasPhotos ? self.libraryOwner?.review : displayed
+                self.messageDraft = MessageDraft(thread: thread, access: access, review: review, text: text)
             }
         }
     }
 
     func messageReview(for id: UUID) -> GroupDestination? {
-        guard destination(for: id) != nil, messageDraft?.thread == .group(id) else { return nil }
-        return messageDraft?.review
+        guard destination(for: id) != nil else { return nil }
+        if library.hasPhotos, libraryOwner?.thread == .group(id) { return libraryOwner?.review }
+        return messageDraft?.thread == .group(id) ? messageDraft?.review : nil
     }
 
     func approveMessage(_ target: GroupDestination) {
-        guard isViewing(.group(target.id)), messageDraft?.thread == .group(target.id),
-              messageDraft?.submission == nil, target.canSend,
+        let thread = ConversationID.group(target.id)
+        guard isViewing(thread), messageDraft?.submission == nil, !library.sending, target.canSend,
               destination(for: target.id)?.change(since: target) == nil else { return }
-        messageDraft?.review = target
+        if messageDraft?.thread == thread { messageDraft?.review = target }
+        if libraryOwner?.thread == thread { libraryOwner?.review = target }
+    }
+
+    func libraryItems(for thread: ConversationID) -> [LibraryTray.Item] {
+        isViewing(thread) && libraryOwner?.thread == thread ? library.items : []
+    }
+
+    /// Photos keep the recipients that were on screen when the picker opened.
+    func openLibrary(for thread: ConversationID) {
+        guard isViewing(thread), let access = threadAccess, !library.sending, !library.isFull else { return }
+        if !library.hasPhotos || libraryOwner?.thread != thread {
+            var review: GroupDestination?
+            if case .group(let id) = thread {
+                guard let target = destination(for: id), target.canSend else { return }
+                review = messageReview(for: id) ?? target
+            }
+            libraryOwner = LibraryOwner(thread: thread, access: access, review: review)
+        }
+        library.picking = true
+    }
+
+    func addLibrary(_ choices: [PhotosPickerItem], to thread: ConversationID) {
+        addLibrary(choices.map { LibraryFile.loader(for: $0, in: pairing.vault) }, to: thread)
+    }
+
+    /// Works while the chat is still being checked after Control Center closes over the picker. The
+    /// next refresh clears the photos if their access is gone.
+    func addLibrary(_ loads: [LibraryTray.Load], to thread: ConversationID) {
+        guard let owner = libraryOwner, owner.thread == thread, owner.review != nil || owner.access.isValid else { return }
+        library.add(loads)
+    }
+
+    private func clearLibrary() {
+        libraryOwner = nil
+        library.clear()
     }
 
     func thread(for peer: UUID) -> [ChatItem] { thread(for: .direct(peer)) }
@@ -531,13 +737,14 @@ final class Session {
     }
 
     func sendPhoto(to peer: UUID, seconds: Int?, retention: Retention, expectedPolicy: ChatPolicy?) async {
-        guard active, let photo = draft?.photo, friend(peer)?.canSend == true else { return }
+        guard active, !saves.covers, let photo = draft?.photo, friend(peer)?.canSend == true else { return }
         submissions += 1
         defer { submissions -= 1 }
         do {
-            _ = try await exchange.send(photo, to: peer, seconds: seconds,
+            _ = try await exchange.send(try await withText(photo), to: peer, seconds: seconds,
                                         retention: retention, expectedPolicy: expectedPolicy)
-            if active, draft?.photo.digest == photo.digest {
+            // Even if the app is inactive now, so that a review it keeps can't be sent twice.
+            if draft?.photo.digest == photo.digest {
                 draft = nil
                 page = .chats
                 path = [.conversation(peer)]
@@ -546,24 +753,98 @@ final class Session {
             sync()
         } catch {
             await refresh()
-            guard active, draft?.photo.digest == photo.digest else { return }
-            alert = error is Exchange.Failure ? timerChangeMessage(for: peer) :
-                "Couldn’t queue the photo. Check verification and storage, then try again."
+            // The phone may have locked since, and the photo is gone then. Only this says that it wasn't sent.
+            report(error is Exchange.Failure ? timerChangeMessage(for: peer) :
+                "Couldn’t queue the photo. Check verification and storage, then try again.", photo: photo, after: error)
         }
     }
 
-    func setVideoQuality(_ value: VideoQuality) async throws {
-        guard active, let owner = inbox.card else { throw Pairing.Failure.notReady }
-        try await pairing.vault.transaction { state in
-            guard try state.enrolled().card == owner else { throw Pairing.Failure.identityChanged }
-            state.videoQuality = value
+    /// Queues the photos in order, then the text. Each photo leaves the tray once the vault has it, so
+    /// a failure keeps only what wasn’t queued. Leaving the chat after this doesn’t take back the send.
+    func sendLibrary(_ tray: LibraryTray, then text: String, to thread: ConversationID,
+                     policy: ChatPolicy, audience: GroupAudience?) async {
+        guard tray === library, tray.canSend, isViewing(thread), let owner = libraryOwner, owner.thread == thread,
+              text.isEmpty || ChatPacket.isValidText(text) else { return }
+        var access = owner.access
+        var target: GroupDestination?
+        if case .group(let id) = thread {
+            guard let current = destination(for: id), current.canSend, current.roster == audience,
+                  policy == current.roster.policy, let review = owner.review, current.change(since: review) == nil else {
+                await refresh()
+                return
+            }
+            target = current
+            access = current.access
+        } else if audience != nil { return }
+
+        let submission = UUID()
+        if messageDraft?.thread == thread { messageDraft?.submission = submission }
+        submissions += 1
+        tray.sending = true
+        defer {
+            submissions -= 1
+            tray.sending = false
+            if messageDraft?.submission == submission { messageDraft?.submission = nil }
         }
+        // Leaving empties the tray, so count here.
+        let photos = tray.ready
+        var queued = 0, failure: Error?
+        do {
+            for (id, photo) in photos {
+                switch thread {
+                case .direct(let peer):
+                    _ = try await exchange.send(photo, to: peer, seconds: nil, retention: .saved,
+                                                expectedPolicy: policy, access: access)
+                case .group:
+                    guard let audience else { return }
+                    _ = try await exchange.sendGroup(.photo(photo, seconds: nil, retention: .saved),
+                                                     expected: audience, access: access)
+                }
+                tray.sent(id)
+                queued += 1
+            }
+            if !text.isEmpty {
+                switch thread {
+                case .direct(let peer): _ = try await exchange.sendText(text, to: peer, expectedPolicy: policy)
+                case .group:
+                    guard let audience else { return }
+                    _ = try await exchange.sendGroup(.text(text), expected: audience, access: access)
+                }
+            }
+            if messageDraft?.submission == submission { messageDraft = nil }
+        } catch { failure = error }
         await refresh()
+        if queued > 0 { sync() }
+        guard let failure else { return }
+        let message: String
+        if case .direct(let peer) = thread, failure is Exchange.Failure {
+            message = timerChangeMessage(for: peer)
+        } else if let target, let current = destination(for: target.id), current.change(since: target) != nil {
+            return // The composer asks for a review.
+        } else {
+            message = queued == photos.count ?
+                "Couldn’t queue this message. Check verification and storage, then try again." :
+                "Couldn’t queue every photo. Check verification and storage, then try again."
+        }
+        report(message)
+    }
+
+    /// Nothing shows over the privacy cover, so this waits for a return.
+    private func report(_ message: String) {
+        if active { alert = message } else { missedAlert = message }
+    }
+
+    /// A send that stopped because the app became inactive leaves the photo in review, so nothing is
+    /// wrong. If the phone turns out to be locking, the photo goes a moment later.
+    private func report(_ message: String, photo: SealedPhoto, after error: Error) {
+        guard error is CancellationError, draft?.photo.digest == photo.digest else { return report(message) }
+        if !active { alertIfLost = message }
     }
 
     func sendVideo(playback: VideoPlayback, retention: Retention, to thread: ConversationID,
                    audience: GroupAudience?, policy: ChatPolicy?) async {
-        guard let video = videoReview, video.submission == nil, video.capabilityError == nil, canReviewPhoto,
+        guard let video = videoReview, let reviewed = videoMetadata, video.submission == nil,
+              video.capabilityError == nil, canReviewPhoto, !saves.busy, // Sending deletes the clip.
               path.isEmpty || path.last == .capture(thread) else { return }
         let friend = if case .direct(let peer) = thread { self.friend(peer) } else { nil as Friend? }
         func approved() -> Bool {
@@ -584,24 +865,31 @@ final class Session {
         submissions += 1
         defer { submissions -= 1 }
         let task = Task {
-            defer { video.submission = nil }
+            defer {
+                video.submission = nil
+                // The app became inactive first. If it is already back, the preview waited for this.
+                if Task.isCancelled, videoReview === video, canReviewPhoto { video.start() }
+            }
             guard approved() else { return }
             var consuming = false
             do {
-                let preflight = try await exchange.preflightVideo(to: thread, audience: audience)
+                let preflight = try await exchange.preflightVideo(to: thread, audience: audience,
+                                                                  needs: reviewed.capability)
                 await refresh()
                 guard approved() else { return }
                 consuming = true
+                try video.draft.requireSpaceToSeal(muted: video.muted)
                 video.stop()
                 let files = try pairing.vault.videoFiles
-                let (sealed, metadata) = try await Self.seal(video.draft, muted: video.muted, in: files)
+                var (sealed, metadata) = try await Self.seal(video.draft, muted: video.muted, in: files)
+                metadata.caption = reviewed.caption
                 guard approved() else {
                     try? FileManager.default.removeItem(at: files.staging.appending(path: sealed.assetID.uuidString))
                     throw GroupService.Failure.conflict
                 }
                 _ = try await exchange.sendVideo(sealed, draft: metadata, reviewed: preflight, playback: playback,
                                                  retention: retention, expectedPolicy: policy)
-                if active, videoReview === video {
+                if videoReview === video {
                     video.submission = nil
                     review = nil
                     page = .chats
@@ -610,10 +898,15 @@ final class Session {
                 await refresh()
                 sync()
             } catch {
-                guard active, videoReview === video else { return }
+                guard active, videoReview === video, !Task.isCancelled else { return }
                 if consuming {
                     video.submission = nil
-                    review = nil
+                    // Nothing throws once the vault has queued the clip, so a kept clip was never sent.
+                    switch error {
+                    case VideoTransfer.Failure.unsupported, Exchange.Failure.policyChanged,
+                         GroupService.Failure.conflict, is Pairing.Failure, is CancellationError: review = nil
+                    default: video.start()
+                    }
                 }
                 switch error {
                 case VideoTransfer.Failure.unsupported:
@@ -623,10 +916,13 @@ final class Session {
                     alert = "The recipients or chat timer changed. Review them before sending again."
                 case is Pairing.Failure:
                     alert = "Check verification before sending a video."
+                case is CancellationError: break
+                case VideoCaptureError.insufficientSpaceToMute:
+                    alert = VideoCaptureError.insufficientSpaceToMute.localizedDescription
                 case VideoCaptureError.insufficientSpace, CocoaError.fileWriteOutOfSpace:
                     alert = VideoCaptureError.insufficientSpace.localizedDescription
                 default:
-                    alert = consuming ? "Couldn’t queue the video. Check storage and record a new video." :
+                    alert = consuming ? "Couldn’t queue the video. Check storage and try again." :
                         "Couldn’t check video support. Check your connection and try again."
                 }
                 await refresh()
@@ -636,14 +932,13 @@ final class Session {
         await task.value
     }
 
+    /// Leaves the source alone, so a failure does not lose the clip.
     private nonisolated static func seal(_ source: VideoDraft, muted: Bool,
                                          in files: VideoFiles) async throws -> (SealedVideo, VideoMetadata) {
-        defer { source.discard() }
         let draft = muted ? try await source.mutedCopy() : source
-        defer { draft.discard() }
+        defer { if draft !== source { draft.discard() } }
         try Task.checkCancellation()
-        let metadata = VideoMetadata(quality: draft.quality, durationMS: draft.durationMS, hasAudio: draft.hasAudio)
-        return (try files.sealRecording(file: draft.url, id: UUID()), metadata)
+        return (try files.sealRecording(file: draft.url, id: UUID()), draft.metadata)
     }
 
     @discardableResult
@@ -660,7 +955,7 @@ final class Session {
                   let review = messageReview(for: expected.id), current.change(since: review) == nil else { return false }
             messageDraft?.submission = submission
         case .photo(let photo, _, _):
-            guard draft?.photo.digest == photo.digest, current.canSend,
+            guard draft?.photo.digest == photo.digest, current.canSend, !saves.covers,
                   path.isEmpty || path.last == .capture(thread),
                   let photoReview, current.change(since: photoReview) == nil else { return false }
         case .timer:
@@ -674,12 +969,16 @@ final class Session {
             if messageDraft?.submission == submission { messageDraft?.submission = nil }
         }
         do {
-            _ = try await exchange.sendGroup(content, expected: expected, access: current.access)
+            var sent = content
+            if case .photo(let photo, let seconds, let retention) = content {
+                sent = .photo(try await withText(photo), seconds: seconds, retention: retention)
+            }
+            _ = try await exchange.sendGroup(sent, expected: expected, access: current.access)
             switch content {
             case .text:
                 if messageDraft?.submission == submission { messageDraft = nil }
             case .photo(let photo, _, _):
-                if active, draft?.photo.digest == photo.digest {
+                if draft?.photo.digest == photo.digest {
                     draft = nil
                     page = .chats
                     path = [.conversation(thread)]
@@ -692,8 +991,12 @@ final class Session {
         } catch {
             await refresh()
             if case .timer = content { return false }
-            if active, let target = destination(for: expected.id), target.change(since: current) == nil {
-                alert = "Couldn’t queue this send. Check verification and storage, then try again."
+            let message = "Couldn’t queue this send. Check verification and storage, then try again."
+            if case .photo(let photo, _, _) = content,
+               !active || error is CancellationError || draft?.photo.digest != photo.digest {
+                report(message, photo: photo, after: error) // As for a photo to one friend.
+            } else if active, let target = destination(for: expected.id), target.change(since: current) == nil {
+                alert = message // Otherwise the review shows what changed.
             }
             return false
         }
@@ -708,27 +1011,151 @@ final class Session {
         isViewing(item.conversation) && viewer.canReveal(item)
     }
 
-    func openPhoto(_ id: UUID, in thread: ConversationID, replacing replay: UUID? = nil) {
+    func openPhoto(_ id: UUID, in thread: ConversationID) {
         guard case .photo = self.thread(for: thread).first(where: { $0.id == id })?.content else { return }
-        openSnap(id, in: thread, replacing: replay)
+        openSnap(id, in: thread)
     }
 
-    func openSnap(_ id: UUID, in thread: ConversationID, replacing replay: UUID? = nil) {
+    func openSnap(_ id: UUID, in thread: ConversationID) {
         let generation = viewer.generation
         Task {
             guard isViewing(thread), generation == viewer.generation, !viewer.isOpening, !viewer.isPresenting,
                   let item = self.thread(for: thread).first(where: { $0.id == id }) else { return }
             do {
-                switch item.content {
-                case .photo: _ = try await viewer.open(id, now: wall(), replacing: replay)
-                case .video: try await viewer.openVideo(id, now: wall(), replacing: replay)
-                default: return
-                }
+                try await open(item)
             } catch {
                 if generation == viewer.generation, isViewing(thread) { alert = "Couldn’t open this snap." }
             }
             await refresh()
         }
+    }
+
+    private func open(_ item: ChatItem) async throws {
+        switch item.content {
+        case .photo: _ = try await viewer.open(item.id, now: wall())
+        case .video: try await viewer.openVideo(item.id, now: wall())
+        case .text, .setting, .savedNotice: throw Viewer.Failure.unavailable
+        }
+    }
+
+    /// Snaps opened from Chats, one after another. Their chat stays closed, so none of its messages
+    /// are read and no timers start.
+    @MainActor @Observable
+    fileprivate final class SnapSequence {
+        let thread: ConversationID
+        var tried: Set<UUID> = []
+        var failed = false
+        /// A video failed or was interrupted after some of it was seen.
+        var stopped = false
+        /// When X was first pressed, before the snap was visible. Nothing follows that one.
+        var closing: ContinuousClock.Instant?
+        var loading: Task<Void, Never>?
+
+        init(_ thread: ConversationID) { self.thread = thread }
+    }
+    private var sequence: SnapSequence? {
+        didSet { if oldValue !== sequence { oldValue?.loading?.cancel() } }
+    }
+    /// Snaps cover the screen, including while the next one loads.
+    var showsSnaps: Bool { viewer.isPresenting || sequence != nil }
+    /// Inside a chat, the video whose X was pressed before its first frame.
+    private var closing: (video: UUID, at: ContinuousClock.Instant)?
+    /// When X was first pressed on this snap, if that did not close it.
+    private var closePressed: ContinuousClock.Instant? {
+        if let sequence { return sequence.closing }
+        return closing?.video == viewer.appearance ? closing?.at : nil
+    }
+    /// X was pressed, but a snap that is already spent appears first.
+    var closeRequested: Bool {
+        (viewer.isOpening || viewer.isWaitingForFrame) && closePressed != nil
+    }
+    var inSnapSequence: Bool { sequence != nil }
+
+    /// Opens the unopened snaps of a chat, oldest first, without entering it.
+    func openSnaps(in thread: ConversationID) {
+        guard active, path.isEmpty, review == nil, !showsSnaps, !viewer.isOpening else { return }
+        viewer.dropReplays(outside: thread)
+        let run = SnapSequence(thread)
+        sequence = run
+        showNext(in: run)
+    }
+
+    private func showNext(in run: SnapSequence) {
+        guard run.loading == nil else { return }
+        run.loading = Task {
+            // Each step takes a new list, so that new snaps are included and expired ones are not.
+            await refresh()
+            while sequence === run, canOpenSnaps(in: run.thread),
+                  let item = viewer.thread(for: run.thread).first(where: { $0.isUnopenedSnap && !run.tried.contains($0.id) }) {
+                run.tried.insert(item.id)
+                do {
+                    try await open(item)
+                    guard sequence === run else { return }
+                    run.loading = nil
+                    guard viewer.isPresenting else { // Lost since, unseen.
+                        run.failed = true
+                        break
+                    }
+                    await refresh()
+                    return
+                } catch Viewer.Failure.spent {
+                    guard sequence === run else { return }
+                    run.failed = true
+                    break
+                } catch {
+                    // It is still unopened, so nothing is lost by going on.
+                    guard sequence === run else { return }
+                    if run.closing != nil { break }
+                    run.failed = true
+                    await refresh()
+                }
+            }
+            if sequence === run { endSequence() }
+        }
+    }
+
+    private func snapEnded(_ ending: Viewer.Ending, visible: Bool) {
+        guard let run = sequence else {
+            if ending == .failed { alert = "Couldn’t play this video." }
+            return
+        }
+        switch ending {
+        case .closed: endSequence()
+        // The next one could be spent unseen for the same reason.
+        case .failed, .interrupted:
+            run.failed = true
+            run.stopped = visible
+            endSequence()
+        // Nor is the next one shown behind a save.
+        case .finished: if run.closing != nil || saves.covers || saves.busy { endSequence() } else { showNext(in: run) }
+        }
+    }
+
+    private func endSequence() {
+        guard let run = sequence else { return }
+        sequence = nil
+        threadAccess = nil
+        viewer.leaveConversation(keepingReplays: true)
+        guard active else { return }
+        if run.failed, alert == nil {
+            alert = run.stopped ? "Playback stopped." : run.tried.count == 1 ? "Couldn’t open this snap." : "Couldn’t open every snap."
+        }
+        Task { await refresh() }
+    }
+
+    /// The X. A snap that is not visible yet may already be spent. Then it still appears, and the next X
+    /// closes it. A second X closes a video that is still loading, but not as part of a double press.
+    func closeSnap() {
+        if let closePressed, .now - closePressed < viewer.tapDelay { return }
+        guard let run = sequence else {
+            guard viewer.isWaitingForFrame, !closeRequested else { return viewer.dismiss() }
+            closing = (viewer.appearance, .now)
+            return
+        }
+        guard viewer.isOpening || (viewer.isWaitingForFrame && run.closing == nil) else { return endSequence() }
+        guard run.closing == nil else { return }
+        run.closing = .now
+        run.loading?.cancel()
     }
 
     // The row can measure and decode during prefetch. It may only start a
@@ -742,6 +1169,43 @@ final class Session {
             return isViewing(thread)
         } catch {
             return false
+        }
+    }
+
+    func reactionSupport(for id: UUID) async -> ReactionSupport {
+        let now = wall()
+        let support = try? await pairing.vault.inspect { state, _ in
+            state.history[id].map { state.reactionSupport(for: $0, at: now) }
+        }
+        return (support ?? nil) ?? .unavailable
+    }
+
+    /// Nil removes your reaction. The vault has the change, and its place in the queue, before this
+    /// returns. If the app closes before the sync, the next one sends it.
+    func react(_ emoji: String?, to id: UUID) async {
+        guard let thread = activeThread, isViewing(thread) else { return }
+        reactionSync?.cancel()
+        let now = friendTime
+        var saved = false
+        do {
+            try await pairing.vault.transaction { state in
+                guard state.history[id]?.conversation == thread else { throw Reaction.Failure.unavailable }
+                try state.react(emoji, to: id, now: now)
+            }
+            saved = true
+        } catch {}
+        // Even after a failure, for the earlier change whose wait this one ended.
+        syncReactionsSoon()
+        await refresh()
+        if !saved, isViewing(thread) { alert = "Couldn’t change your reaction. Please try again." }
+    }
+
+    private func syncReactionsSoon() {
+        reactionSync?.cancel()
+        guard active else { return }
+        reactionSync = Task {
+            do { try await Task.sleep(for: reactionDelay) } catch { return }
+            sync()
         }
     }
 
@@ -759,36 +1223,80 @@ final class Session {
         await refresh()
     }
 
+    /// Inactive is not gone. Control Center, Siri or an alert may be on top, so a recording ends and is
+    /// kept, and a photo or video in review stays, as do photos chosen from the library. A save goes on.
     func setActive(_ value: Bool) {
-        guard active != value else { return }
-        active = value
-        viewer.setActive(value)
-        if value {
-            poll = Task {
-                while !Task.isCancelled {
-                    await refresh()
-                    sync()
-                    do { try await Task.sleep(for: .seconds(15)) } catch { break }
-                }
+        guard value else { return deactivate(keepingRecording: true) }
+        guard !active else { return }
+        active = true
+        alertIfLost = nil
+        if let missedAlert {
+            alert = missedAlert
+            self.missedAlert = nil
+        }
+        viewer.setActive(true)
+        if let kept {
+            photoReview = kept.target
+            settle(kept)
+        }
+        if let video = videoReview { settle(video) }
+        poll = Task {
+            while !Task.isCancelled {
+                await refresh()
+                sync()
+                do { try await Task.sleep(for: .seconds(15)) } catch { break }
             }
-        } else {
-            threadAccess = nil
-            captureAccess = nil
-            destinations = [:]
-            photoReview = nil
-            messageDraft = nil
-            poll?.cancel()
-            syncing?.cancel()
-            syncing = nil
-            needsSync = false
-            captureID = nil
-            review = nil
-            camera.stop()
         }
     }
 
+    /// The app is in the background or the phone is locking. iOS makes the app inactive first, so this
+    /// also discards what was kept then.
+    func leave() {
+        saves.leave()
+        discardKeptClip()
+        deactivate(keepingRecording: false)
+        if let alertIfLost { report(alertIfLost) }
+        alertIfLost = nil
+        review = nil
+        photoReview = nil
+        captureAccess = nil
+        clearLibrary()
+    }
+
+    private func deactivate(keepingRecording: Bool) {
+        guard active else { return }
+        active = false
+        saves.appInactive()
+        sequence = nil
+        viewer.setActive(false)
+        reviewSettling?.cancel()
+        kept?.settling = nil
+        kept?.settled = false
+        // A call takes a recording away, but not a photo or video already in review.
+        if camera.callGoesOn { discardKeptClip() }
+        else if keepingRecording { keepRecording() }
+        threadAccess = nil
+        destinations = [:]
+        messageDraft = nil
+        if review == nil {
+            captureAccess = nil
+            photoReview = nil
+        } else {
+            // Its recipients and access stay too, and are checked again on return.
+            videoReview?.suspend()
+        }
+        poll?.cancel()
+        reactionSync?.cancel()
+        syncing?.cancel()
+        syncing = nil
+        needsSync = false
+        captureID = nil
+        camera.stop()
+    }
+
     func refresh() async {
-        let destination = activeThread, generation = viewer.generation, now = wall()
+        await settleSaves()
+        let destination = viewedThread, generation = viewer.generation, now = wall()
         let groupID = active ? path.last?.groupID : nil
         let reply = directCapture
         let mainReview = active && path.isEmpty && review != nil ? camera.generation : nil
@@ -821,7 +1329,8 @@ final class Session {
                 let grant = reply.flatMap { state.canTransferVideo(to: $0) ? vault.viewingAccess(for: $0) : nil }
                 return (Inbox(state), thread, targets, deadline, progress, grant)
             }
-            guard generation == viewer.generation, destination == activeThread, reply == directCapture else { return }
+            guard generation == viewer.generation, destination == viewedThread, reply == directCapture,
+                  groupID == (active ? path.last?.groupID : nil) else { return }
             viewer.update(thread, deadline: deadline)
             uploads = progress
             threadAccess = thread?.access
@@ -833,13 +1342,19 @@ final class Session {
                       let target = targets[review.id], target.details.active else { return false }
                 return target.roster.member(card.id) == author
             }
-            if !path.isEmpty || mainReview == (review == nil ? nil : camera.generation) {
+            // An inactive app asks about no group. That says nothing about the one its review is for.
+            if active, !path.isEmpty || mainReview == (review == nil ? nil : camera.generation) {
                 destinations = targets
                 if let review = frozenPhotoReview, !stillOwns(review) { abandonGroupCapture() }
             }
             if let review = messageDraft?.review {
                 if !stillOwns(review) { messageDraft = nil }
             } else if messageDraft?.access.isValid == false { messageDraft = nil }
+            if let owner = libraryOwner {
+                // An inactive app doesn’t ask about the group.
+                if let review = owner.review { if active, !stillOwns(review) { clearLibrary() } }
+                else if !owner.access.isValid { clearLibrary() }
+            }
             inbox = next
             if reply != nil {
                 if videoReview != nil, grant == nil || captureAccess !== grant { path.removeLast() }
@@ -870,8 +1385,11 @@ final class Session {
             repeat {
                 needsSync = false
                 do {
-                    if try await exchange.sync(now: Date()) { needsSync = true }
-                    offline = false
+                    let result = try await exchange.syncAll(now: Date())
+                    guard !Task.isCancelled else { return }
+                    offline = result.failure != nil
+                    // Something else may fail for hours. Video goes on without waiting for the next poll.
+                    if result.moreVideo { needsSync = true }
                 } catch { if !Task.isCancelled { offline = true } }
                 guard !Task.isCancelled else { return }
                 await refresh()

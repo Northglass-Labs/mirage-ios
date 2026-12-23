@@ -1,4 +1,3 @@
-import Security
 import XCTest
 @testable import Mirage
 
@@ -15,13 +14,14 @@ final class VideoDescriptorTests: XCTestCase {
 
     private func descriptor(quality: VideoQuality = .uhd30, audio: Bool = true,
                             context: GroupMessageContext? = nil, retention: Retention = .once,
-                            policy: ChatPolicy? = nil) -> VideoDescriptor {
+                            policy: ChatPolicy? = nil, durationMS: Int = 60_000,
+                            caption: SnapCaption? = nil) -> VideoDescriptor {
         VideoDescriptor(manifest: VideoManifest(parts: [part(0, 4_194_304), part(1, 29)]),
                         key: Data(repeating: 3, count: 32), sender: sender, recipient: recipient,
                         context: context, messageID: message, deliveryID: UUID(),
                         issuedAt: issuedAt, expiresAt: 87_400_000, quality: quality,
-                        hasAudio: audio, durationMS: 60_000, retention: retention,
-                        playback: .once, policy: policy)
+                        hasAudio: audio, durationMS: durationMS, retention: retention,
+                        playback: .once, policy: policy, caption: caption)
     }
 
     func testQualityAndDescriptorBounds() throws {
@@ -33,6 +33,10 @@ final class VideoDescriptorTests: XCTestCase {
         XCTAssertEqual(VideoQuality.hd60.width, 1920)
         XCTAssertEqual(VideoQuality.hd60.height, 1080)
         XCTAssertEqual(VideoQuality.hd60.bitRate, 12_000_000)
+        XCTAssertEqual(VideoQuality.hd30.width, 1920)
+        XCTAssertEqual(VideoQuality.hd30.height, 1080)
+        XCTAssertEqual(VideoQuality.hd30.fps, 30)
+        XCTAssertEqual(VideoQuality.hd30.bitRate, 8_000_000)
         XCTAssertEqual(VideoQuality.audioBitRate, 128_000)
         for quality in VideoQuality.allCases {
             let video = descriptor(quality: quality, audio: quality == .uhd30)
@@ -44,12 +48,30 @@ final class VideoDescriptorTests: XCTestCase {
         }
     }
 
+    // A Build 6 phone refuses either older format past a minute.
+    func testOnly1080pAt30MayPassAMinute() throws {
+        func check(_ quality: VideoQuality, _ durationMS: Int) throws {
+            try descriptor(quality: quality, durationMS: durationMS)
+                .validate(sender: sender, recipient: recipient, context: nil, now: issuedAt)
+        }
+        try check(.hd30, 480_000)
+        try check(.hd30, 7_200_000)
+        XCTAssertThrowsError(try check(.hd30, 7_200_001))
+        for older in [VideoQuality.uhd30, .hd60] {
+            XCTAssertEqual(older.maximumDurationMS, 60_000)
+            try check(older, 60_000)
+            XCTAssertThrowsError(try check(older, 60_001))
+        }
+    }
+
     func testManifestRejectsGapsTruncationAndOverruns() throws {
-        let full = (0..<64).map { part($0, 4_194_304) }
-        XCTAssertEqual(try VideoManifest(parts: full).validate(), 268_433_664)
+        let full = (0..<120).map { part($0, 4_194_304) }
+        XCTAssertEqual(try VideoManifest(parts: full).validate(), 503_313_120)
+        XCTAssertEqual(try JSONDecoder().decode(VideoManifest.self, from: JSONEncoder().encode(
+            VideoManifest(parts: full))).parts.count, 120)
         let invalid: [[VideoManifest.Part]] = [
             [], [part(0, 28)], [part(0, 4_194_305)], [part(0, .max)], [part(0, 29), part(1, 29)],
-            [full[0], part(2, 29)], [full[0], full[0]], [full[1], full[0]], full + [part(64, 29)],
+            [full[0], part(2, 29)], [full[0], full[0]], [full[1], full[0]], full + [part(120, 29)],
             [.init(index: 0, size: 29, digest: Data(count: 31))],
             [full[0], .init(index: 1, size: 29, digest: full[0].digest)]
         ]
@@ -115,33 +137,54 @@ final class VideoDescriptorTests: XCTestCase {
         }
     }
 
-    func testQualityPersistsOnlyInCurrentVaultAndOlderSnapshotsDefaultToSupportedFormat() async throws {
-        let namespace = UUID()
-        defer {
-            SecItemDelete([kSecClass: kSecClassGenericPassword, kSecAttrService: "Mirage.Vault",
-                           kSecAttrAccount: namespace.uuidString] as CFDictionary)
-            try? FileManager.default.removeItem(at: URL.applicationSupportDirectory.appending(path: namespace.uuidString))
+    func testCaptionIsAnExtraFieldOnlyWhenThereIsOne() throws {
+        func fields(_ video: VideoDescriptor) throws -> [String: Any] {
+            try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(video)) as? [String: Any])
         }
-        let vault = try Vault(namespace: namespace)
-        let peer = recipient.id, text = UUID()
-        try await vault.transaction { state in
-            state.record(.text("Hello"), id: text, peer: peer, issuedAt: 1_000, outgoing: true, policy: .initial)
-            let bytes = try PropertyListEncoder().encode(state)
-            let fields = try PropertyListSerialization.propertyList(from: bytes, format: nil) as? [String: Any]
-            XCTAssertNil(try XCTUnwrap(fields)["videoQuality"])
+        let plain = try fields(descriptor(retention: .saved, policy: .initial))
+        // What Build 6 sends and reads, and the mark that it ignores.
+        XCTAssertEqual(Set(plain.keys), [
+            "version", "manifest", "key", "sender", "recipient", "messageID", "deliveryID", "issuedAt", "expiresAt",
+            "mediaType", "codec", "dynamicRange", "quality", "width", "height", "fps", "bitRate", "hasAudio",
+            "audioCodec", "audioBitRate", "durationMS", "retention", "playback", "policy", "takesSaveNotices"
+        ])
+        XCTAssertNil(try fields(descriptor())["takesSaveNotices"], "Only on Save in chat")
+        let caption = try XCTUnwrap(SnapCaption(text: "Hello 🌙", y: 0.25))
+        let video = descriptor(retention: .saved, policy: .initial, caption: caption)
+        let captioned = try fields(video)
+        XCTAssertEqual(Set(captioned.keys).subtracting(plain.keys), ["caption"])
+        XCTAssertEqual(captioned["version"] as? Int, 1)
+        let decoded = try JSONDecoder().decode(VideoDescriptor.self, from: JSONEncoder().encode(video))
+        XCTAssertEqual(decoded, video)
+        XCTAssertEqual(decoded.caption, caption)
+        try decoded.validate(sender: sender, recipient: recipient, context: nil, now: issuedAt)
+        XCTAssertEqual(try PropertyListDecoder().decode(VideoDescriptor.self, from: PropertyListEncoder().encode(video)), video)
+        let old = try JSONDecoder().decode(VideoDescriptor.self, from: JSONSerialization.data(withJSONObject: plain))
+        XCTAssertNil(old.caption)
+
+        let invalid: [Any] = [
+            ["text": "", "y": 0.5], ["text": "Hi", "y": 1.5], ["text": "Hi", "y": -0.5], ["text": "Hi"], ["y": 0.5],
+            ["text": String(repeating: "a", count: 8_193), "y": 0.5], "Hi"
+        ]
+        for value in invalid {
+            var changed = plain
+            changed["caption"] = value
+            let data = try JSONSerialization.data(withJSONObject: changed)
+            XCTAssertThrowsError(try JSONDecoder().decode(VideoDescriptor.self, from: data), "\(value)")
         }
-        let reopened = try Vault(namespace: namespace)
-        let legacy = try await reopened.inspect { state, _ in state }
-        XCTAssertEqual(legacy.history[text]?.content, .text("Hello"))
-        XCTAssertNil(legacy.videoQuality)
-        XCTAssertEqual(legacy.preferredVideoQuality(supported: [.hd60, .uhd30]), .uhd30)
-        XCTAssertEqual(legacy.preferredVideoQuality(supported: [.hd60]), .hd60)
-        XCTAssertNil(legacy.preferredVideoQuality(supported: []))
-        try await reopened.transaction { $0.videoQuality = .hd60 }
-        let updated = try await Vault(namespace: namespace).inspect { state, _ in state }
-        XCTAssertEqual(updated.preferredVideoQuality(supported: [.hd60, .uhd30]), .hd60)
-        XCTAssertNil(updated.preferredVideoQuality(supported: [.uhd30]))
-        XCTAssertNil(LocalState().videoQuality)
+    }
+
+    func testQualityStoredByBuild6StillLoads() throws {
+        let fields = try PropertyListSerialization.propertyList(from: PropertyListEncoder().encode(LocalState()), format: nil)
+        for stored in ["hd60", "uhd30"] {
+            var old = try XCTUnwrap(fields as? [String: Any])
+            old["videoQuality"] = stored
+            old["friendRequestName"] = "River"
+            let data = try PropertyListSerialization.data(fromPropertyList: old, format: .binary, options: 0)
+            let state = try PropertyListDecoder().decode(LocalState.self, from: data)
+            XCTAssertEqual(state.videoQuality?.rawValue, stored)
+            XCTAssertEqual(state.friendRequestName, "River")
+        }
     }
 
     func testVideoMarkersStayUnreadAndOnlySavedCopiesAreDeletableWhenBlocked() throws {

@@ -70,7 +70,7 @@ actor Vault {
         try transact(publishing: video.assetID) { state, _ in (try body(&state), video) }
     }
 
-    /// Receive obtains the key from Signal inside this transaction. Keep the
+    /// The key comes from the descriptor stored when the packet arrived. Keep the
     /// resumable download on failure, even if its snapshot cannot be read.
     func transaction<T: Sendable>(promotingDownload id: UUID,
                                   _ body: @Sendable (inout LocalState) throws -> (T, SealedVideo)) throws -> T {
@@ -251,7 +251,9 @@ private struct Store: Sendable {
 
         let hasVideos = files.fileExists(atPath: videoFiles.root.path)
         if hasVideos { try videoFiles.prepare(sweepingScratch: true) }
-        let state = try load(key())
+        var state = try load(key())
+        // If this can't be stored, the notice goes out when its save has taken too long.
+        if state.releaseSaves() { try? commit(state, key: key()) }
         if hasVideos { try videoFiles.recover(state) }
         let retained = Set(state.attachmentIDs.map(\.uuidString))
             .union([snapshot.lastPathComponent, videoFiles.root.lastPathComponent])

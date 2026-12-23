@@ -27,35 +27,70 @@ enum PhotoCodec {
     static func prepare(_ source: Data, framing: CGSize? = nil) throws -> SealedPhoto {
         let image = try jpegSource(source, limit: maximumCaptureBytes)
         _ = try dimensions(of: image)
-        let upright = try framed(downsample(image, edge: maximumEdge), to: framing)
+        return try seal(framed(downsample(image, edge: maximumEdge), to: framing))
+    }
 
-        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
-              let context = CGContext(data: nil, width: upright.width, height: upright.height,
-                                      bitsPerComponent: 8, bytesPerRow: 0, space: colorSpace,
-                                      bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else {
-            throw Failure.encodingFailed
+    /// Seals an upright image as a clean sRGB JPEG. One too large for a message loses quality first,
+    /// then size, so it is never refused for that.
+    static func seal(_ image: CGImage, limit: Int = maximumJPEGBytes) throws -> SealedPhoto {
+        var pixels = try flattened(image, scale: 1)
+        var jpeg = Data()
+        for quality in [0.85, 0.7, 0.55, 0.4] {
+            jpeg = try encoded(pixels, quality: quality)
+            if jpeg.count <= limit { break }
         }
-        context.draw(upright, in: CGRect(x: 0, y: 0, width: upright.width, height: upright.height))
-        guard let pixels = context.makeImage() else { throw Failure.encodingFailed }
-
-        let bytes = NSMutableData()
-        guard let destination = CGImageDestinationCreateWithData(bytes, UTType.jpeg.identifier as CFString, 1, nil) else {
-            throw Failure.encodingFailed
+        while jpeg.count > limit {
+            guard max(pixels.width, pixels.height) > 1 else { throw Failure.invalidSize }
+            pixels = try flattened(pixels, scale: 0.75)
+            jpeg = try encoded(pixels, quality: 0.4)
         }
-        // Only the upright pixels enter the destination; no source metadata is copied.
-        CGImageDestinationAddImage(destination, pixels, [
-            kCGImageDestinationLossyCompressionQuality: 0.85
-        ] as CFDictionary)
-        guard CGImageDestinationFinalize(destination) else { throw Failure.encodingFailed }
-        guard bytes.length <= maximumJPEGBytes else { throw Failure.invalidSize }
-
-        let jpeg = try withoutExif(bytes as Data)
         let key = SymmetricKey(size: .bits256)
         guard let ciphertext = try AES.GCM.seal(jpeg, using: key).combined else {
             throw Failure.encodingFailed
         }
         return SealedPhoto(ciphertext: ciphertext, digest: Data(SHA256.hash(data: ciphertext)),
                            key: key.withUnsafeBytes { Data($0) })
+    }
+
+    /// The same photo with text drawn into it, under a new key.
+    static func adding(_ caption: SnapCaption, to photo: SealedPhoto) throws -> SealedPhoto {
+        try seal(flattened(render(photo), scale: 1, caption: caption))
+    }
+
+    /// sRGB pixels with transparency on white.
+    private static func flattened(_ image: CGImage, scale: Double, caption: SnapCaption? = nil) throws -> CGImage {
+        let bounds = CGRect(x: 0, y: 0, width: max(1, (Double(image.width) * scale).rounded()),
+                            height: max(1, (Double(image.height) * scale).rounded()))
+        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(data: nil, width: Int(bounds.width), height: Int(bounds.height),
+                                      bitsPerComponent: 8, bytesPerRow: 0, space: colorSpace,
+                                      bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else {
+            throw Failure.encodingFailed
+        }
+        context.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+        context.fill(bounds)
+        context.interpolationQuality = .high
+        context.draw(image, in: bounds)
+        if let caption {
+            context.translateBy(x: 0, y: bounds.height)
+            context.scaleBy(x: 1, y: -1)
+            CaptionLayout(caption, picture: bounds.size).draw(in: context)
+        }
+        guard let pixels = context.makeImage() else { throw Failure.encodingFailed }
+        return pixels
+    }
+
+    private static func encoded(_ pixels: CGImage, quality: Double) throws -> Data {
+        let bytes = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(bytes, UTType.jpeg.identifier as CFString, 1, nil) else {
+            throw Failure.encodingFailed
+        }
+        // Only the upright pixels enter the destination; no source metadata is copied.
+        CGImageDestinationAddImage(destination, pixels, [
+            kCGImageDestinationLossyCompressionQuality: quality
+        ] as CFDictionary)
+        guard CGImageDestinationFinalize(destination) else { throw Failure.encodingFailed }
+        return try withoutMetadata(bytes as Data)
     }
 
     static func verifyDigest(_ ciphertext: Data, expected digest: Data) throws {
@@ -77,7 +112,11 @@ enum PhotoCodec {
 
     nonisolated static func preview(_ photo: SealedPhoto) async throws -> CGImage {
         try Task.checkCancellation()
-        return try downsample(authenticatedSource(photo), edge: 768)
+        return try thumbnail(photo, edge: 768)
+    }
+
+    static func thumbnail(_ photo: SealedPhoto, edge: Int) throws -> CGImage {
+        try downsample(authenticatedSource(photo), edge: edge)
     }
 
     // Crop before encoding so pixels outside the edge-to-edge review never leave this phone.
@@ -99,8 +138,8 @@ enum PhotoCodec {
     }
 
     // ImageIO downsamples without first creating a full-sized CGImage.
-    private static func downsample(_ source: CGImageSource, edge: Int) throws -> CGImage {
-        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+    static func downsample(_ source: CGImageSource, edge: Int, index: Int = 0) throws -> CGImage {
+        guard let image = CGImageSourceCreateThumbnailAtIndex(source, index, [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceThumbnailMaxPixelSize: edge,
@@ -109,21 +148,30 @@ enum PhotoCodec {
         return image
     }
 
-    private static func authenticatedSource(_ photo: SealedPhoto) throws -> CGImageSource {
+    /// The same picture for the camera roll. Another app could have sent details with it.
+    static func copy(_ photo: SealedPhoto) throws -> Data {
+        _ = try authenticatedSource(photo)
+        return try withoutMetadata(clear(photo))
+    }
+
+    private static func clear(_ photo: SealedPhoto) throws -> Data {
         guard photo.key.count == 32 else { throw Failure.invalidKey }
         try verifyDigest(photo.ciphertext, expected: photo.digest)
         let sealed = try AES.GCM.SealedBox(combined: photo.ciphertext)
-        let jpeg = try AES.GCM.open(sealed, using: SymmetricKey(data: photo.key))
+        return try AES.GCM.open(sealed, using: SymmetricKey(data: photo.key))
+    }
 
+    private static func authenticatedSource(_ photo: SealedPhoto) throws -> CGImageSource {
+        let jpeg = try clear(photo)
         let source = try jpegSource(jpeg, limit: maximumJPEGBytes)
         let (width, height) = try dimensions(of: source)
         guard width <= maximumEdge, height <= maximumEdge else { throw Failure.invalidSize }
         return source
     }
 
-    // ImageIO creates an EXIF dictionary even for a fresh raster. Remove APP1
-    // segments from the JPEG headers before encrypting our own encoder output.
-    private static func withoutExif(_ jpeg: Data) throws -> Data {
+    // ImageIO creates an EXIF dictionary even for a fresh raster. Remove EXIF and XMP,
+    // IPTC and comment segments from the JPEG headers.
+    private static func withoutMetadata(_ jpeg: Data) throws -> Data {
         guard jpeg.starts(with: [0xff, 0xd8]) else { throw Failure.encodingFailed }
         var clean = jpeg
         var offset = 2
@@ -135,7 +183,7 @@ enum PhotoCodec {
             let length = Int(clean[offset + 2]) * 256 + Int(clean[offset + 3])
             let end = offset + 2 + length
             guard length >= 2, end <= clean.count else { throw Failure.encodingFailed }
-            if marker == 0xe1 {
+            if [0xe1, 0xed, 0xfe].contains(marker) {
                 clean.removeSubrange(offset..<end)
             } else {
                 offset = end

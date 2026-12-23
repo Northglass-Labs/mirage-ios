@@ -28,6 +28,7 @@ struct VideoFiles: Sendable {
         return scratch.appending(path: UUID().uuidString + ".mp4")
     }
 
+    /// Seals a file from scratch storage. The caller still owns the clear file.
     func sealRecording(file: URL, id: UUID) throws -> SealedVideo {
         try ProtectedFiles.requireDirectory(root)
         try ProtectedFiles.requireDirectory(scratch)
@@ -36,20 +37,7 @@ struct VideoFiles: Sendable {
               file.pathExtension == "mp4", UUID(uuidString: file.deletingPathExtension().lastPathComponent) != nil,
               try files.attributesOfItem(atPath: file.path)[.type] as? FileAttributeType == .typeRegular
         else { throw CocoaError(.fileReadNoPermission) }
-        let video: SealedVideo
-        do {
-            video = try VideoParts.seal(file: file, in: staging, id: id)
-        } catch {
-            try? files.removeItem(at: file)
-            throw error
-        }
-        do {
-            try files.removeItem(at: file)
-            return video
-        } catch {
-            try? files.removeItem(at: staging.appending(path: video.assetID.uuidString))
-            throw error
-        }
+        return try VideoParts.seal(file: file, in: staging, id: id)
     }
 
     func stage(_ bytes: Data, index: Int, for manifest: VideoManifest, assetID: UUID) throws {

@@ -1,0 +1,60 @@
+#!/usr/bin/python3 -I
+"""Write the emoji list for the reaction panel from Unicode's own files.
+
+    scripts/build-emoji emoji-test.txt annotations-en.xml annotationsDerived-en.xml > ios/Mirage/Chat/Emoji.json
+
+emoji-test.txt is in https://unicode.org/Public/emoji/17.0/. The annotations are in common/annotations/en.xml
+and common/annotationsDerived/en.xml of CLDR 48. Update the versions in Settings.bundle and README.md too.
+"""
+
+import json
+import re
+import sys
+import xml.etree.ElementTree as ElementTree
+
+LINE = re.compile(r"([0-9A-F ]+?) *; fully-qualified +# \S+ E\d+\.\d+ (.+)")
+TONES = {chr(code) for code in range(0x1F3FB, 0x1F400)}
+
+
+def plain(value):
+    return value.replace("\ufe0f", "")
+
+
+def annotations(paths):
+    found = {}
+    for path in paths:
+        for item in ElementTree.parse(path).iter("annotation"):
+            if item.get("type") != "tts":
+                found[item.get("cp")] = [word.strip() for word in item.text.split("|")]
+    return found
+
+
+def main():
+    if len(sys.argv) != 4:
+        sys.exit(__doc__)
+    keywords = annotations(sys.argv[2:])
+    groups, values, names, toned = [], {}, {}, []
+    with open(sys.argv[1], encoding="utf-8") as source:
+        for line in source:
+            if line.startswith("# group: "):
+                groups.append({"name": line[len("# group: "):].strip(), "entries": []})
+            match = LINE.match(line)
+            if not match:
+                continue
+            value = "".join(chr(int(code, 16)) for code in match[1].split())
+            if TONES.intersection(value):
+                toned.append((value, match[2]))
+                continue
+            entry = {"value": value, "name": match[2], "keywords": sorted(set(keywords.get(plain(value), [])))}
+            groups[-1]["entries"].append(entry)
+            values[plain(value)] = names[match[2]] = entry
+    for value, name in toned:
+        # Two people with different tones are spelled in another way than the plain pair, but share its name.
+        base = values.get(plain("".join(c for c in value if c not in TONES))) or names[name.split(":")[0]]
+        base.setdefault("tones", []).append(value)
+    groups = [group for group in groups if group["entries"]]
+    json.dump(groups, sys.stdout, ensure_ascii=False, indent=0, sort_keys=True)
+    sys.stdout.write("\n")
+
+
+main()

@@ -8,7 +8,7 @@ struct VideoManifest: Codable, Equatable, Sendable {
         let digest: Data
     }
 
-    static let maximumParts = 64
+    static let maximumParts = 120
     static let partSize = 4 * 1024 * 1024
     static let overhead = 12 + 16 // AES-GCM nonce and tag
     static let clearPartSize = partSize - overhead
@@ -55,8 +55,6 @@ extension VideoManifest {
 struct VideoDescriptor: Codable, Equatable, Sendable {
     enum Failure: Error { case invalidManifest, invalidDescriptor }
 
-    static let maximumDurationMS = 60_000
-
     let version: Int
     let manifest: VideoManifest
     let key: Data
@@ -83,12 +81,18 @@ struct VideoDescriptor: Codable, Equatable, Sendable {
     let playback: VideoPlayback
     let policy: ChatPolicy?
     let openToken: UUID?
+    /// Absent without text, so a clip for Build 6 looks as it always did.
+    let caption: SnapCaption?
+    /// As on a photo. A video that Build 6 queued was sealed then, so it never has this.
+    let takesSaveNotices: Bool?
 
     init(manifest: VideoManifest, key: Data, sender: Card, recipient: Card, context: GroupMessageContext?,
          messageID: UUID, deliveryID: UUID, issuedAt: Int64, expiresAt: Int64, quality: VideoQuality,
          hasAudio: Bool, durationMS: Int, retention: Retention, playback: VideoPlayback, policy: ChatPolicy?,
-         openToken: UUID? = nil) {
+         openToken: UUID? = nil, caption: SnapCaption? = nil) {
         version = 1
+        self.caption = caption
+        takesSaveNotices = retention == .saved ? true : nil
         self.openToken = openToken
         self.manifest = manifest
         self.key = key
@@ -126,7 +130,7 @@ struct VideoDescriptor: Codable, Equatable, Sendable {
               mediaType == "video/mp4", codec == "hevc", dynamicRange == "sdr",
               width == quality.width, height == quality.height, fps == quality.fps, bitRate == quality.bitRate,
               audioCodec == (hasAudio ? "aac" : nil), audioBitRate == (hasAudio ? VideoQuality.audioBitRate : nil),
-              (1...Self.maximumDurationMS).contains(durationMS), (retention == .saved) == (policy != nil)
+              (1...quality.maximumDurationMS).contains(durationMS), (retention == .saved) == (policy != nil)
         else { throw Failure.invalidDescriptor }
         if let context {
             guard context.messageID == messageID, context.sender.card == sender, context.owner.card == recipient,

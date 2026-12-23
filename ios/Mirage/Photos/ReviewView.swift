@@ -16,12 +16,14 @@ struct ReviewView: View {
     @State private var checked: Target?
     @State private var retry = 0
     @State private var playbackHint: String?
+    @State private var screen = CGSize.zero
     @ScaledMetric private var choiceHeight: CGFloat = 48
 
     private struct Target: Equatable {
         let thread: ConversationID
         let audience: GroupAudience?
         let card: Card?
+        let needs: Capability
         let retry: Int
     }
 
@@ -29,10 +31,17 @@ struct ReviewView: View {
         if case .video(let video) = draft { return video }
         return nil
     }
+    private var typing: Bool { session.captionDraft.typing }
+    private var textLabel: String { video == nil ? "Text on photo" : "Text on video" }
+    /// Where the picture is on the screen. A photo was already cropped to it.
+    private var picture: CGRect {
+        video.map { VideoFraming.frame(for: $0.draft.picture, in: screen) } ?? CGRect(origin: .zero, size: screen)
+    }
     private var discard: String { video == nil ? "Discard photo" : "Discard video" }
     private var target: Target? {
-        guard video != nil, let thread, eligible else { return nil }
-        return Target(thread: thread, audience: group?.roster, card: friend?.card, retry: retry)
+        // Text on a clip can need a newer Mirage than the clip alone.
+        guard let needs = session.videoMetadata?.capability, let thread, eligible else { return nil }
+        return Target(thread: thread, audience: group?.roster, card: friend?.card, needs: needs, retry: retry)
     }
     private var timerChanged: Bool {
         video != nil && friend != nil && policy == .saved && approvedTimer != savedTimer
@@ -102,37 +111,39 @@ struct ReviewView: View {
     private var review: some View {
         VStack(spacing: 0) {
             HStack(alignment: .top, spacing: 8) {
-                Button { session.discardReview() } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 25, weight: .medium))
-                        .frame(width: 48, height: 48)
-                        .contentShape(Rectangle())
+                VStack(spacing: 10) {
+                    Button { session.discardReview() } label: { cornerIcon("xmark") }
+                        .accessibilityLabel(discard)
+                        .accessibilityHint("Return to the camera")
+                        .coversPicture()
+                    Button { Task { await session.saveReview(caption: session.captionDraft.caption) } } label: {
+                        cornerIcon("square.and.arrow.down")
+                    }
+                    .accessibilityLabel("Save to camera roll")
+                    .disabled(!session.canSaveReview)
+                    .coversPicture()
                 }
                 .foregroundStyle(Color.glow)
-                .accessibilityLabel(discard)
-                .accessibilityHint("Return to the camera")
                 Spacer()
-                VStack(alignment: .trailing, spacing: 2) {
-                    ForEach(Retention.allCases, id: \.self) { item in
-                        option(item)
-                    }
-                    if let video { videoOptions(video) }
-                    else if policy != .saved { timerMenu }
-                }
+                sideControls
+                    .coversPicture()
             }
             .padding(.horizontal, 6)
             .buttonStyle(.plain)
-            .shadow(color: .black.opacity(0.55), radius: 3, y: 1)
             Spacer(minLength: 8)
             ViewThatFits(in: .vertical) {
                 footer.fixedSize(horizontal: false, vertical: true)
-                ScrollView { footer }
+                ScrollView { footer }.clipsControls()
             }
             .padding(.horizontal, 16)
             .padding(.bottom, 10)
         }
         .foregroundStyle(.white)
-        .background {
+        .opacity(typing ? 0 : 1)
+        .allowsHitTesting(!typing)
+        .accessibilityHidden(typing)
+        .ignoresSafeArea(.keyboard)
+        .backgroundPreferenceValue(ControlAreas.self) { areas in
             GeometryReader { geometry in
                 Group {
                     switch draft {
@@ -150,8 +161,17 @@ struct ReviewView: View {
                 .frame(width: geometry.size.width, height: geometry.size.height)
                 .clipped()
                 .overlay { CameraShading() }
+                .overlay { if !typing { text(behind: areas, in: geometry) } }
+                .onChange(of: geometry.size, initial: true) { screen = geometry.size }
             }
             .ignoresSafeArea()
+        }
+        .overlay {
+            // The size of the text depends on the screen.
+            if typing, screen != .zero {
+                @Bindable var session = session
+                CaptionEditor(draft: $session.captionDraft, picture: picture, label: textLabel)
+            }
         }
         .disabled(sending)
         .sheet(isPresented: $choosingRecipient) {
@@ -180,6 +200,48 @@ struct ReviewView: View {
         }
     }
 
+    @ViewBuilder private func text(behind areas: [ControlAreas.Area], in geometry: GeometryProxy) -> some View {
+        let caption = session.captionDraft.caption
+        ZStack {
+            if let caption {
+                CaptionOverlay(caption: caption, picture: picture, label: textLabel)
+                    .accessibilityAddTraits(.isButton)
+                    .accessibilityHint("Edits the text. Swipe up or down to move it.")
+                    .accessibilityAction { session.captionDraft.start() }
+                    .accessibilityAdjustableAction { direction in
+                        session.captionDraft.move(by: picture.height * (direction == .increment ? -0.05 : 0.05), in: picture.size)
+                    }
+            }
+            CaptionSurface(hasText: caption != nil, controls: areas.filter { !$0.isNotice }.compactMap { $0.visible(in: geometry) },
+                           notices: areas.filter(\.isNotice).compactMap { $0.visible(in: geometry) }) {
+                session.captionDraft.start()
+            } move: { distance in
+                session.captionDraft.move(by: distance, in: picture.size)
+            }
+        }
+    }
+
+    private func cornerIcon(_ name: String) -> some View {
+        Image(systemName: name)
+            .font(.system(size: 25, weight: .medium))
+            .frame(width: 48, height: 48)
+            .shadow(color: .black.opacity(0.55), radius: 3, y: 1)
+            .background(.black.opacity(0.56), in: Circle())
+            .contentShape(Rectangle())
+    }
+
+    private var sideControls: some View {
+        VStack(alignment: .trailing, spacing: 2) {
+            ForEach(Retention.allCases, id: \.self) { item in
+                option(item)
+            }
+            if let video { videoOptions(video) }
+            else if policy != .saved { timerMenu }
+        }
+        .shadow(color: .black.opacity(0.55), radius: 3, y: 1)
+        .background(.black.opacity(0.45), in: RoundedRectangle(cornerRadius: 24))
+    }
+
     @ViewBuilder private var footer: some View {
         if empty || (replyTo != nil && title == nil) {
             VStack(spacing: 6) {
@@ -192,6 +254,7 @@ struct ReviewView: View {
             }
             .multilineTextAlignment(.center)
             .padding().background(.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 20))
+            .coversPicture()
         } else {
             VStack(alignment: .leading, spacing: 8) {
                 if let group {
@@ -205,6 +268,10 @@ struct ReviewView: View {
                         .foregroundStyle(.white)
                         .padding(.horizontal, 14)
                         .background(.black.opacity(0.58), in: Capsule())
+                        .coversPicture()
+                }
+                if let video, video.soundLost {
+                    Text("Recording stopped because the microphone was interrupted.").notice()
                 }
                 if let video, video.failed {
                     Text("Can’t preview this video. Check your audio output or record again.").notice()
@@ -216,35 +283,39 @@ struct ReviewView: View {
                     if let capabilityError = video?.capabilityError {
                         videoNotice(capabilityError)
                     } else {
-                        ProgressView("Checking video support…").tint(.white)
+                        ProgressView("Checking video support…").tint(.white).showsOverPicture()
                     }
                 }
                 if timerChanged {
-                    Button("Chat timer changed. Confirm new timer") { approvedTimer = savedTimer }.notice()
+                    Button("Chat timer changed. Confirm new timer") { approvedTimer = savedTimer }.noticeStyle().coversPicture()
                 }
                 if let savedTimer {
                     Text("Chat timer · \(savedTimer.duration.label)")
                         .font(.subheadline.weight(.medium))
                         .padding(.horizontal, 12).padding(.vertical, 7)
                         .background(.black.opacity(0.62), in: RoundedRectangle(cornerRadius: 18))
+                        .showsOverPicture()
                 }
                 HStack(spacing: 12) {
-                    destination
+                    destination.coversPicture()
                     Spacer(minLength: 0)
-                    sendButton
+                    sendButton.coversPicture()
                 }
             }
         }
     }
 
+    // Only its button takes touches. Each other part has to let them through by itself.
     private func videoNotice(_ issue: VideoReview.CapabilityError) -> some View {
         HStack(spacing: 12) {
             Image(systemName: issue == .updateRequired ? "arrow.up.circle.fill" : "exclamationmark.circle")
                 .font(.title2).foregroundStyle(Color.glow).accessibilityHidden(true)
+                .allowsHitTesting(false)
             Text(verbatim: issue.message(friend: friend?.groupName))
                 .font(.subheadline.weight(.medium))
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .allowsHitTesting(false)
             Button { retry += 1 } label: {
                 Image(systemName: "arrow.clockwise")
                     .font(.body.bold()).foregroundStyle(Color.glow)
@@ -253,10 +324,12 @@ struct ReviewView: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Check again")
+            .coversPicture()
         }
         .padding(.leading, 14).padding(.trailing, 8).padding(.vertical, 8)
-        .background(Color.ink.opacity(0.92), in: RoundedRectangle(cornerRadius: 21))
-        .overlay(RoundedRectangle(cornerRadius: 21).strokeBorder(Color.glow.opacity(0.22)))
+        .background { RoundedRectangle(cornerRadius: 21).fill(Color.ink.opacity(0.92)).allowsHitTesting(false) }
+        .overlay { RoundedRectangle(cornerRadius: 21).strokeBorder(Color.glow.opacity(0.22)).allowsHitTesting(false) }
+        .coversPicture(isNotice: true)
     }
 
     private var sendButton: some View {
@@ -287,42 +360,16 @@ struct ReviewView: View {
 
     @ViewBuilder private var destination: some View {
         if replyTo == nil {
-            Button { choosingRecipient = true } label: { recipientLabel }
+            Button { choosingRecipient = true } label: { recipient }
                 .buttonStyle(.plain)
                 .accessibilityLabel(pickerLabel)
         } else {
-            recipientLabel
+            recipient
         }
     }
 
-    private var recipientLabel: some View {
-        HStack(spacing: 9) {
-            Group {
-                if group != nil {
-                    Image(systemName: "person.2.fill")
-                } else if let title {
-                    Text(String(title.prefix(1)).uppercased())
-                } else {
-                    Image(systemName: "person.badge.plus")
-                }
-            }
-            .font(.system(size: 14, weight: .bold))
-            .foregroundStyle(Color.ink)
-            .frame(width: 28, height: 28)
-            .background(Color.glow, in: Circle())
-            .accessibilityHidden(true)
-            Text(pickerLabel)
-                .font(.headline).multilineTextAlignment(.leading)
-                .fixedSize(horizontal: false, vertical: true)
-            if replyTo == nil {
-                Image(systemName: "chevron.down").font(.subheadline.bold())
-            }
-        }
-        .foregroundStyle(.white)
-        .padding(.leading, 10).padding(.trailing, 16).padding(.vertical, 8)
-        .frame(minHeight: 46)
-        .background(.black.opacity(0.56), in: RoundedRectangle(cornerRadius: 24))
-        .overlay(RoundedRectangle(cornerRadius: 24).strokeBorder(.white.opacity(0.16)))
+    private var recipient: some View {
+        RecipientLabel(text: pickerLabel, chosen: title != nil, isGroup: group != nil, choosable: replyTo == nil)
     }
 
     private var timerMenu: some View {
@@ -373,13 +420,7 @@ struct ReviewView: View {
             .contentShape(Rectangle())
         }
         .overlay(alignment: .trailing) {
-            if hint == item {
-                Text(item.label).font(.subheadline.bold())
-                    .padding(.horizontal, 12).padding(.vertical, 7)
-                    .background(.black.opacity(0.64), in: Capsule())
-                    .fixedSize().offset(x: -50)
-                    .allowsHitTesting(false).accessibilityHidden(true)
-            }
+            if hint == item { ChoiceHint(text: item.label, screen: screen.width) }
         }
         .accessibilityLabel(item.label)
         .accessibilityAddTraits(selected ? .isSelected : [])
@@ -399,7 +440,8 @@ struct ReviewView: View {
                 guard !Task.isCancelled, request == target else { return }
                 video.bind(access)
             }
-            let supported = try await session.exchange.supportsVideo(to: request.thread, audience: request.audience)
+            let supported = try await session.exchange.supportsVideo(to: request.thread, audience: request.audience,
+                                                                     needs: request.needs)
             guard !Task.isCancelled, request == target else { return }
             if supported { checked = request }
             else { video.capabilityError = .updateRequired }
@@ -425,12 +467,7 @@ struct ReviewView: View {
         .accessibilityValue("\(Double(video.draft.durationMS) / 1_000, specifier: "%g") seconds")
         .accessibilityHint(looping ? "Change to Play once" : "Change to Loop")
         .overlay(alignment: .trailing) {
-            if let playbackHint {
-                Text(playbackHint).font(.subheadline.bold())
-                    .padding(.horizontal, 12).padding(.vertical, 7)
-                    .background(.black.opacity(0.64), in: Capsule())
-                    .fixedSize().offset(x: -50).allowsHitTesting(false).accessibilityHidden(true)
-            }
+            if let playbackHint { ChoiceHint(text: playbackHint, screen: screen.width) }
         }
         Button { video.toggleMute() } label: {
             Image(systemName: video.muted ? "speaker.slash.fill" : "speaker.wave.2.fill")
@@ -438,6 +475,10 @@ struct ReviewView: View {
                 .frame(width: 48, height: 48).contentShape(Rectangle())
         }
         .disabled(!video.draft.hasAudio)
+        .background {
+            // The system dims a disabled icon. A darker spot keeps it readable over bright video.
+            if !video.draft.hasAudio { Circle().fill(.black.opacity(0.5)).frame(width: 36, height: 36) }
+        }
         .accessibilityLabel(!video.draft.hasAudio ? "No audio" : video.muted ? "Unmute video" : "Mute video")
         if !video.playing {
             Button { video.replay() } label: {
@@ -469,6 +510,62 @@ struct ReviewView: View {
     }
 }
 
+/// Names a choice for a moment, beside its button.
+struct ChoiceHint: View {
+    let text: String
+    let screen: CGFloat
+
+    // The button offers only its own width.
+    var body: some View {
+        Text(text).font(.subheadline.bold()).multilineTextAlignment(.trailing)
+            .padding(.horizontal, 12).padding(.vertical, 7)
+            .background(.black.opacity(0.64), in: RoundedRectangle(cornerRadius: 18))
+            .frame(width: max(0, screen - 64), alignment: .trailing)
+            .fixedSize().offset(x: -50)
+            .allowsHitTesting(false).accessibilityHidden(true)
+    }
+}
+
+/// Who gets the snap, or an invitation to choose. It sits beside the send button.
+struct RecipientLabel: View {
+    let text: String
+    let chosen: Bool
+    let isGroup: Bool
+    let choosable: Bool
+
+    var body: some View {
+        HStack(spacing: 9) {
+            Group {
+                if isGroup {
+                    Image(systemName: "person.2.fill")
+                } else if chosen {
+                    Text(String(text.prefix(1)).uppercased())
+                } else {
+                    Image(systemName: "person.badge.plus")
+                }
+            }
+            .font(.system(size: 14, weight: .bold))
+            .foregroundStyle(Color.ink)
+            .frame(width: 28, height: 28)
+            .background(Color.glow, in: Circle())
+            .accessibilityHidden(true)
+            // Any larger and a word like "recipient" would break. It is large already.
+            Text(text)
+                .dynamicTypeSize(...DynamicTypeSize.accessibility2)
+                .font(.headline).multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
+            if choosable {
+                Image(systemName: "chevron.down").font(.subheadline.bold())
+            }
+        }
+        .foregroundStyle(.white)
+        .padding(.leading, 10).padding(.trailing, 16).padding(.vertical, 8)
+        .frame(minHeight: 46)
+        .background(.black.opacity(0.56), in: RoundedRectangle(cornerRadius: 24))
+        .overlay(RoundedRectangle(cornerRadius: 24).strokeBorder(.white.opacity(0.16)))
+    }
+}
+
 struct CameraShading: View {
     var body: some View {
         LinearGradient(stops: [
@@ -482,10 +579,15 @@ struct CameraShading: View {
 }
 
 private extension View {
-    func notice() -> some View {
+    func notice() -> some View { noticeStyle().showsOverPicture() }
+
+    func noticeStyle() -> some View {
         font(.subheadline.bold())
             .foregroundStyle(.orange)
             .padding(12)
             .background(.black.opacity(0.8), in: RoundedRectangle(cornerRadius: 16))
     }
+
+    /// For a notice without a button. On iOS 18 its text and background would take touches.
+    func showsOverPicture() -> some View { allowsHitTesting(false).coversPicture(isNotice: true) }
 }

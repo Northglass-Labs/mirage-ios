@@ -19,9 +19,15 @@ extension Retention {
     }
 }
 
+private struct CameraRun: Equatable {
+    let live: Bool
+    let clipsKept: Int
+    let stops: Int
+}
+
 private extension Session {
     func cameraIsLive(for thread: ConversationID?) -> Bool {
-        guard active, review == nil else { return false }
+        guard active, review == nil, kept == nil else { return false }
         if let thread { return path.last == .capture(thread) }
         return path.isEmpty && page == .camera
     }
@@ -53,20 +59,14 @@ struct CaptureView: View {
     @State private var owner: UUID?
     @State private var generation: UUID?
     @State private var started: ContinuousClock.Instant?
-    @State private var travel: CGFloat = 0
-    @State private var supported: Set<VideoQuality> = []
-    @State private var choosingQuality = false
-    @State private var savingQuality = false
+    @State private var drag = RecordingDrag()
+    @State private var travel: (zoom: CGFloat, lock: CGFloat) = (0, 0)
+    @State private var remaining: Int?
+    // Unknown until the lens answers.
+    @State private var recordsVideo: Bool?
     @State private var silent = false
     @State private var offerSilent = false
     let thread: ConversationID?
-
-    private var quality: VideoQuality? {
-        if let preference = session.inbox.videoQuality {
-            return supported.contains(preference) ? preference : nil
-        }
-        return VideoQuality.allCases.first(where: supported.contains)
-    }
 
     private var title: String? {
         switch thread {
@@ -92,7 +92,7 @@ struct CaptureView: View {
                     }
             }
         }
-        .task(id: live) {
+        .task(id: CameraRun(live: live, clipsKept: session.clipsKept, stops: camera.stops)) {
             if live { await restart() }
             else { cancelCapture() }
         }
@@ -101,12 +101,12 @@ struct CaptureView: View {
 
     private func restart(flip: Bool = false) async {
         cancelCapture()
-        supported = []
+        recordsVideo = nil
         if flip { await camera.flip() } else { await camera.start() }
         guard live, camera.state == .ready, !Task.isCancelled else { return }
         let request = camera.generation
         let choices = await camera.supportedVideoQualities()
-        if live, request == camera.generation, !Task.isCancelled { supported = choices }
+        if live, request == camera.generation, !Task.isCancelled { recordsVideo = !choices.isEmpty }
     }
 
     private func cancelCapture() {
@@ -123,21 +123,13 @@ struct CaptureView: View {
         owner = nil
         generation = nil
         started = nil
-        travel = 0
+        remaining = nil
         capture = nil
     }
 
-    private var settings: some View {
-        Button("Camera settings", systemImage: "gearshape") { choosingQuality = true }
-            .labelStyle(.iconOnly).buttonStyle(CircleControl())
-            .accessibilityValue(quality?.label ?? "Video unavailable")
-            .accessibilityHint("Choose video quality")
-            .disabled(owner != nil || savingQuality)
-            .opacity(owner == nil ? 1 : 0)
-    }
-
     private var viewfinder: some View {
-        VStack {
+        let locked = state.phase == .locked
+        return VStack {
             if thread != nil {
                 HStack(spacing: 12) {
                     Button("Cancel", systemImage: "xmark") { dismiss() }
@@ -147,16 +139,13 @@ struct CaptureView: View {
                         .padding(.horizontal, 18).frame(minHeight: 44)
                         .background(.black.opacity(0.65), in: Capsule())
                     Spacer()
-                    if camera.state == .ready { settings }
                 }
                 .padding()
             } else {
                 Wordmark().scaleEffect(0.78)
                     .frame(maxWidth: .infinity, minHeight: 52)
-                    .overlay(alignment: .trailing) {
-                        if camera.state == .ready { settings }
-                    }
                     .padding(16)
+                    .allowsHitTesting(false)
             }
             if camera.state == .denied || camera.state == .unavailable {
                 unavailable
@@ -165,36 +154,33 @@ struct CaptureView: View {
                 shutter
             }
         }
+        .background {
+            if locked { ZoomSurface(zoom: camera.zoom) { camera.zoomVideo(travel: $0) } }
+        }
     }
 
     private var captureButton: some View {
         let busy = owner != nil
-        let recording = state.phase == .recording
+        let recording = state.isRecording
         var voiceOverAction: (() -> Void)?
-        if !busy, quality != nil { voiceOverAction = { accessibleRecord() } }
-        return CameraShutter(down: { recording ? owner : press() }, move: move, up: release, cancel: { id in
-            if id == owner { cancelCapture() }
-        }, activate: {
-            if let id = owner, recording { release(id) }
-            else if let id = press() { release(id) }
-        }, record: voiceOverAction)
+        if !busy, recordsVideo == true { voiceOverAction = { accessibleRecord() } }
+        return CameraShutter(down: press, move: move, up: release, cancel: touchLost,
+                             activate: { if let id = press() { release(id) } }, record: voiceOverAction)
         .accessibilityLabel(recording ? "End video" : "Take photo")
-        .accessibilityHint(recording ? "Lift to finish or slide up to zoom." :
-            "Hold to record up to 60 seconds. Slide up to zoom.")
-        .overlay { VideoRing(started: started, preparing: busy && state.phase != .pressing) }
+        .accessibilityHint(state.phase == .locked ? "Finish and review." :
+            recording ? "Lift to finish. Slide left to lock or up to zoom." :
+            "Hold to record. While recording, slide left to lock or up to zoom.")
+        .overlay {
+            VideoRing(recording: started != nil, preparing: busy && state.phase != .pressing || session.kept != nil)
+        }
         .frame(width: 86, height: 86)
         .opacity(camera.state == .ready ? 1 : 0.35)
     }
 
     private var shutter: some View {
         let busy = owner != nil
-        let recording = state.phase == .recording
+        let recording = state.isRecording
         return VStack(spacing: 14) {
-            if let preference = session.inbox.videoQuality, quality == nil {
-                Text("\(preference.label) is unavailable on this camera.")
-                    .font(.subheadline).multilineTextAlignment(.center)
-                    .padding(10).background(.black.opacity(0.75), in: RoundedRectangle(cornerRadius: 14))
-            }
             if silent {
                 Group {
                     if recording {
@@ -209,10 +195,12 @@ struct CaptureView: View {
                 .padding(10).background(.black.opacity(0.75), in: Capsule())
             }
             if let started {
-                VideoElapsed(started: started, zoom: camera.zoom)
+                VideoElapsed(started: started, zoom: camera.zoom, secondsRemaining: remaining)
+                    .allowsHitTesting(false)
             }
             ZStack {
                 captureButton
+                if recording { RecordingLock(locked: state.phase == .locked, progress: travel.lock) }
                 HStack {
                     if camera.flashAvailable {
                         Button { camera.toggleFlash() } label: {
@@ -234,18 +222,8 @@ struct CaptureView: View {
                 .opacity(recording ? 0 : 1)
             }
         }
-        .disabled(camera.state != .ready || savingQuality)
+        .disabled(camera.state != .ready)
         .padding(.horizontal, 30).padding(.bottom, 26)
-        .sheet(isPresented: $choosingQuality) {
-            VideoQualityPicker(supported: supported, selected: quality) { choice in
-                savingQuality = true
-                Task {
-                    defer { savingQuality = false }
-                    do { try await session.setVideoQuality(choice) }
-                    catch { if live { session.alert = "Couldn’t save video quality. Try again." } }
-                }
-            }
-        }
         .alert("Microphone unavailable", isPresented: $offerSilent) {
             Button("Record without sound") { silent = true }
             Button("Open Settings") {
@@ -289,7 +267,10 @@ struct CaptureView: View {
     }
 
     private func press() -> UUID? {
-        guard live, session.cameraIdle, !savingQuality, camera.state == .ready else { return nil }
+        drag = RecordingDrag()
+        travel = (0, 0)
+        if let owner, state.isRecording { return state.phase == .locked ? state.press() : owner }
+        guard live, session.cameraIdle, camera.state == .ready else { return nil }
         if case .group(let id) = thread, session.photoReview == nil {
             guard let target = session.destination(for: id) else {
                 session.alert = "Check this group before using the camera."
@@ -316,15 +297,28 @@ struct CaptureView: View {
         if let id = press() { hold(id) }
     }
 
-    private func move(_ id: UUID, _ distance: CGFloat) {
-        guard current(id) else { return }
-        if state.phase == .recording { camera.zoomVideo(travel: distance) }
-        else { travel = distance }
+    private func move(_ id: UUID, _ distance: CGSize) {
+        guard current(id), state.phase != .locked else { return }
+        travel = drag.update(distance)
+        follow(id)
+    }
+
+    // The finger can already have moved when recording starts.
+    private func follow(_ id: UUID) {
+        guard state.phase == .recording else { return }
+        if travel.lock == 1, state.lock(id) {
+            session.lockRecording()
+            RecordingLock.confirm()
+        } else { camera.zoomVideo(travel: travel.zoom) }
     }
 
     private func hold(_ id: UUID) {
         guard current(id), state.hold(id, elapsed: VideoCaptureState.threshold) else { return }
-        guard let quality else { clear(id); choosingQuality = true; return }
+        guard recordsVideo != false else {
+            clear(id)
+            session.alert = VideoCaptureError.unsupported.localizedDescription
+            return
+        }
         switch state.authorize(id, microphone: camera.microphone, muted: silent) {
         case .offerMuted:
             clear(id)
@@ -338,14 +332,15 @@ struct CaptureView: View {
             }
         case .start(let audio):
             camera.onVideoLimit = { limit(id) }
+            camera.onMicrophoneTaken = { microphoneTaken(id) }
+            camera.onVideoStatus = { status in update(id, status) }
             camera.onVideoInterruption = { failure in fail(id, failure) }
             capture = Task {
                 guard current(id) else { return }
                 do {
-                    try await camera.beginVideo(quality: quality, audio: audio)
+                    try await camera.beginVideo(audio: audio)
                     guard current(id), state.started(id) else { return }
-                    started = .now
-                    camera.zoomVideo(travel: travel)
+                    follow(id)
                 } catch { fail(id, error) }
             }
         default: break
@@ -364,6 +359,32 @@ struct CaptureView: View {
         }
     }
 
+    private func touchLost(_ id: UUID) {
+        guard id == owner else { return }
+        switch state.touchLost(id) {
+        case .cancel: cancelCapture()
+        case .finish: keep(id)
+        default: break
+        }
+    }
+
+    private func microphoneTaken(_ id: UUID) {
+        if current(id), state.limit(id) == .finish { keep(id, soundLost: true) }
+    }
+
+    /// The user did not end this recording, and the app may be about to become inactive.
+    private func keep(_ id: UUID, soundLost: Bool = false) {
+        if session.keepRecording(soundLost: soundLost) { cancelCapture() }
+        else { fail(id, VideoCaptureError.interrupted) }
+    }
+
+    // The clock starts with the first written frame, not with the press.
+    private func update(_ id: UUID, _ status: RecordingStatus) {
+        guard current(id), state.phase == .starting || state.isRecording else { return }
+        if started == nil { started = .now }
+        remaining = status.secondsRemaining
+    }
+
     private func limit(_ id: UUID) {
         if current(id), state.limit(id) == .finish { finish(id) }
     }
@@ -378,6 +399,7 @@ struct CaptureView: View {
     private func finish(_ id: UUID) {
         camera.releaseVideo()
         started = nil
+        remaining = nil
         capture = Task {
             guard current(id), let generation else { return }
             defer { clear(id) }

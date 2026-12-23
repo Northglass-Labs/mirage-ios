@@ -4,16 +4,17 @@
   "limits": {
     "capabilityIDs": 16,
     "controlRequestBytes": 8192,
-    "reserveRequestBytes": 16384,
+    "reserveRequestBytes": 32768,
     "commitRequestBytes": 3145728,
     "packetBytes": 65536,
     "maximumDeliveries": 15,
-    "deliveriesPerSenderPerRollingHour": 120,
+    "deliveriesPerSenderPerRollingHour": 600,
     "pendingDeliveriesPerInbox": 100,
     "minimumPartBytes": 29,
     "maximumPartBytes": 4194304,
-    "maximumParts": 64,
-    "maximumCiphertextBytes": 268435456,
+    "maximumParts": 120,
+    "maximumPartsForVersion1": 64,
+    "maximumCiphertextBytes": 503316480,
     "unfinishedUploadsPerSender": 2,
     "reservationBytesPerSenderPerRollingHour": 2147483648,
     "deliveryWindowMilliseconds": 86400000,
@@ -22,7 +23,7 @@
   "schemas": {
     "VideoManifest": {
       "attachmentID": "Fresh UUIDv4 for this send",
-      "parts": "1–64 VideoPart values in ascending order, with distinct digests"
+      "parts": "1–120 VideoPart values in ascending order, with distinct digests. More than 64 requires every recipient to advertise capability version 2."
     },
     "VideoPart": {
       "index": "Contiguous zero-based integer",
@@ -38,7 +39,7 @@
     },
     "GroupReservation": {
       "manifest": "VideoManifest",
-      "batch": "GroupBatch from groups.json with video delivery digests, at least one entry, no verificationPeer and every current peer exactly once. Include expectedPolicy for saved clips."
+      "batch": "GroupBatch from groups.json with at least one entry, no verificationPeer and every current peer exactly once. Include expectedPolicy for saved clips. Either every entry has its video delivery digest or none does, and a mix returns 400. Leaving them out lets the sender encrypt packets after the last part. It needs a sender that has advertised version 2, or the reservation returns 409."
     },
     "VideoDelivery": {
       "deliveryID": "Reserved UUID",
@@ -52,7 +53,7 @@
     "VideoCommit": {
       "uploadID": "UUID from the reservation",
       "deliveries": "One VideoDelivery for a direct send or all 1–15 copies in batch.entries order for a group",
-      "batch?": "Exact reserved GroupBatch for a group. Omit for a direct send."
+      "batch?": "Exact reserved GroupBatch for a group. If it was reserved without digests, add the digest of each delivery to its entry and change nothing else. The first admitted commit fixes them. Omit for a direct send."
     },
     "VideoResult": {
       "deliveryID": "Reserved UUID",
@@ -69,6 +70,13 @@
     "admission": "Commit after completing every part. The relay rechecks capabilities, revocations and the full current group audience, membership periods, revision and supplied timer stamp. Include expectedPolicy for saved group clips. Direct trust is also checked by both clients. The first successful admission reserves every delivery ID and charges one shared sender slot per copy, even when a full inbox delays publication. Send the complete frozen request again after partial failure or a lost response. JSON object field order may vary. The relay retries only pending copies for the original audience, even after a later roster or policy edit. Never change the expiry or packets.",
     "receipt": "Check each result by deliveryID. A 200 response can contain failures. An acknowledged delivery still returns status 204 on an exact commit retry before the original deadline. Receipts never restore a spent delivery. Fetch and read require a live grant for this account and delivery. After durable receipt acknowledge with the existing /v1/ack. The last grant to close queues deletion of the shared parts. The original deadline applies even during an in-flight read."
   },
+  "encryptedDescriptor": {
+    "notes": "The descriptor travels inside each recipient's Signal packet, and the relay sees none of its fields. Its version is 1. Build 7 added the values below.",
+    "quality": "uhd30 is 3840 × 2160 at 30 fps and 28000000 bits per second, for clips of up to 60 seconds. hd30 is 1920 × 1080 at 30 fps and 8000000 bits per second, for longer or larger clips. hd60 (1920 × 1080 at 60 fps) is no longer recorded but still plays.",
+    "caption?": "Text drawn over the video during playback, as { text, y }. text is one line of at most 200 characters when written, and 1–8192 UTF-8 bytes when read. y is the middle of the band, from 0 at the top of the picture to 1 at the bottom. Leave the field out if there is no text.",
+    "takesSaveNotices?": "The save notice mark described in v1.json. Only on Save in chat clips.",
+    "support": "An hd30 clip or a clip with a caption needs version 2 from every recipient, whatever its number of parts. The sender checks this, because the relay can enforce version 2 only past 64 parts."
+  },
   "digestVector": {
     "manifestTupleJSON": "[1,\"44444444-4444-4444-8444-444444444444\",[[0,4194304,\"u5+N9hR00l5x+gByIxjNOHOWyhc2YF4SSIIcwN49Ovg=\"],[1,29,\"EeQxwhXFvTNM7L1DFIJ07fP/29bNZHn+J5V3++X1LOY=\"]]]",
     "manifestDigest": "PM8IwUh5XtAL36E/UVkOg1QTR9lOia7/s5aWnBPtuPM=",
@@ -77,10 +85,10 @@
   },
   "routes": {
     "/v1/video-capability": {
-      "request": { "version": 1, "ids": ["22222222-2222-4222-8222-222222222222"] },
+      "request": { "version": 2, "ids": ["22222222-2222-4222-8222-222222222222"] },
       "status": 200,
       "response": { "supported": ["22222222-2222-4222-8222-222222222222"] },
-      "notes": "Advertises support for the authenticated account. Use an empty ids array during sync or up to 16 distinct selected accounts. Only active accounts advertising version 1 are returned, in request order. Treat absent support as unavailable. Capability grants no access."
+      "notes": "Advertises support for the authenticated account. Use an empty ids array during sync or up to 16 distinct selected accounts. version is 1 or 2. Version 1 accepts clips of up to 64 parts. Version 2 accepts clips of up to 120 parts and new encrypted payloads. The relay keeps the highest version an account has advertised, so a later version 1 request does not downgrade it. Only active accounts that have advertised the requested version or higher are returned, in request order. Treat absent support as unavailable. Capability grants no access."
     },
     "/v1/video-reserve": {
       "requestSchema": "DirectReservation or GroupReservation",
@@ -205,7 +213,7 @@
         "index": 0
       },
       "status": 200,
-      "response": "application/octet-stream containing the one requested ciphertext part, exactly matching the manifest size and SHA-256 digest. Supply a zero-based integer index from 0 to 63."
+      "response": "application/octet-stream containing the one requested ciphertext part, exactly matching the manifest size and SHA-256 digest. Supply a zero-based integer index from 0 to 119."
     },
     "/v1/ack": {
       "request": {
@@ -225,7 +233,7 @@
     "401": "Missing, invalid or revoked credentials",
     "404": "Unknown route or upload, delivery or part unavailable to caller",
     "405": "Expected POST",
-    "409": "Unsupported or stale audience, invalid expiry, closed upload, invalid part index, length or digest conflict, or changed retry",
+    "409": "Unsupported or stale audience (including more than 64 parts for a version 1 recipient), group digests left out by a version 1 sender, invalid expiry, closed upload, invalid part index, length or digest conflict, or changed retry",
     "411": "Missing Content-Length on a part",
     "413": "Oversize request or body beyond the declared length",
     "429": "Unfinished reservation, rolling byte, sender delivery or group admission limit reached",

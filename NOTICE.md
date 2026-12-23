@@ -18,6 +18,12 @@ The [Mirage iOS repository](https://github.com/Northglass-Labs/mirage-ios) conta
 
 **22 December 2026 · 0.1.1 (6).** Aligns full-screen camera framing with photo review, adds a compact activity line to Chats, and adds encrypted photo and video open receipts for direct and group conversations.
 
+**23 December 2026 · 0.1.1 (7).** Adds reactions, hands-free recording, longer videos with automatic quality, text on photos and videos, photos from the library, and saving to the camera roll with an encrypted notice to the author. Adds emoji data from Unicode.
+
+## Emoji data
+
+The [emoji list](ios/Mirage/Chat/Emoji.json) is made from Unicode Emoji 17.0 and CLDR 48 data, copyright © 1991–2026 Unicode, Inc., under the [Unicode License v3](ios/Mirage/Settings.bundle/Unicode.plist). The license is also in iOS Settings under **Apps → Mirage → Unicode license**.
+
 ## libsignal and dependencies
 
 libsignal is copyright © 2020–2026 Signal Messenger, LLC. Mirage uses the unmodified Swift package and native iOS XCFramework at version 0.110.0 under [AGPL-3.0-only](https://github.com/signalapp/libsignal/blob/v0.110.0/LICENSE).

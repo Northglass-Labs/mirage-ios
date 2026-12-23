@@ -124,7 +124,8 @@ struct GroupSnapshot: Codable, Sendable {
 struct GroupEntry: Codable, Equatable, Sendable {
     let recipient: GroupParticipant
     @RelayID var deliveryID: UUID
-    let digest: Data
+    // A video's reservation leaves this out, because its packets are sealed after the upload.
+    var digest: Data?
 }
 
 struct GroupBatch: Codable, Equatable, Sendable {
@@ -135,7 +136,7 @@ struct GroupBatch: Codable, Equatable, Sendable {
     let expiresAt: Int64
     let expectedPolicy: PolicyStamp?
     let verificationPeer: String?
-    let entries: [GroupEntry]
+    var entries: [GroupEntry]
 }
 
 struct GroupAdmission: Codable, Sendable {

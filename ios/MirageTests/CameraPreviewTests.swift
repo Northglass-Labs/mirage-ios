@@ -4,16 +4,17 @@ import XCTest
 @testable import Mirage
 
 final class CameraPreviewTests: XCTestCase {
+    private final class Finger: UITouch {
+        var position = CGPoint(x: 120, y: 520)
+        override func location(in view: UIView?) -> CGPoint { position }
+    }
+
     @MainActor
     func testShutterKeepsTrackingAfterSlidingOutAndSeparatesCancelFromRelease() throws {
-        final class Finger: UITouch {
-            var position: CGFloat = 520
-            override func location(in view: UIView?) -> CGPoint { CGPoint(x: 120, y: position) }
-        }
         let finger = Finger()
         let control = CameraShutter.Control()
         let id = UUID()
-        var moves: [CGFloat] = []
+        var moves: [CGSize] = []
         var releases: [UUID] = []
         var cancelled: [UUID] = []
         var activated = false
@@ -28,11 +29,13 @@ final class CameraPreviewTests: XCTestCase {
         shutter.record = nil
         control.install(shutter)
         XCTAssertNil(control.accessibilityCustomActions)
-        for y in [280, 420, 520] {
-            finger.position = CGFloat(y)
+        for (x, y) in [(120, 280), (120, 420), (48, 500), (150, 540)] {
+            finger.position = CGPoint(x: x, y: y)
             XCTAssertTrue(control.continueTracking(finger, with: nil))
         }
-        XCTAssertEqual(moves, [240, 100, 0])
+        // Left and up are positive.
+        XCTAssertEqual(moves, [CGSize(width: 0, height: 240), CGSize(width: 0, height: 100),
+                               CGSize(width: 72, height: 20), CGSize(width: -30, height: -20)])
         control.endTracking(finger, with: nil)
         XCTAssertTrue(control.beginTracking(finger, with: nil))
         control.cancelTracking(with: nil)
@@ -41,6 +44,35 @@ final class CameraPreviewTests: XCTestCase {
         XCTAssertEqual(cancelled, [id])
         XCTAssertTrue(control.accessibilityActivate())
         XCTAssertTrue(activated)
+    }
+
+    // Each drag continues from the last one, and turning back at either end responds at once.
+    @MainActor
+    func testLockedZoomContinuesAcrossDrags() {
+        let control = ZoomSurface.Control()
+        var travel: [CGFloat] = []
+        control.zoom = { travel.append($0) }
+        func drag(_ heights: [CGFloat]) {
+            let finger = Finger()
+            XCTAssertTrue(control.beginTracking(finger, with: nil))
+            for height in heights {
+                finger.position.y = 520 - height
+                XCTAssertTrue(control.continueTracking(finger, with: nil))
+            }
+            control.endTracking(finger, with: nil)
+        }
+        drag([60, 100])
+        drag([50])
+        drag([-20])
+        XCTAssertEqual(travel, [60, 100, 150, 130])
+        travel = []
+        drag([500, 490])
+        XCTAssertEqual(travel, [268, 258])
+        travel = []
+        drag([-900, -890])
+        XCTAssertEqual(travel, [0, 10])
+        XCTAssertEqual(RecordingZoom.factor(travel: 268, maximum: 6), 6)
+        XCTAssertFalse(control.gestureRecognizerShouldBegin(UIPanGestureRecognizer()), "A swipe would leave the camera")
     }
 
     func testZoomTracksUpwardTravelAndHonorsLensLimit() {
@@ -73,7 +105,7 @@ final class CameraPreviewTests: XCTestCase {
         XCTAssertTrue(camera.flashEnabled)
         camera.zoomVideo(travel: 140)
         XCTAssertEqual(camera.zoom, 1)
-        try await camera.beginVideo(quality: .uhd30, audio: false)
+        try await camera.beginVideo(audio: false)
         camera.toggleFlash()
         XCTAssertTrue(camera.flashEnabled)
         camera.zoomVideo(travel: 140)

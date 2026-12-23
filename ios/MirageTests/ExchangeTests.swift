@@ -224,7 +224,7 @@ final class ExchangeTests: XCTestCase {
         XCTAssertEqual(after, uploads)
     }
 
-    func testOpenReceiptRejectsWrongDeliveryAndIgnoresStaleOrUnrelatedMedia() async throws {
+    func testOpenReceiptIgnoresWrongDeliveriesAndStaleOrUnrelatedMedia() async throws {
         let peer = try await ready()
         _ = try await send(alice, to: peer)
         try await sync(alice)
@@ -236,21 +236,95 @@ final class ExchangeTests: XCTestCase {
         let expiry = now + Snap.lifetimeMilliseconds
         let notice = SnapOpen(deliveryID: UUID(), expiresAt: expiry, sender: peer, recipient: account,
                               groupID: nil, token: target.token)
-        XCTAssertThrowsError(try sender.acceptOpen(notice, from: peer, delivery: UUID(),
-                                                    expiry: expiry, now: now, ready: []))
-        XCTAssertThrowsError(try sender.acceptOpen(notice, from: UUID(), delivery: notice.deliveryID,
-                                                    expiry: expiry, now: now, ready: []))
+        try sender.acceptOpen(notice, from: peer, delivery: UUID(), expiry: expiry, now: now, ready: [])
+        try sender.acceptOpen(notice, from: UUID(), delivery: notice.deliveryID, expiry: expiry, now: now, ready: [])
+        XCTAssertEqual(sender.history[sent.id]?.openedCount, 0)
         let unrelated = SnapOpen(deliveryID: UUID(), expiresAt: expiry, sender: peer, recipient: account,
                                  groupID: nil, token: UUID())
-        XCTAssertTrue(try sender.acceptOpen(unrelated, from: peer, delivery: unrelated.deliveryID,
-                                            expiry: expiry, now: now, ready: []))
-        XCTAssertTrue(try sender.acceptOpen(notice, from: peer, delivery: notice.deliveryID,
-                                            expiry: expiry, now: expiry - 500, ready: []))
+        try sender.acceptOpen(unrelated, from: peer, delivery: unrelated.deliveryID, expiry: expiry, now: now, ready: [])
+        try sender.acceptOpen(notice, from: peer, delivery: notice.deliveryID, expiry: expiry, now: expiry - 500, ready: [])
+        // Times that don't belong together are wrong on every clock, and a wrong clock doesn't change that.
+        let slow = now - 300_001
+        for (author, id, end) in [(peer, UUID(), expiry), (UUID(), notice.deliveryID, expiry),
+                                  (peer, notice.deliveryID, expiry + 1), (peer, notice.deliveryID, expiry - 300_001)] {
+            for time in [now, slow] {
+                XCTAssertNoThrow(try sender.acceptOpen(notice, from: author, delivery: id, expiry: end, now: time, ready: []))
+            }
+        }
+        XCTAssertThrowsError(try sender.acceptOpen(notice, from: peer, delivery: notice.deliveryID, expiry: expiry,
+                                                   now: slow, ready: []))
         XCTAssertEqual(sender.history[sent.id]?.openedCount, 0)
+        var counted = sender
+        try counted.acceptOpen(notice, from: peer, delivery: notice.deliveryID, expiry: expiry, now: slow + 1, ready: [])
+        XCTAssertEqual(counted.history[sent.id]?.openedCount, 1)
         sender.history[sent.id] = nil
-        XCTAssertTrue(try sender.acceptOpen(notice, from: peer, delivery: notice.deliveryID,
-                                            expiry: expiry, now: now, ready: []))
+        try sender.acceptOpen(notice, from: peer, delivery: notice.deliveryID, expiry: expiry, now: now, ready: [])
         XCTAssertTrue(sender.history.isEmpty)
+    }
+
+    // Trying it again would show Mirage as offline until it expires, for nothing.
+    func testOpenReceiptWithAnInvalidWindowIsDiscarded() async throws {
+        let peer = try await ready()
+        _ = try await send(alice, to: peer, retention: .saved)
+        try await sync(alice)
+        try await sync(bob)
+        try await Vault(namespace: bob).transaction { state in
+            let photo = try XCTUnwrap(state.inbox.first)
+            state.markSeen(photo.id, at: Date())
+            state.noteSnapDisplayed(photo.id, at: Date())
+        }
+        try await sync(bob)
+        let uploaded = await mail.uploads.last
+        let receipt = try JSONDecoder().decode(Envelope.self, from: XCTUnwrap(uploaded))
+        let id = try XCTUnwrap(UUID(uuidString: receipt.deliveryID))
+        let acks = await mail.acks
+        await mail.changeNewest(id: id, expiry: receipt.expiresAt - 300_001)
+        try await sync(alice)
+        try await sync(alice)
+        let after = await mail.acks
+        XCTAssertEqual(after, acks + 1, "It is finished with")
+        let state = try await Vault(namespace: alice).inspect { state, _ in state }
+        XCTAssertEqual(state.history.values.map(\.openedCount), [0])
+        // It can claim any lifetime, so only the relay's counts.
+        XCTAssertEqual(state.receipts[.delivery(sender: peer, id: id)], receipt.expiresAt - 300_001)
+        // The session goes on.
+        let me = try state.enrolled().card.id
+        _ = try await Exchange(vault: Vault(namespace: bob), relay: relay).sendText("Hello", to: me, expectedPolicy: .initial)
+        try await sync(bob)
+        try await sync(alice)
+        let texts = try await Vault(namespace: alice).inspect { state, _ in state.history.values.map(\.content) }
+        XCTAssertTrue(texts.contains(.text("Hello")))
+    }
+
+    // The receipt is good. It stays on the relay until this phone's clock is right.
+    func testOpenReceiptIsKeptWhileTheClockIsSlowAndCountedOnceItIsRight() async throws {
+        let peer = try await ready()
+        _ = try await send(alice, to: peer, retention: .saved)
+        try await sync(alice)
+        try await sync(bob)
+        try await Vault(namespace: bob).transaction { state in
+            let photo = try XCTUnwrap(state.inbox.first)
+            state.markSeen(photo.id, at: Date())
+            state.noteSnapDisplayed(photo.id, at: Date())
+        }
+        try await sync(bob)
+        let acks = await mail.acks
+        for _ in 0..<2 {
+            do {
+                try await sync(alice, now: Date() - 360)
+                XCTFail("Expected another try later")
+            } catch ChatPacket.Failure.invalidDescriptor {}
+        }
+        let kept = await mail.acks
+        XCTAssertEqual(kept, acks)
+        let before = try await Vault(namespace: alice).inspect { state, _ in state.history.values.map(\.openedCount) }
+        XCTAssertEqual(before, [0])
+        // Signal opens a packet once, so this also shows that its session hadn't moved.
+        try await sync(alice)
+        let finished = await mail.acks
+        XCTAssertEqual(finished, acks + 1)
+        let after = try await Vault(namespace: alice).inspect { state, _ in state.history.values.map(\.openedCount) }
+        XCTAssertEqual(after, [1])
     }
 
     func testLostResponseDoesNotHoldBackOtherReceipts() async throws {

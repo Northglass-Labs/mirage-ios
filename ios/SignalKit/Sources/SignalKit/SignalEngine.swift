@@ -5,6 +5,23 @@ private enum EngineError: Error {
     case untrusted, missingRecord, unsupportedPacket, exhausted
 }
 
+/// Signal can't open this packet, and never will. This phone's own records are intact.
+public struct UnreadablePacket: Error {}
+
+private extension SignalError {
+    // Not a damaged session or a failed callback, which say nothing about the packet.
+    var isUnreadable: Bool {
+        switch self {
+        case .invalidMessage, .duplicatedMessage, .sessionNotFound, .invalidKeyIdentifier: true
+        default: false
+        }
+    }
+}
+
+private func parse<Message>(_ message: () throws -> Message) throws -> Message {
+    do { return try message() } catch is SignalError { throw UnreadablePacket() }
+}
+
 /// Use one engine per vault transaction. Commit its records only on success.
 public final class SignalEngine {
     private let id: UUID
@@ -89,20 +106,25 @@ public final class SignalEngine {
 
     public func open(_ packet: Packet, from peer: UUID) throws -> Data {
         guard store.pins[peer] != nil else { throw EngineError.untrusted }
-        switch CiphertextMessage.MessageType(rawValue: packet.kind) {
-        case .preKey:
-            return try signalDecryptPreKey(
-                message: PreKeySignalMessage(bytes: packet.bytes), from: address(peer), localAddress: address(id),
-                sessionStore: store, identityStore: store, preKeyStore: store,
-                signedPreKeyStore: store, kyberPreKeyStore: store, context: context
-            )
-        case .whisper:
-            return try signalDecrypt(
-                message: SignalMessage(bytes: packet.bytes), from: address(peer), to: address(id),
-                sessionStore: store, identityStore: store, context: context
-            )
-        default:
-            throw EngineError.unsupportedPacket
+        do {
+            switch CiphertextMessage.MessageType(rawValue: packet.kind) {
+            case .preKey:
+                return try signalDecryptPreKey(
+                    message: parse { try PreKeySignalMessage(bytes: packet.bytes) },
+                    from: address(peer), localAddress: address(id),
+                    sessionStore: store, identityStore: store, preKeyStore: store,
+                    signedPreKeyStore: store, kyberPreKeyStore: store, context: context
+                )
+            case .whisper:
+                return try signalDecrypt(
+                    message: parse { try SignalMessage(bytes: packet.bytes) }, from: address(peer), to: address(id),
+                    sessionStore: store, identityStore: store, context: context
+                )
+            default:
+                throw EngineError.unsupportedPacket
+            }
+        } catch let error as SignalError where error.isUnreadable {
+            throw UnreadablePacket()
         }
     }
 }
@@ -119,6 +141,12 @@ private final class Store: IdentityKeyStore, SessionStore, PreKeyStore, SignedPr
     private func required<T>(_ value: T?) throws -> T {
         guard let value else { throw EngineError.missingRecord }
         return value
+    }
+
+    // A packet names the prekeys it needs. Missing ones were spent, so nothing can open it now.
+    private func prekey(_ record: Data?) throws -> Data {
+        guard let record else { throw SignalError.invalidKeyIdentifier("spent") }
+        return record
     }
 
     private func peer(_ address: ProtocolAddress) throws -> UUID {
@@ -166,7 +194,7 @@ private final class Store: IdentityKeyStore, SessionStore, PreKeyStore, SignedPr
     }
 
     func loadPreKey(id: UInt32, context: StoreContext) throws -> PreKeyRecord {
-        try PreKeyRecord(bytes: required(state.oneTime[id]))
+        try PreKeyRecord(bytes: prekey(state.oneTime[id]))
     }
 
     func storePreKey(_ record: PreKeyRecord, id: UInt32, context: StoreContext) {
@@ -178,7 +206,7 @@ private final class Store: IdentityKeyStore, SessionStore, PreKeyStore, SignedPr
     }
 
     func loadSignedPreKey(id: UInt32, context: StoreContext) throws -> SignedPreKeyRecord {
-        try SignedPreKeyRecord(bytes: required(state.signed[id]))
+        try SignedPreKeyRecord(bytes: prekey(state.signed[id]))
     }
 
     func storeSignedPreKey(_ record: SignedPreKeyRecord, id: UInt32, context: StoreContext) {
@@ -186,7 +214,7 @@ private final class Store: IdentityKeyStore, SessionStore, PreKeyStore, SignedPr
     }
 
     func loadKyberPreKey(id: UInt32, context: StoreContext) throws -> KyberPreKeyRecord {
-        try KyberPreKeyRecord(bytes: required(state.kyber[id]))
+        try KyberPreKeyRecord(bytes: prekey(state.kyber[id]))
     }
 
     func storeKyberPreKey(_ record: KyberPreKeyRecord, id: UInt32, context: StoreContext) {
@@ -229,7 +257,7 @@ extension SignalEngine {
 
     public static func presentedKey(_ packet: Packet) throws -> Data? {
         guard packet.kind == CiphertextMessage.MessageType.preKey.rawValue else { return nil }
-        return try PreKeySignalMessage(bytes: packet.bytes).identityKey.serialize()
+        return try parse { try PreKeySignalMessage(bytes: packet.bytes) }.identityKey.serialize()
     }
 }
 

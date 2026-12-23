@@ -11,17 +11,42 @@ enum SyntheticScenario: String {
     case friendSelf, friendUnenrolled, friendViewer, friendWhileAdding, friendVideo
     case friendReplacement, friendInvalidReplacement, friendRetry, friendReconnect
 
+    case reactions, groupReactions, saved
+    case libraryEmpty, library, libraryFailed
     case groupLake, groupChanging, groupMedia, groupFail, groupLong
-    case videoDenied, videoLens, videoLimit, videoLegacy, videoRetry, videoPhotoOnly
-    case videoMicrophoneFailure, videoSupportChanged
+    case videoDenied, videoLens, videoLimit, videoSoundLost, videoLegacy, videoRetry, videoPhotoOnly
+    case videoMicrophoneFailure, videoSupportChanged, videoBuild6
+    case videoLight, videoLightDenied, videoLandscape, videoLandscapeLight
 
     private var withGroup: Bool { rawValue.hasPrefix("group") }
+    private var withLibrary: Bool { [.libraryEmpty, .library, .libraryFailed].contains(self) }
     private var duplicateNames: Bool { self == .groupNames || self == .groupLong }
     private var title: String {
         switch self {
         case .groupLong: "The long weekend at the lake with friends and family"
-        case .groupLake, .groupChanging, .groupMedia, .groupFail: "Lake trip"
+        case .groupLake, .groupChanging, .groupMedia, .groupFail, .groupReactions: "Lake trip"
         default: "Moonrise"
+        }
+    }
+
+    /// What the generated camera films, and how the phone is held.
+    struct Footage {
+        var landscape = false
+        var light = false
+        var angle: CGFloat { landscape ? 0 : 90 }
+    }
+
+    var footage: Footage {
+        Footage(landscape: self == .videoLandscape || self == .videoLandscapeLight,
+                light: [.videoLight, .videoLightDenied, .videoLandscapeLight].contains(self))
+    }
+
+    func videoQualities(front: Bool) -> Set<VideoQuality> {
+        switch self {
+        case .videoPhotoOnly: front ? [.hd30] : []
+        case .videoLimit: [.hd30]
+        case .videoLens where front: [.hd30]
+        default: [.uhd30, .hd30]
         }
     }
 
@@ -31,8 +56,9 @@ enum SyntheticScenario: String {
         return args.dropFirst(index+1).first.flatMap(Self.init) ?? .welcome
     }
 
-    @MainActor func session(namespace: UUID = UUID()) async throws -> Session {
-        let vault = try Vault(namespace: namespace)
+    @MainActor func session(namespace: UUID = UUID(),
+                            capacity: @escaping VideoFiles.Capacity = VideoFiles.capacity) async throws -> Session {
+        let vault = try Vault(namespace: namespace, videoCapacity: capacity)
         let groups = SyntheticGroups(scenario: self)
         let requesters = try self == .friendRequests ? [
             UUID(uuidString: "AB12001A-0000-4000-8000-000000000001")!: Vault(namespace: UUID()),
@@ -168,15 +194,15 @@ enum SyntheticScenario: String {
                         if index == 3 { state.history[id]?.openedBy = [peers[index]] }
                     }
                 }
-                if self == .mixed || self == .history {
-                    let texts = self == .mixed ? [
+                if self == .mixed || self == .history || self.withLibrary {
+                    let texts = self != .history ? [
                         "Did you make it to the lake?", "Just in time for moonrise 🌙",
                         "How’s the water?", "Save me a spot!"
                     ] : ["Any plans for tomorrow?"] + (1...16).map { "Trail marker \($0)" } + ["Almost there"]
-                    let minutes = self == .mixed ? [12, 9, 6, 1] : Array((1...texts.count).reversed())
+                    let minutes = self != .history ? [12, 9, 6, 1] : Array((1...texts.count).reversed())
                     for (index, text) in texts.enumerated() {
                         let id = UUID()
-                        let outgoing = self == .mixed ? index != 1 : !index.isMultiple(of: 2)
+                        let outgoing = self != .history ? index != 1 : !index.isMultiple(of: 2)
                         state.record(.text(text), id: id, peer: peers[0], issuedAt: now - Int64(minutes[index]) * 60_000,
                                      outgoing: outgoing, policy: .initial)
                         if outgoing { state.history[id]?.status = .sent }
@@ -195,6 +221,9 @@ enum SyntheticScenario: String {
                                        outgoing: false, seconds: 10, retention: .replay, group: group.roster)
                 }
             }
+            if self == .reactions || self == .groupReactions {
+                try await addReactions(vault, me: me, peers: peers, now: now)
+            }
             if self == .received || self == .blocked || self == .chats || self == .friendViewer {
                 try await addPhoto(vault, from: peers[0], to: me, time: now - 420_000, outgoing: false)
             }
@@ -205,6 +234,13 @@ enum SyntheticScenario: String {
             if self == .mixed {
                 try await addPhoto(vault, from: peers[0], to: me, time: now - 600_000, outgoing: false)
                 try await addPhoto(vault, from: peers[0], to: me, time: now - 180_000, outgoing: false, seconds: 3)
+            }
+            if self == .saved {
+                try await addPhoto(vault, from: me, to: peers[0], time: now - 600_000, outgoing: true, opened: true)
+                try await vault.transaction { state in
+                    state.record(.savedNotice(.photo), id: UUID(), peer: peers[0], issuedAt: now - 60_000,
+                                 outgoing: false, policy: nil)
+                }
             }
             if self == .replays {
                 for offset: Int64 in [120_000, 60_000] {
@@ -250,9 +286,43 @@ enum SyntheticScenario: String {
                                                               label: first ? "Lake trip" : "Book club")
                 try await Self.claim(url, id: id, remote: remote, issuer: vault, origin: relay.base, now: now)
             }
+        case .libraryEmpty, .library, .libraryFailed:
+            session.page = .chats
+            session.path = [.conversation(try await vault.inspect { state, _ in state.contacts.keys.first! })]
+            fillLibrary(session)
+        case .saved:
+            session.page = .chats
+            session.path = [.conversation(try await vault.inspect { state, _ in state.contacts.keys.first! })]
         default: break
         }
         return session
+    }
+
+    /// Opens a chat with photos already chosen. Only the system picker is skipped.
+    @MainActor private func fillLibrary(_ session: Session) {
+        guard self != .libraryEmpty, case .conversation(let thread) = session.path.last else { return }
+        Task {
+            while !session.isViewing(thread) { try? await Task.sleep(for: .milliseconds(50)) }
+            session.openLibrary(for: thread)
+            session.library.picking = false
+            let vault = session.pairing.vault
+            session.addLibrary((1...4).map { index in {
+                if self == .libraryFailed, index == 2 { throw URLError(.notConnectedToInternet) }
+                let source = URL.temporaryDirectory.appending(path: UUID().uuidString + ".jpg")
+                defer { try? FileManager.default.removeItem(at: source) }
+                try await Self.landscape(index).write(to: source)
+                return try LibraryFile(copying: source, to: vault.videoFiles.scratch)
+            } }, to: thread)
+        }
+    }
+
+    @MainActor private static func landscape(_ index: Int) throws -> Data {
+        let scene = Horizon().frame(width: 720, height: index.isMultiple(of: 2) ? 480 : 1080)
+            .hueRotation(.degrees(Double(index - 1) * 70))
+        guard let bytes = ImageRenderer(content: scene).uiImage?.jpegData(compressionQuality: 0.9) else {
+            throw PhotoCodec.Failure.invalidImage
+        }
+        return bytes
     }
 
     @MainActor private func openWhenReady(_ url: URL, session: Session) {
@@ -307,6 +377,53 @@ enum SyntheticScenario: String {
         }
     }
 
+    /// Texts and snaps with reactions, then an unread text and an unopened snap.
+    @MainActor private func addReactions(_ vault: Vault, me: UUID, peers: [UUID], now: Int64) async throws {
+        let roster = try await vault.inspect { state, _ in state.groups.values.first?.roster }
+        let friend = peers[0], other = roster == nil ? friend : peers[1]
+        try await addPhoto(vault, from: friend, to: me, time: now - 600_000, outgoing: false, group: roster)
+        try await addPhoto(vault, from: friend, to: me, time: now - 60_000, outgoing: false, seconds: 5,
+                           retention: .once, group: roster)
+        try await vault.transaction { state in
+            state.build7Peers = Set(peers)
+            let texts: [(String, Int64, Bool)] = [
+                ("Who’s in for the lake this weekend?", 540, false), ("Me! I’ll bring the canoe", 480, true),
+                ("See you at the lake!", 120, false)
+            ]
+            for (text, seconds, outgoing) in texts {
+                let id = UUID(), time = now - seconds * 1000
+                if let roster, let author = roster.member(outgoing ? me : friend), let owner = roster.member(me) {
+                    let context = GroupMessageContext(groupID: roster.id, revision: roster.revision, messageID: UUID(),
+                                                      sender: author, owner: owner)
+                    state.recordGroup(.text(text), context: context, id: id, issuedAt: time, policy: .initial)
+                } else {
+                    state.record(.text(text), id: id, peer: friend, issuedAt: time, outgoing: outgoing,
+                                 policy: .initial, message: UUID())
+                }
+                if outgoing { state.history[id]?.status = .sent }
+                if outgoing, let roster {
+                    let others = roster.members.map(\.id).filter { $0 != me }
+                    state.history[id]?.progress = GroupProgress(recipients: Dictionary(uniqueKeysWithValues: others.map { ($0, .sent) }))
+                }
+            }
+            for item in state.history.values.sorted(by: { $0.issuedAt < $1.issuedAt })
+            where item.conversation == (roster.map { .group($0.id) } ?? .direct(friend)) {
+                func add(_ choices: KeyValuePairs<UUID, String>) {
+                    // In a direct chat the friend is both of the others.
+                    let one = Dictionary(choices.map { ($0.key, $0.value) }, uniquingKeysWith: { first, _ in first })
+                    state.history[item.id]?.reactions = one.mapValues { Reaction(emoji: $0, revision: 1) }
+                }
+                switch item.content {
+                case .photo(.saved, _): add([me: "❤️", other: "❤️", friend: "😮"])
+                case .text(let text) where text.hasPrefix("Who"): add([me: "👍", other: "👍", friend: "🔥"])
+                case .text(let text) where text.hasPrefix("Me!"): add([friend: "🔥", other: "🔥"])
+                default: continue
+                }
+                state.markSeen(item.id, at: Date())
+            }
+        }
+    }
+
     @MainActor private func addPhoto(_ vault: Vault, from sender: UUID, to recipient: UUID,
                                      time: Int64, outgoing: Bool, seconds: Int? = nil,
                                      retention: Retention = .saved, group: GroupAudience? = nil,
@@ -346,59 +463,98 @@ enum SyntheticScenario: String {
     // Replace only the camera and microphone. Exercise the real writer,
     // validation, player, muted export, protected storage and send queue.
     static func movie(_ files: VideoFiles, quality: VideoQuality, audio: Bool,
-                      untilLimit: Bool = false) async throws -> VideoDraft {
-        let writer = try VideoRecorder(files: files, quality: quality, audio: audio, angle: 90, front: false)
-        let options = [kCVPixelBufferIOSurfacePropertiesKey: [:] as NSDictionary] as CFDictionary
-        // One immutable pixel buffer is enough for a static scene. Emit a real
-        // sample for every frame and let the production writer decide when to stop.
-        var buffer: CVPixelBuffer?
-        let pixelFormat = untilLimit ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange : kCVPixelFormatType_32BGRA
-        guard CVPixelBufferCreate(nil, quality.width, quality.height, pixelFormat,
-                                  options, &buffer) == kCVReturnSuccess, let buffer else {
-            throw VideoCaptureError.invalid
+                      angle: CGFloat = 90) async throws -> VideoDraft {
+        let writer = try VideoRecorder(files: files, quality: quality, audio: audio, angle: angle, front: false)
+        let camera = try await GeneratedCamera(quality)
+        for index in 0..<quality.fps / 5 {
+            try await camera.wait { writer.videoReady && writer.audioReady }
+            try writer.appendVideo(camera.frame(index))
+            if audio { try writer.appendAudio(sound(at: camera.time(index), count: 48_000 / quality.fps)) }
         }
-        if untilLimit {
-            // A flat slate in the camera's native format keeps the full-minute
-            // simulator run independent of RGB conversion and scene complexity.
-            guard CVPixelBufferLockBaseAddress(buffer, []) == kCVReturnSuccess else { throw VideoCaptureError.invalid }
-            defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
-            for plane in 0..<2 {
-                guard let bytes = CVPixelBufferGetBaseAddressOfPlane(buffer, plane) else { throw VideoCaptureError.invalid }
-                let count = CVPixelBufferGetBytesPerRowOfPlane(buffer, plane) * CVPixelBufferGetHeightOfPlane(buffer, plane)
-                memset(bytes, plane == 0 ? 80 : 128, count)
+        return try await writer.finish()
+    }
+
+    /// What Camera does with a real lens. `untilLimit` passes a minute, counts down and stops.
+    /// `losingSound` goes on until the recorder notices that sound has stopped.
+    static func record(_ files: VideoFiles, plan: RecordingPlan, audio: Bool, untilLimit: Bool,
+                       losingSound: Bool = false, footage: Footage = .init(),
+                       status: @escaping @MainActor @Sendable (RecordingStatus) -> Void) async throws -> VideoDraft {
+        let limits = untilLimit ? RecordingLimits(seconds: 63) : RecordingLimits()
+        let recorder = try AutomaticRecorder(files: files, plan: plan, audio: audio, angle: footage.angle, front: false,
+                                             limits: limits) { value in Task { @MainActor in status(value) } }
+        let camera = try await GeneratedCamera(plan.source, plain: untilLimit, footage: footage)
+        for index in 0..<(untilLimit || losingSound ? .max : 6) {
+            try await camera.wait { recorder.videoReady && recorder.audioReady }
+            let full = try recorder.appendVideo(camera.frame(index))
+            if audio, !losingSound || index < 6 {
+                try recorder.appendAudio(sound(at: camera.time(index), count: 48_000 / plan.source.fps))
             }
-        } else {
-            let source = try await MainActor.run {
-                guard let image = ImageRenderer(content: Horizon().frame(width: 540, height: 960)).cgImage
-                else { throw VideoCaptureError.invalid }
-                return image
-            }
-            let image = CIImage(cgImage: source).oriented(.left)
-            let scale = CGFloat(quality.width) / image.extent.width
-            CIContext().render(image.transformed(by: CGAffineTransform(scaleX: scale, y: scale)), to: buffer)
+            if full { break }
         }
-        var format: CMVideoFormatDescription?
-        guard CMVideoFormatDescriptionCreateForImageBuffer(allocator: nil, imageBuffer: buffer,
-                                                           formatDescriptionOut: &format) == noErr, let format
-        else { throw VideoCaptureError.invalid }
-        var index = 0
-        repeat {
+        return try await recorder.finish()
+    }
+
+    /// One immutable pixel buffer is enough for a static scene. Each frame is still a real sample.
+    private struct GeneratedCamera {
+        let quality: VideoQuality
+        let image: CVPixelBuffer
+        let format: CMVideoFormatDescription
+
+        init(_ quality: VideoQuality, plain: Bool = false, footage: Footage = .init()) async throws {
+            self.quality = quality
+            let options = [kCVPixelBufferIOSurfacePropertiesKey: [:] as NSDictionary] as CFDictionary
+            var buffer: CVPixelBuffer?
+            let pixelFormat = plain ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange : kCVPixelFormatType_32BGRA
+            guard CVPixelBufferCreate(nil, quality.width, quality.height, pixelFormat,
+                                      options, &buffer) == kCVReturnSuccess, let buffer else {
+                throw VideoCaptureError.invalid
+            }
+            image = buffer
+            if plain {
+                // A flat slate in the camera's native format keeps a long
+                // simulator run independent of RGB conversion and scene complexity.
+                guard CVPixelBufferLockBaseAddress(buffer, []) == kCVReturnSuccess else { throw VideoCaptureError.invalid }
+                defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
+                for plane in 0..<2 {
+                    guard let bytes = CVPixelBufferGetBaseAddressOfPlane(buffer, plane) else { throw VideoCaptureError.invalid }
+                    let count = CVPixelBufferGetBytesPerRowOfPlane(buffer, plane) * CVPixelBufferGetHeightOfPlane(buffer, plane)
+                    memset(bytes, plane == 0 ? 80 : 128, count)
+                }
+            } else {
+                let source = try await MainActor.run {
+                    let size = footage.landscape ? CGSize(width: 960, height: 540) : CGSize(width: 540, height: 960)
+                    let scene = ZStack { if footage.light { Color.white } else { Horizon() } }
+                    guard let image = ImageRenderer(content: scene.frame(width: size.width, height: size.height)).cgImage
+                    else { throw VideoCaptureError.invalid }
+                    return image
+                }
+                let picture = CIImage(cgImage: source).oriented(footage.landscape ? .up : .left)
+                let scale = CGFloat(quality.width) / picture.extent.width
+                CIContext().render(picture.transformed(by: CGAffineTransform(scaleX: scale, y: scale)), to: buffer)
+            }
+            var format: CMVideoFormatDescription?
+            guard CMVideoFormatDescriptionCreateForImageBuffer(allocator: nil, imageBuffer: buffer,
+                                                               formatDescriptionOut: &format) == noErr, let format
+            else { throw VideoCaptureError.invalid }
+            self.format = format
+        }
+
+        func time(_ index: Int) -> CMTime { CMTime(value: Int64(index), timescale: Int32(quality.fps)) }
+
+        func frame(_ index: Int) throws -> CMSampleBuffer {
+            let timing = CMSampleTimingInfo(duration: quality.frameInterval, presentationTimeStamp: time(index),
+                                            decodeTimeStamp: .invalid)
+            return try CMSampleBuffer(imageBuffer: image, formatDescription: format, sampleTiming: timing)
+        }
+
+        func wait(until ready: () -> Bool) async throws {
             try Task.checkCancellation()
             let deadline = ContinuousClock.now + .seconds(5)
-            while !writer.videoReady || !writer.audioReady {
+            while !ready() {
                 guard ContinuousClock.now < deadline else { throw VideoCaptureError.interrupted }
                 try await Task.sleep(for: .milliseconds(1))
             }
-            let timestamp = CMTime(value: Int64(index), timescale: Int32(quality.fps))
-            let timing = CMSampleTimingInfo(duration: quality.frameInterval, presentationTimeStamp: timestamp,
-                                            decodeTimeStamp: .invalid)
-            let sample = try CMSampleBuffer(imageBuffer: buffer, formatDescription: format, sampleTiming: timing)
-            let reachedLimit = try writer.appendVideo(sample)
-            if audio { try writer.appendAudio(sound(at: timestamp, count: 48_000 / quality.fps)) }
-            if reachedLimit { break }
-            index += 1
-        } while untilLimit || index < quality.fps / 5
-        return try await writer.finish()
+        }
     }
 
     private static func sound(at start: CMTime, count: Int) throws -> CMSampleBuffer {

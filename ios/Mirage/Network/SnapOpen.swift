@@ -7,12 +7,24 @@ struct OpenTarget: Codable, Equatable, Sendable {
     let token: UUID
     let generation: UUID
     let period: UUID?
+    // Their notice arrived before this phone could tell whether it counts.
+    var opened: Bool?
 }
 
 struct PendingOpen: Codable, Equatable, Sendable {
-    let deliveryID: UUID
+    private(set) var deliveryID: UUID
     let expiresAt: Int64
     var packet: ControlPacket?
+    var retry: VideoRetry?
+
+    /// The relay had no room and stored nothing. As with an event, seal it again after the wait.
+    mutating func backOff(now: Int64) {
+        var retry = retry ?? VideoRetry()
+        retry.wait(now: now, minimum: 60_000)
+        self.retry = retry
+        deliveryID = UUID()
+        packet = nil
+    }
 }
 
 // The relay carries a normal attachment-free delivery. Only the two endpoints
@@ -49,7 +61,7 @@ extension LocalState {
               canMessage(peer, in: item.conversation) else { return nil }
         switch item.content {
         case .photo, .video: break
-        case .text, .setting: return nil
+        case .text, .setting, .savedNotice: return nil
         }
         if let group = item.group {
             guard let roster = try? roster(for: group.groupID), group.matches(roster) else { return nil }
@@ -83,6 +95,7 @@ extension LocalState {
     mutating func prepareOpen(_ id: UUID, account: Account, ready: Set<UUID>, now: Int64) throws -> Envelope? {
         let date = Date(timeIntervalSince1970: Double(now) / 1000)
         guard isCurrentAccount(account), let pending = pendingOpens?[id], pending.expiresAt > now,
+              pending.retry.map({ $0.after <= now }) != false,
               let item = history[id], item.openNotified == true, let token = item.openToken,
               let contact = openPeer(for: item, at: date),
               !awaitsFriendConfirmation(contact.card.id) else { return nil }
@@ -102,37 +115,59 @@ extension LocalState {
         return packet.delivery(to: peer, id: pending.deliveryID, expiresAt: pending.expiresAt)
     }
 
-    // Authenticated stale notices are consumed without restoring expired history.
-    // Defer when the group has not refreshed or the original upload is uncertain.
+    // Authenticated stale notices are consumed without restoring expired history. One for a
+    // saved item that is gone here still says when nobody can save it any more.
+    // One that can't be judged yet is kept on its own item, because the packet
+    // becomes unreadable if it waits on the relay through a conversation. One that can never
+    // be valid has no effect.
     mutating func acceptOpen(_ notice: SnapOpen, from peer: UUID, delivery: UUID,
-                             expiry: Int64, now: Int64, ready: Set<UUID>) throws -> Bool {
+                             expiry: Int64, now: Int64, ready: Set<UUID>) throws {
         guard notice.deliveryID == delivery, notice.sender == peer, notice.recipient == account?.card.id,
               notice.sender != notice.recipient, notice.expiresAt >= Snap.lifetimeMilliseconds,
-              ChatPacket.validWindow(issuedAt: notice.expiresAt - Snap.lifetimeMilliseconds,
-                                     expiresAt: notice.expiresAt, relayExpiry: expiry, now: now)
-        else { throw ChatPacket.Failure.invalidDescriptor }
+              try ChatPacket.checkWindow(issuedAt: notice.expiresAt - Snap.lifetimeMilliseconds,
+                                         expiresAt: notice.expiresAt, relayExpiry: expiry, now: now)
+        else { return }
         let thread = notice.groupID.map(ConversationID.group) ?? .direct(peer)
         guard let item = history.values.first(where: {
             $0.conversation == thread && $0.openTargets?[peer]?.token == notice.token
-        }), let target = item.openTargets?[peer], item.outgoing,
-           item.available(at: Date(timeIntervalSince1970: Double(now) / 1000)),
-           contacts[peer]?.suspensionGeneration == target.generation,
-           canView(item), canMessage(peer, in: thread) else { return true }
-        let status: SendStatus?
-        if let group = item.group {
-            guard let roster = try? roster(for: group.groupID), group.matches(roster),
-                  roster.member(peer)?.period == target.period else { return true }
-            guard ready.contains(group.groupID) else { return false }
-            status = item.progress?.recipients[peer]
-        } else {
-            status = item.status
+        }) else { return noteOpened(notice.token, by: peer, in: thread, now: now) }
+        settleOpen(item.id, by: peer, now: now, ready: ready)
+    }
+
+    var holdsOpens: Bool {
+        history.values.contains { $0.openTargets?.values.contains { $0.opened == true } == true }
+    }
+
+    mutating func settleOpens(now: Int64, ready: Set<UUID>) {
+        for item in history.values {
+            for (peer, target) in item.openTargets ?? [:] where target.opened == true {
+                settleOpen(item.id, by: peer, now: now, ready: ready)
+            }
         }
-        if status == .queued { return false }
+    }
+
+    private mutating func settleOpen(_ id: UUID, by peer: UUID, now: Int64, ready: Set<UUID>) {
+        guard let item = history[id] else { return }
+        let status = openStatus(of: item, by: peer, now: now, ready: ready)
         if status == .sent {
-            history[item.id]?.openedBy = (item.openedBy ?? []).union([peer])
-            history[item.id]?.openTargets?[peer] = nil
+            history[id]?.openedBy = (item.openedBy ?? []).union([peer])
+            history[id]?.openTargets?[peer] = nil
+        } else {
+            history[id]?.openTargets?[peer]?.opened = status == .queued ? true : nil
         }
-        return true
+    }
+
+    /// Nil if this person's open doesn't count. Queued while the group hasn't
+    /// refreshed or the original upload is uncertain.
+    private func openStatus(of item: ChatItem, by peer: UUID, now: Int64, ready: Set<UUID>) -> SendStatus? {
+        guard item.outgoing, let target = item.openTargets?[peer],
+              item.available(at: Date(timeIntervalSince1970: Double(now) / 1000)),
+              contacts[peer]?.suspensionGeneration == target.generation,
+              canView(item), canMessage(peer, in: item.conversation) else { return nil }
+        guard let group = item.group else { return item.status }
+        guard let roster = try? roster(for: group.groupID), group.matches(roster),
+              roster.member(peer)?.period == target.period else { return nil }
+        return ready.contains(group.groupID) ? item.progress?.recipients[peer] : .queued
     }
 }
 
@@ -153,6 +188,12 @@ extension Exchange {
                     _ = try await client.post(.send, envelope, as: Empty.self)
                 } catch Relay.Failure.status(let code) where [400, 409, 413].contains(code) {
                     // A terminal rejection cannot be retried with a new Signal message.
+                } catch Relay.Failure.status(429) {
+                    try await vault.transaction { state in
+                        guard state.isCurrentAccount(account) else { return }
+                        state.pendingOpens?[id]?.backOff(now: clock.milliseconds)
+                    }
+                    throw Relay.Failure.status(429)
                 }
                 try await vault.transaction { state in
                     guard state.isCurrentAccount(account),

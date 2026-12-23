@@ -25,9 +25,23 @@ struct ChatPacket: Codable, Sendable {
 
     // The relay caps a fast sender's deadline at 24 hours from admission.
     static func validWindow(issuedAt: Int64, expiresAt: Int64, relayExpiry: Int64, now: Int64) -> Bool {
-        now >= 0 && issuedAt >= 0 && issuedAt - 300_000 <= now && expiresAt > issuedAt
-            && expiresAt - issuedAt == Snap.lifetimeMilliseconds
-            && relayExpiry > now && relayExpiry <= expiresAt && relayExpiry >= expiresAt - 300_000
+        timesMatch(issuedAt: issuedAt, expiresAt: expiresAt, relayExpiry: relayExpiry)
+            && now >= 0 && issuedAt - 300_000 <= now && relayExpiry > now
+    }
+
+    private static func timesMatch(issuedAt: Int64, expiresAt: Int64, relayExpiry: Int64) -> Bool {
+        issuedAt >= 0 && expiresAt > issuedAt && expiresAt - issuedAt == Snap.lifetimeMilliseconds
+            && relayExpiry <= expiresAt && relayExpiry >= expiresAt - 300_000
+    }
+
+    /// For something that is discarded if it can never be valid. Returns false if its times don't match,
+    /// whatever the time is now. Throws if they do and only this phone's clock is against it. The packet
+    /// then stays on the relay, as if unopened, and is tried again on every sync until the clock is right.
+    static func checkWindow(issuedAt: Int64, expiresAt: Int64, relayExpiry: Int64, now: Int64) throws -> Bool {
+        guard timesMatch(issuedAt: issuedAt, expiresAt: expiresAt, relayExpiry: relayExpiry) else { return false }
+        guard validWindow(issuedAt: issuedAt, expiresAt: expiresAt, relayExpiry: relayExpiry, now: now)
+        else { throw Failure.invalidDescriptor }
+        return true
     }
 
     /// A valid confirmation has no history event.
@@ -74,7 +88,7 @@ extension LocalState {
         contacts[peer]?.outbox.append(Outgoing(deliveryID: id, expiresAt: chat.expiresAt, packet: packet,
                                                attachmentID: nil, isConfirmation: event == nil))
         if let event {
-            record(event.content, id: id, peer: peer, issuedAt: now, outgoing: true, policy: event.policy)
+            record(event.content, id: id, peer: peer, issuedAt: now, outgoing: true, policy: event.policy, message: id)
             statuses[id] = SendRecord(recipient: peer, issuedAt: now, status: .queued)
         }
         return id
@@ -93,11 +107,22 @@ extension LocalState {
         // A friend's request can arrive after its invitation was cancelled.
         guard !FriendControl.hasPrefix(bytes) else { return false }
         if let opened = try SnapOpen.decode(bytes) {
-            guard let relayExpiry, !confirmationsOnly,
-                  try acceptOpen(opened, from: peer, delivery: deliveryID,
-                                 expiry: relayExpiry, now: now, ready: readyGroups) else { return false }
+            guard let relayExpiry, !confirmationsOnly else { return false }
+            try acceptOpen(opened, from: peer, delivery: deliveryID, expiry: relayExpiry, now: now, ready: readyGroups)
             records = try engine.records()
-            receipts[.delivery(sender: peer, id: deliveryID)] = opened.expiresAt
+            // One that was turned away can claim any lifetime, so go by the relay's.
+            receipts[.delivery(sender: peer, id: deliveryID)] = relayExpiry
+            return true
+        }
+        if ChatEvent.hasPrefix(bytes) {
+            guard let relayExpiry, !confirmationsOnly else { return false }
+            // This build will never read one it can't decode, so that is finished with too.
+            if let event = try? ChatEvent.decode(bytes) {
+                guard try acceptEvent(event, from: peer, delivery: deliveryID,
+                                      expiry: relayExpiry, now: now, ready: readyGroups) else { return false }
+            }
+            records = try engine.records()
+            receipts[.delivery(sender: peer, id: deliveryID)] = relayExpiry // As above.
             return true
         }
         // A group-only session grants no authority to chat or verify directly.
@@ -109,7 +134,7 @@ extension LocalState {
             // Discard this engine's speculative session until a confirmation unlocks the packet.
             guard !confirmationsOnly, contact.canSend else { return false }
             record(event.content, id: UUID(), peer: peer, issuedAt: chat.issuedAt,
-                   outgoing: false, policy: event.policy)
+                   outgoing: false, policy: event.policy, message: chat.deliveryID)
         } else {
             contacts[peer]?.remoteVerified = true
         }

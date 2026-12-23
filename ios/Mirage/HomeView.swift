@@ -39,6 +39,11 @@ struct HomeView: View {
                 .background(Color.ink.opacity(0.78), in: Capsule())
                 .overlay(Capsule().stroke(.white.opacity(0.14)))
                 .padding(.horizontal, 22).padding(.vertical, 8)
+                // They keep their place, so the shutter stays under the finger.
+                .opacity(session.recordingLocked ? 0 : 1)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: session.recordingLocked)
+                .allowsHitTesting(!session.recordingLocked)
+                .accessibilityHidden(session.recordingLocked)
             }
             // Page views clip at their bounds. Only the controls belong inside
             // the pager, so the feed can extend under both the tabs and status bar.

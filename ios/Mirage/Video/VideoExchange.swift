@@ -5,19 +5,7 @@ struct VideoMetadata: Sendable {
     let quality: VideoQuality
     let durationMS: Int
     let hasAudio: Bool
-}
-
-extension Relay {
-    func videoSupport(_ peers: [UUID]) async throws -> Bool {
-        struct Query: Encodable { let version = 1; let ids: [String] }
-        struct Reply: Decodable { let supported: [String]? }
-        let ids = peers.map(\.relayID)
-        guard ids.count <= 16, Set(ids).count == ids.count else { throw Relay.Failure.invalidResponse }
-        do {
-            let reply = try await post(.videoCapability, Query(ids: ids), as: Reply.self)
-            return reply.supported == ids
-        } catch Relay.Failure.status(404) { return false }
-    }
+    var caption: SnapCaption?
 }
 
 private struct VideoAudience: Equatable, Sendable {
@@ -67,25 +55,28 @@ struct VideoPreflight: Sendable {
     fileprivate let audience: VideoAudience
     fileprivate let access: ViewingAccess
     fileprivate let vault: Vault
+    fileprivate let level: Capability
 }
 
 extension Exchange {
-    func preflightVideo(to thread: ConversationID, audience: GroupAudience?) async throws -> VideoPreflight {
+    func preflightVideo(to thread: ConversationID, audience: GroupAudience?,
+                        needs level: Capability) async throws -> VideoPreflight {
         let review = try await vault.inspect { state, vault in
             let recipients = try VideoAudience(in: state, thread: thread, expected: audience)
             return VideoPreflight(account: try state.enrolled(), thread: thread, audience: recipients,
-                                  access: vault.viewingAccess(for: thread), vault: vault)
+                                  access: vault.viewingAccess(for: thread), vault: vault, level: level)
         }
-        let supported = try await relay.authenticated(review.account).videoSupport(review.audience.peers.map(\.id))
+        let supported = try await relay.authenticated(review.account).videoSupport(review.audience.peers.map(\.id), needs: level)
         try await vault.inspect { state, _ in try state.requireCurrentAccount(review.account) }
         guard review.access.isValid else { throw Pairing.Failure.identityChanged }
         guard supported else { throw VideoTransfer.Failure.unsupported }
         return review
     }
 
-    func supportsVideo(to thread: ConversationID, audience: GroupAudience? = nil) async throws -> Bool {
+    func supportsVideo(to thread: ConversationID, audience: GroupAudience? = nil,
+                       needs level: Capability) async throws -> Bool {
         do {
-            _ = try await preflightVideo(to: thread, audience: audience)
+            _ = try await preflightVideo(to: thread, audience: audience, needs: level)
             return true
         } catch VideoTransfer.Failure.unsupported { return false }
     }
@@ -95,7 +86,7 @@ extension Exchange {
                    retention: Retention, expectedPolicy: ChatPolicy?, audience: GroupAudience?) async throws -> UUID {
         let review: VideoPreflight
         do {
-            review = try await preflightVideo(to: thread, audience: audience)
+            review = try await preflightVideo(to: thread, audience: audience, needs: draft.capability)
         } catch {
             try? FileManager.default.removeItem(at: vault.videoFiles.staging.appending(path: video.assetID.uuidString))
             throw error
@@ -104,13 +95,14 @@ extension Exchange {
                                    retention: retention, expectedPolicy: expectedPolicy)
     }
 
-    /// Publication is local. Reservation and admission recheck relay-side capabilities.
+    /// Publication is local. The upload checks the recipients' capabilities again before reserving.
     func sendVideo(_ video: SealedVideo, draft: VideoMetadata, reviewed review: VideoPreflight,
                    playback: VideoPlayback, retention: Retention, expectedPolicy: ChatPolicy?) async throws -> UUID {
         try await vault.transaction(publishingVideo: video) { state in
             try Task.checkCancellation()
             try state.requireCurrentAccount(review.account)
             guard review.vault === vault, review.access.isValid else { throw Pairing.Failure.identityChanged }
+            guard review.level.rawValue >= draft.capability.rawValue else { throw VideoTransfer.Failure.unsupported }
             let current = try VideoAudience(in: state, thread: review.thread, expected: review.audience.group)
             if retention == .saved, current.policy != expectedPolicy { throw Failure.policyChanged }
             guard current == review.audience else { throw Pairing.Failure.identityChanged }
@@ -150,21 +142,18 @@ extension LocalState {
                                              context: context, messageID: message, deliveryID: UUID(), issuedAt: now,
                                              expiresAt: expiry, quality: draft.quality, hasAudio: draft.hasAudio,
                                              durationMS: draft.durationMS, retention: retention, playback: playback,
-                                             policy: policy, openToken: token)
+                                             policy: policy, openToken: token, caption: draft.caption)
             try descriptor.validate(sender: me, recipient: peer, context: context, now: now)
-            let packet = try engine.seal(JSONEncoder().encode(descriptor), to: peer.id)
-            guard (1...65_536).contains(packet.bytes.count) else { throw Relay.Failure.status(413) }
-            let copy = VideoSend.Copy(peer: peer, deliveryID: descriptor.deliveryID, packet: ControlPacket(packet))
+            // Find out now if it can't be sealed. The real packet is sealed after the upload,
+            // so this one is dropped and the session stays as it was.
+            _ = try descriptor.sealed(by: engine)
             if let context {
-                let envelope = copy.envelope(video.manifest, expiry: expiry)
-                entries.append(GroupEntry(recipient: GroupParticipant(context.owner), deliveryID: copy.deliveryID,
-                                          digest: try envelope.digest(sender: me.id)))
+                entries.append(GroupEntry(recipient: GroupParticipant(context.owner), deliveryID: descriptor.deliveryID))
             }
             // One authorized copy for the author. The history context below owns its viewing grant.
             if retention == .saved, copies.isEmpty { videos[id] = descriptor }
-            copies.append(copy)
+            copies.append(VideoSend.Copy(peer: peer, deliveryID: descriptor.deliveryID, descriptor: descriptor))
         }
-        records = try engine.records()
         let progress = GroupProgress(recipients: Dictionary(uniqueKeysWithValues: review.peers.map { ($0.id, .queued) }))
         let content = ChatItem.Content.video(retention: retention, playback: playback, durationMS: draft.durationMS)
         let temporary = retention == .saved ? nil : Date(timeIntervalSince1970: Double(expiry) / 1000)
@@ -178,19 +167,22 @@ extension LocalState {
         } else {
             batch = nil
             let peer = review.peers[0].id
-            record(content, id: id, peer: peer, issuedAt: now, outgoing: true, policy: policy, temporaryExpiry: temporary)
+            record(content, id: id, peer: peer, issuedAt: now, outgoing: true, policy: policy, temporaryExpiry: temporary,
+                   message: message)
             statuses[message] = SendRecord(recipient: peer, issuedAt: now, status: .queued,
                                            assetID: retention == .saved ? id : nil)
         }
         history[id]?.openTargets = targets
         videoOutbox[id] = VideoSend(sender: me, messageID: message, expiresAt: expiry, batch: batch, copies: copies,
-                                    generations: review.generations, policy: policy, deadline: expiry, progress: progress)
+                                    generations: review.generations, policy: policy, needs: draft.capability,
+                                    deadline: expiry, progress: progress)
         return message
     }
 
     mutating func removeVideo(assetID: UUID) {
         videos[assetID] = nil
-        if history[assetID]?.temporaryExpiry == nil {
+        if let item = history[assetID], item.temporaryExpiry == nil {
+            rememberSent(item, now: Int64(Date().timeIntervalSince1970 * 1000))
             history[assetID] = nil
             pendingOpens?[assetID] = nil
         }
@@ -211,10 +203,13 @@ struct VideoReceive: Codable, Sendable {
     let owner: Card
     let deliveryID: UUID
     let envelope: Envelope
+    // What the packet said. Missing only until it's opened, including on downloads begun by Build 6.
+    var descriptor: VideoDescriptor?
     var retry = VideoRetry()
 
     var receipt: Receipt { .delivery(sender: sender.id, id: deliveryID) }
     var packet: Packet { Packet(kind: envelope.kind, bytes: envelope.packet) }
+    var groupID: UUID? { envelope.group?.groupID }
 
     func authorized(in state: LocalState, account: Account, now: Int64, ready: Set<UUID>) throws -> Bool {
         try state.requireCurrentAccount(account)
@@ -228,9 +223,43 @@ struct VideoReceive: Codable, Sendable {
         }
         return state.canTransferVideo(to: sender.id)
     }
+
+    /// Everything about an authorized video except its parts. Checked when its packet
+    /// is opened, and again before it appears. Return the receipt of its logical message.
+    func validate(_ descriptor: VideoDescriptor, manifest: VideoManifest, in state: LocalState, now: Int64) throws -> Receipt {
+        let context: GroupMessageContext?
+        let message: Receipt
+        if let receipt = envelope.group {
+            guard let group = state.groups[receipt.groupID],
+                  let grant = try group.authorize(envelope, receipt: receipt, me: owner,
+                                                  contact: state.contacts[sender.id], now: now),
+                  descriptor.expiresAt == receipt.expiresAt,
+                  descriptor.policy.map(PolicyStamp.init) == receipt.expectedPolicy
+            else { throw Relay.Failure.invalidResponse }
+            if let policy = descriptor.policy, PolicyStamp(policy) == PolicyStamp(group.roster.policy),
+               policy != group.roster.policy { throw ChatPacket.Failure.invalidPolicy }
+            context = grant
+            message = .group(id: receipt.groupID, sender: receipt.sender, message: receipt.messageID)
+        } else {
+            context = nil
+            message = .message(sender: sender.id, id: descriptor.messageID)
+        }
+        try descriptor.validate(sender: sender, recipient: owner, context: context, now: now)
+        guard descriptor.deliveryID == deliveryID, descriptor.manifest == manifest,
+              ChatPacket.validWindow(issuedAt: descriptor.issuedAt, expiresAt: descriptor.expiresAt,
+                                     relayExpiry: envelope.expiresAt, now: now)
+        else { throw VideoDescriptor.Failure.invalidDescriptor }
+        return message
+    }
 }
 
 extension LocalState {
+    /// An active group's membership can't be judged from a roster that failed to refresh.
+    func canJudge(_ group: UUID?, ready: Set<UUID>) -> Bool {
+        guard let group, groups[group]?.active == true else { return true }
+        return ready.contains(group)
+    }
+
     /// Return true to try again after later confirmation or group timer controls.
     mutating func queueDownload(_ envelope: Envelope, from peer: UUID, deliveryID: UUID, owner: Card,
                                 manifest: VideoManifest, now: Int64, ready: Set<UUID>) throws -> Bool {
@@ -259,60 +288,84 @@ extension LocalState {
         return false
     }
 
+    /// Drop every download this phone may no longer have. Open each packet that is still sealed
+    /// once, before a conversation outruns the keys it needs. Its parts may take hours, so the
+    /// session is committed now and the descriptor stays out of sight until then.
+    /// An invalid packet changes no session. It's rejected, and the first error returned.
+    mutating func prepareDownloads(account: Account, now: Int64, ready: Set<UUID>) throws -> Error? {
+        try requireCurrentAccount(account)
+        var failure: Error?
+        for (id, item) in videoInbox where canJudge(item.groupID, ready: ready) {
+            do {
+                guard try item.authorized(in: self, account: account, now: now, ready: ready),
+                      let manifest = videoDownloads[id] else { revokeDownload(id); continue }
+                guard item.descriptor == nil else { continue }
+                let engine = SignalEngine(id: account.card.id, records: records,
+                                          pins: [item.sender.id: item.sender.identityKey])
+                let descriptor = try JSONDecoder().decode(VideoDescriptor.self,
+                                                          from: engine.open(item.packet, from: item.sender.id))
+                _ = try item.validate(descriptor, manifest: manifest, in: self, now: now)
+                records = try engine.records()
+                videoInbox[id]?.descriptor = descriptor
+            } catch {
+                try rejectDownload(id, now: now, invalidEnvelope: true)
+                failure = failure ?? error
+            }
+        }
+        return failure
+    }
+
     mutating func discardDownload(_ id: UUID) {
         videoInbox[id] = nil
         videoDownloads[id] = nil
     }
 
+    /// This phone may no longer have the video. An opened packet can't be read
+    /// again, so don't fetch it while the relay still lists it.
+    mutating func revokeDownload(_ id: UUID) {
+        guard let item = videoInbox[id] else { return }
+        if item.descriptor != nil {
+            var rejection = videoRejections[item.receipt] ?? RejectedVideo(deadline: item.envelope.expiresAt)
+            rejection.retry.after = rejection.deadline
+            videoRejections[item.receipt] = rejection
+        }
+        discardDownload(id)
+    }
+
     mutating func rejectDownload(_ id: UUID, now: Int64, permanent: Bool = false,
                                  invalidEnvelope: Bool = false) throws {
-        guard let item = videoInbox[id] else { return }
-        let key = item.receipt
+        guard var item = videoInbox[id] else { return }
+        let key = item.receipt, opened = item.descriptor != nil
         var rejection = videoRejections[key] ?? RejectedVideo(deadline: item.envelope.expiresAt)
-        if permanent {
+        // A corrected envelope can only help a packet that was never opened.
+        if permanent || (opened && invalidEnvelope) {
             rejection.retry.after = rejection.deadline
         } else {
             rejection.retry.wait(now: now, minimum: 60_000)
             rejection.digest = invalidEnvelope ? try item.envelope.digest(sender: item.sender.id) : nil
         }
         videoRejections[key] = rejection
+        let manifest = videoDownloads[id]
         discardDownload(id)
+        guard opened, !permanent, !invalidEnvelope else { return }
+        // Only the parts were bad. A new local ID deletes them and keeps the descriptor.
+        // The rejection keeps count, so each full attempt waits longer.
+        item.retry = rejection.retry
+        let next = UUID()
+        videoDownloads[next] = manifest
+        videoInbox[next] = item
     }
 
-    /// No network boundary inside this transaction. Any failed check, including
-    /// authentication of the last staged part, discards the speculative ratchet.
-    mutating func openVideo(_ id: UUID, account: Account, now: Int64, ready: Set<UUID>) throws -> (VideoDescriptor, Receipt) {
-        guard let incoming = videoInbox[id], try incoming.authorized(in: self, account: account, now: now, ready: ready),
-              let manifest = videoDownloads[id] else { throw Pairing.Failure.notReady }
-        let peer = incoming.sender.id, me = incoming.owner
-        let engine = SignalEngine(id: me.id, records: records, pins: [peer: incoming.sender.identityKey])
-        let clear = try engine.open(incoming.packet, from: peer)
-        let descriptor = try JSONDecoder().decode(VideoDescriptor.self, from: clear)
-        let context: GroupMessageContext?
-        let message: Receipt
-        if let receipt = incoming.envelope.group {
-            guard let group = groups[receipt.groupID],
-                  let grant = try group.authorize(incoming.envelope, receipt: receipt, me: me,
-                                                  contact: contacts[peer], now: now),
-                  descriptor.expiresAt == receipt.expiresAt,
-                  descriptor.policy.map(PolicyStamp.init) == receipt.expectedPolicy
-            else { throw Relay.Failure.invalidResponse }
-            if let policy = descriptor.policy, PolicyStamp(policy) == PolicyStamp(group.roster.policy),
-               policy != group.roster.policy { throw ChatPacket.Failure.invalidPolicy }
-            context = grant
-            message = .group(id: receipt.groupID, sender: receipt.sender, message: receipt.messageID)
-        } else {
-            context = nil
-            message = .message(sender: peer, id: descriptor.messageID)
-        }
-        try descriptor.validate(sender: incoming.sender, recipient: me, context: context, now: now)
-        guard descriptor.deliveryID == incoming.deliveryID, descriptor.manifest == manifest,
-              ChatPacket.validWindow(issuedAt: descriptor.issuedAt, expiresAt: descriptor.expiresAt,
-                                     relayExpiry: incoming.envelope.expiresAt, now: now)
-        else { throw VideoDescriptor.Failure.invalidDescriptor }
-        records = try engine.records()
-        receipts[incoming.receipt] = descriptor.expiresAt
-        videoRejections[incoming.receipt] = nil
+    /// No network boundary inside this transaction. Trust, membership, expiry and the
+    /// account may all have changed during the download, so check them again.
+    mutating func finishDownload(_ id: UUID, account: Account, now: Int64,
+                                 ready: Set<UUID>) throws -> (VideoDescriptor, Receipt) {
+        guard let item = videoInbox[id], try item.authorized(in: self, account: account, now: now, ready: ready),
+              let manifest = videoDownloads[id], let descriptor = item.descriptor else { throw Pairing.Failure.notReady }
+        let message = try item.validate(descriptor, manifest: manifest, in: self, now: now)
+        // Only this receipt lets the relay's copy be acknowledged, which deletes its parts.
+        receipts[item.receipt] = descriptor.expiresAt
+        videoRejections[item.receipt] = nil
         return (descriptor, message)
     }
 
@@ -325,7 +378,7 @@ extension LocalState {
                         verifiedSender: contacts[descriptor.sender.id], temporaryExpiry: expiry)
         } else {
             record(content, id: id, peer: descriptor.sender.id, issuedAt: descriptor.issuedAt,
-                   outgoing: false, policy: descriptor.policy, temporaryExpiry: expiry)
+                   outgoing: false, policy: descriptor.policy, temporaryExpiry: expiry, message: descriptor.messageID)
         }
         videos[id] = descriptor
         if let token = descriptor.openToken { rememberOpenToken(token, for: id, from: descriptor.sender.id) }
@@ -338,17 +391,18 @@ extension Vault {
     func acceptDownload(_ id: UUID, account: Account, clock: SyncTime, ready: Set<UUID>) throws {
         do {
             try transaction(promotingDownload: id) { state in
-                let (descriptor, message) = try state.openVideo(id, account: account, now: clock.milliseconds, ready: ready)
+                let (descriptor, message) = try state.finishDownload(id, account: account, now: clock.milliseconds, ready: ready)
                 guard state.receipts[message] == nil else { throw VideoTransfer.Failure.duplicate }
                 guard let deadline = state.videoInbox[id]?.envelope.expiresAt else { throw Pairing.Failure.notReady }
                 state.acceptVideo(descriptor, message: message, id: id, deadline: deadline)
+                state.settleEvents(now: clock.milliseconds, ready: ready)
                 return ((), SealedVideo(manifest: descriptor.manifest, key: descriptor.key, assetID: id))
             }
         } catch VideoTransfer.Failure.duplicate {
             // A fresh Signal seal of a spent logical message advances only its
-            // session and receipts. It must never restore a view or asset.
+            // receipts. It must never restore a view or asset.
             try transaction { state in
-                let (descriptor, message) = try state.openVideo(id, account: account, now: clock.milliseconds, ready: ready)
+                let (descriptor, message) = try state.finishDownload(id, account: account, now: clock.milliseconds, ready: ready)
                 guard let spent = state.receipts[message] else { throw Relay.Failure.invalidResponse }
                 let video = SealedVideo(manifest: descriptor.manifest, key: descriptor.key, assetID: id)
                 try VideoParts.authenticate(video, in: videoFiles.staging)

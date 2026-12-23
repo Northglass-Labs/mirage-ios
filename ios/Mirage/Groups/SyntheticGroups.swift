@@ -33,10 +33,12 @@ actor SyntheticGroups {
         let body = request.httpBody ?? Data()
         switch request.url?.lastPathComponent {
         case "video-capability":
-            struct Query: Decodable { let ids: [String] }
+            struct Query: Decodable { let version: Int; let ids: [String] }
             let query = try decoder.decode(Query.self, from: body)
-            if !query.ids.isEmpty { videoChecks += 1 }
-            let missing = scenario == .videoLegacy || (scenario == .videoSupportChanged && videoChecks == 2)
+            // A sync asks only about version 2. Count the checks for a short clip.
+            if query.version == 1, !query.ids.isEmpty { videoChecks += 1 }
+            let missing = scenario == .videoLegacy || (scenario == .videoBuild6 && query.version > 1) ||
+                (scenario == .videoSupportChanged && videoChecks == 2)
             return (200, try encoder.encode(["supported": missing ? [] : query.ids]))
         case "video-reserve":
             struct Request: Decodable { let manifest: VideoManifest; let batch: GroupBatch?; let expiresAt: Int64? }

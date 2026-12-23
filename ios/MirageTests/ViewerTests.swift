@@ -499,23 +499,22 @@ final class ViewerTests: XCTestCase {
         XCTAssertNil(viewer.image)
     }
 
-    func testReplacingReplayRequiresConsentBeforeConsumption() async throws {
+    func testEveryReplayIsHeldAndWorksOnce() async throws {
         let vault = try Vault(namespace: namespace)
         let viewer = viewer(vault)
         let first = try await seed(vault, .replay)
         let second = try await seed(vault, .replay)
-        _ = try await viewer.open(first, now: wall)
-        viewer.dismiss()
-        do {
-            _ = try await viewer.open(second, now: wall)
-            XCTFail("Replaced an unused replay")
-        } catch Viewer.Failure.unavailable {}
-        XCTAssertEqual(viewer.replayID, first)
-        let remains = try await vault.transaction { $0.inbox.map(\.id) }
-        XCTAssertEqual(remains, [second])
-        _ = try await viewer.open(second, now: wall, replacing: first)
-        viewer.dismiss()
-        XCTAssertEqual(viewer.replayID, second)
+        for id in [first, second] {
+            _ = try await viewer.open(id, now: wall)
+            viewer.dismiss()
+        }
+        XCTAssertEqual(viewer.replayIDs, [first, second])
+        for (id, others) in [(first, [second]), (second, [])] {
+            _ = try viewer.replay(id)
+            viewer.dismiss()
+            XCTAssertEqual(viewer.replayIDs, Set(others))
+            XCTAssertThrowsError(try viewer.replay(id))
+        }
     }
 
     func testSpentPhotoIsUnavailableAfterReopeningVault() async throws {

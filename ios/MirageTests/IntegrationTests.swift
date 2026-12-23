@@ -1,6 +1,8 @@
 import AVFoundation
 import CryptoKit
+import ImageIO
 import UIKit
+import UniformTypeIdentifiers
 import XCTest
 @testable import Mirage
 
@@ -16,8 +18,17 @@ final class IntegrationTests: XCTestCase {
         let pairing: Pairing
         let exchange: Exchange
 
-        init(_ id: UUID, _ endpoint: URL) throws {
-            let relay = try Relay(base: endpoint)
+        /// `losing` drops the relay's answer to that request, after the relay has acted on it.
+        init(_ id: UUID, _ endpoint: URL, losing route: Route? = nil) throws {
+            let relay = try route.map { route in
+                try Relay(base: endpoint) { request in
+                    let session = URLSession(configuration: .ephemeral)
+                    defer { session.finishTasksAndInvalidate() }
+                    let (data, response) = try await session.data(for: request)
+                    guard request.url?.lastPathComponent != route.rawValue else { throw URLError(.timedOut) }
+                    return (try XCTUnwrap(response as? HTTPURLResponse).statusCode, data)
+                }
+            } ?? Relay(base: endpoint)
             vault = try Vault(namespace: id)
             pairing = Pairing(vault: vault, relay: relay)
             exchange = Exchange(vault: vault, relay: relay)
@@ -58,6 +69,22 @@ final class IntegrationTests: XCTestCase {
             }
         }
 
+        /// This phone's own copy of an item, by the message ID that everyone who has it shares.
+        func item(_ message: UUID) async throws -> ChatItem {
+            let items = try await state().history.values.filter { !$0.isNotice && $0.reference?.message == message }
+            XCTAssertEqual(items.count, 1)
+            return try XCTUnwrap(items.first)
+        }
+
+        /// React as the person would, and return the deliveries now waiting to tell everyone else.
+        func react(_ emoji: String?, to message: UUID) async throws -> [UUID] {
+            let id = try await item(message).id, now = Int64(Date().timeIntervalSince1970 * 1000)
+            return try await vault.transaction { state in
+                try state.react(emoji, to: id, now: now)
+                return (state.pendingEvents ?? [:]).values.map(\.deliveryID)
+            }
+        }
+
         func onlyPhoto() async throws -> UUID {
             let ids = try await vault.transaction { $0.inbox.map(\.id) }
             XCTAssertEqual(ids.count, 1)
@@ -70,6 +97,8 @@ final class IntegrationTests: XCTestCase {
     private var evidence: [Data] = []
     private var sensitive: [Data] = []
     private var photos: [SealedPhoto] = []
+    // Long enough that ciphertext can't contain them by chance.
+    private let directEmoji = "🧑🏽‍🚀", groupEmoji = "👩🏾‍🌾"
 
     private var namespaces: [UUID] { [aliceNamespace, bobNamespace, caseyNamespace, drewNamespace] }
 
@@ -96,12 +125,21 @@ final class IntegrationTests: XCTestCase {
         }
         try await checkDirectRoundTrip(fixture)
         try await checkGroupRoundTrip(fixture)
+        try await checkSavedMedia(fixture)
         try await exerciseFriendLink(fixture)
         for name in ["worker.log", "debug.log", "xcode.log"] {
             let log = try Data(contentsOf: root.appending(path: name))
             XCTAssertFalse(log.isEmpty)
             evidence.append(log)
         }
+        // The relay's own database and bucket files, which can also hold what it has deleted.
+        let stored = try storedFiles(root.appending(path: "state"))
+        let author = try await Client(aliceNamespace, endpoint).state().enrolled().card.id
+        XCTAssertTrue(stored.contains { $0.range(of: Data(author.relayID.utf8)) != nil }, "Expected the relay's own records")
+        evidence += stored
+        for emoji in [directEmoji, groupEmoji] { hide(emoji) }
+        // What a phone shows about a save, and the names inside the encrypted event.
+        for text in ["saved your photo", "Saved your photo", "mirage-chat-event-v1", "savedConfirmed"] { hide(text) }
         for id in namespaces {
             let device = try XCTUnwrap(DeviceKey(account: id.uuidString).load())
             sensitive.append(device.withUnsafeBytes { Data($0) })
@@ -110,7 +148,14 @@ final class IntegrationTests: XCTestCase {
             let box = try AES.GCM.SealedBox(combined: photo.ciphertext)
             sensitive += [photo.key, try AES.GCM.open(box, using: SymmetricKey(data: photo.key))]
         }
-        let sensitiveMatches = sensitive.filter { value in
+        // The same scan does find what the relay has to know.
+        XCTAssertEqual(exposed([Data(author.relayID.utf8)]).count, 1)
+        XCTAssertTrue(exposed(sensitive).isEmpty)
+    }
+
+    /// Which of these appear in what the relay kept or any log, as they are or in base64.
+    private func exposed(_ values: [Data]) -> [Data] {
+        values.filter { value in
             let encoded = value.base64EncodedString()
             let escaped = encoded.replacingOccurrences(of: "/", with: "\\/")
             let urlSafe = encoded.replacingOccurrences(of: "+", with: "-")
@@ -118,7 +163,19 @@ final class IntegrationTests: XCTestCase {
             let patterns = [value, Data(encoded.utf8), Data(escaped.utf8), Data(urlSafe.utf8)]
             return evidence.contains { data in patterns.contains { data.range(of: $0) != nil } }
         }
-        XCTAssertTrue(sensitiveMatches.isEmpty)
+    }
+
+    /// The scan must not find this text, as it is or as JSON may write it.
+    private func hide(_ text: String) {
+        let escaped = text.utf16.map { $0 < 128 ? String(UnicodeScalar(UInt8($0))) : String(format: "\\u%04x", $0) }.joined()
+        sensitive += Set([text, escaped]).map { Data($0.utf8) }
+    }
+
+    private func storedFiles(_ folder: URL) throws -> [Data] {
+        let files = try XCTUnwrap(FileManager.default.enumerator(at: folder, includingPropertiesForKeys: [.isRegularFileKey]))
+        return try files.compactMap { $0 as? URL }
+            .filter { try $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true }
+            .map { try Data(contentsOf: $0) }
     }
 
     private struct Listing: Decodable {
@@ -529,6 +586,8 @@ final class IntegrationTests: XCTestCase {
         }
         try await exerciseVideoExchange(endpoint, bob: &bob, alice: alice, drew: drew, casey: casey, roster: revised)
 
+        try await checkGroupReaction(endpoint, to: freshMessage, by: drew, others: [alice, bob], excluding: casey)
+
         // After Drew leaves, ordinary group content also has a single recipient.
         try await drew.groups.leave(id, expected: revised)
         try await bob.sync()
@@ -549,10 +608,229 @@ final class IntegrationTests: XCTestCase {
         photos += [shared, stale]
     }
 
+    /// Each other member gets their own encrypted copy, and someone who was removed gets nothing.
+    private func checkGroupReaction(_ endpoint: URL, to message: UUID, by reactor: Client, others: [Client],
+                                    excluding former: Client) async throws {
+        let person = try await reactor.state().enrolled().card.id
+        let deliveries = try await reactor.react(groupEmoji, to: message)
+        XCTAssertEqual(deliveries.count, others.count)
+        try await reactor.sync()
+        evidence += try await inspect(endpoint, packets: deliveries)
+        try await former.sync()
+        evidence += try await inspect(endpoint, packets: deliveries)
+        for phone in others {
+            try await phone.sync()
+            let item = try await phone.item(message)
+            XCTAssertTrue(item.reaction(of: person) == groupEmoji)
+        }
+        evidence += try await inspect(endpoint)
+        let sent = try await reactor.state(), excluded = try await former.state()
+        XCTAssertEqual(sent.pendingEvents?.isEmpty, true)
+        XCTAssertFalse(excluded.history.values.contains(where: \.hasReactions))
+    }
+
+    /// Two friends who already know that both have Build 7.
+    private func checkSavedMedia(_ fixture: Fixture) async throws {
+        let endpoint = fixture.endpoint
+        let alice = try Client(aliceNamespace, endpoint), bob = try Client(bobNamespace, endpoint)
+        let a = try await alice.state().enrolled().card.id, b = try await bob.state().enrolled().card.id
+        for (phone, peer) in [(alice, b), (bob, a)] {
+            let state = try await phone.state()
+            XCTAssertEqual(state.build7Peers?.contains(peer), true)
+        }
+        let timer = try await alice.exchange.setDuration(.oneHour, for: b)
+        try await alice.sync()
+        evidence += try await inspect(endpoint, packets: [timer])
+        try await bob.sync()
+        let policy = try await bob.state().policy(for: a)
+        XCTAssertEqual(policy.duration, .oneHour)
+
+        let photo = try await libraryPhoto(in: alice.vault)
+        let message = try await alice.exchange.send(photo, to: b, seconds: nil, retention: .saved, expectedPolicy: policy)
+        try await alice.sync()
+        evidence += try await inspect(endpoint, photos: [message: photo])
+        try await bob.sync()
+        let received = try await bob.item(message)
+        let viewer = Viewer(vault: bob.vault)
+        let image = try await viewer.open(received.id, now: Date())
+        XCTAssertEqual(CGSize(width: image.width, height: image.height), CGSize(width: 200, height: 300))
+        viewer.setActive(false)
+
+        try await checkReaction(endpoint, to: message, by: bob, seenBy: alice)
+        try await checkSaveNotice(endpoint, of: message, by: bob, author: alice)
+        try await checkLongVideo(endpoint, from: alice, to: bob, policy: policy)
+        evidence += try await inspect(endpoint)
+        photos.append(photo)
+    }
+
+    /// A HEIC as a camera stores it: on its side, with a place, a time and the camera's name.
+    private func libraryPhoto(in vault: Vault) async throws -> SealedPhoto {
+        let camera = "Camera \(UUID())", taken = "2026:01:02 03:04:05"
+        let size = CGSize(width: 300, height: 200), format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let image = UIGraphicsImageRenderer(size: size, format: format).image {
+            UIColor.green.setFill()
+            $0.fill(CGRect(origin: .zero, size: size))
+        }
+        let original = URL.temporaryDirectory.appending(path: UUID().uuidString + ".heic")
+        defer { try? FileManager.default.removeItem(at: original) }
+        let output = try XCTUnwrap(CGImageDestinationCreateWithURL(original as CFURL, UTType.heic.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(output, try XCTUnwrap(image.cgImage), [
+            kCGImagePropertyOrientation: 6,
+            kCGImagePropertyGPSDictionary: [kCGImagePropertyGPSLatitude: 1, kCGImagePropertyGPSLatitudeRef: "N"],
+            kCGImagePropertyTIFFDictionary: [kCGImagePropertyTIFFModel: camera],
+            kCGImagePropertyExifDictionary: [kCGImagePropertyExifDateTimeOriginal: taken]
+        ] as CFDictionary)
+        XCTAssertTrue(CGImageDestinationFinalize(output))
+        let details = [camera, taken].map { Data($0.utf8) }
+        let bytes = try Data(contentsOf: original)
+        XCTAssertTrue(details.allSatisfy { bytes.range(of: $0) != nil })
+        let picked = try LibraryFile(copying: original, to: vault.videoFiles.scratch)
+        let photo = try await LibraryImporter().photo(from: picked).0
+        let sent = try AES.GCM.open(AES.GCM.SealedBox(combined: photo.ciphertext), using: SymmetricKey(data: photo.key))
+        XCTAssertTrue(details.allSatisfy { sent.range(of: $0) == nil })
+        sensitive += details
+        return photo
+    }
+
+    private func checkReaction(_ endpoint: URL, to message: UUID, by reactor: Client, seenBy author: Client) async throws {
+        let person = try await reactor.state().enrolled().card.id
+        for choice in [directEmoji, nil] {
+            let deliveries = try await reactor.react(choice, to: message)
+            XCTAssertEqual(deliveries.count, 1)
+            try await reactor.sync()
+            evidence += try await inspect(endpoint, packets: deliveries)
+            try await author.sync()
+            evidence += try await inspect(endpoint)
+            let item = try await author.item(message)
+            XCTAssertTrue(item.reaction(of: person) == choice)
+            // Nil could also mean that nothing arrived.
+            XCTAssertEqual(item.reactions?[person]?.revision, choice == nil ? 2 : 1)
+        }
+    }
+
+    /// The sender's own copy runs out before the other person saves theirs.
+    private func checkSaveNotice(_ endpoint: URL, of message: UUID, by saver: Client, author: Client) async throws {
+        let a = try await author.state().enrolled().card.id, b = try await saver.state().enrolled().card.id
+        let own = try await author.item(message), copy = try await saver.item(message)
+        let viewer = Viewer(vault: author.vault, wall: { Date() + 3601 }, monotonic: { .now })
+        try await viewer.sweep()
+        viewer.setActive(false)
+        let before = try await author.state()
+        XCTAssertTrue(before.history[own.id] == nil && !before.attachmentIDs.contains(own.id))
+        XCTAssertFalse(before.inbox.contains { $0.snap.messageID == message })
+
+        // Nothing leaves this phone before Photos has the picture.
+        func now() -> Int64 { Int64(Date().timeIntervalSince1970 * 1000) }
+        let started = now()
+        let prepared = try await saver.vault.transaction { try $0.prepareSaveNotice(for: copy.id, now: started) }
+        let notice = try XCTUnwrap(prepared), key = SaveNotice.key(notice)
+        try await saver.sync()
+        evidence += try await inspect(endpoint)
+        let finished = now()
+        try await saver.vault.transaction { $0.finishSave(notice, succeeded: true, now: finished) }
+        try await saver.sync()
+        let waiting = try await saver.state()
+        let sent = try XCTUnwrap(waiting.pendingEvents?[key])
+        XCTAssertEqual(sent.delivered, true)
+        evidence += try await inspect(endpoint, packets: [sent.deliveryID])
+
+        try await author.sync()
+        let told = try await author.state()
+        let rows = told.history.values.filter(\.isNotice).filter { $0.content != .setting }
+        XCTAssertEqual(rows.count, 1)
+        let row = try XCTUnwrap(rows.first)
+        XCTAssertTrue(row.content == .savedNotice(.photo) && row.conversation == .direct(b) && row.author == b)
+        XCTAssertTrue(row.isUnread)
+        XCTAssertNil(told.history[own.id])
+
+        // The answer ends the saver's daily reminders.
+        let account = try waiting.enrolled()
+        let list = try await saver.pairing.relay.authenticated(account).post(.list, Empty(), as: Listing.self)
+        XCTAssertEqual(list.entries.count, 1)
+        let answer = try XCTUnwrap(list.entries.first)
+        XCTAssertTrue(answer.sender == a && !answer.hasAttachment)
+        evidence += try await inspect(endpoint, packets: [answer.deliveryID])
+        try await saver.sync()
+        let done = try await saver.state()
+        XCTAssertTrue(done.pendingEvents?[key] == nil && done.history[copy.id]?.saveNotice == notice)
+        evidence += try await inspect(endpoint)
+        sensitive += [notice.uuidString, notice.relayID].map { Data($0.utf8) }
+    }
+
+    /// More parts than Build 6 accepts, sent while the two friends keep talking. A packet sealed before the
+    /// upload couldn't be opened after this many replies.
+    private func checkLongVideo(_ endpoint: URL, from sender: Client, to recipient: Client, policy: ChatPolicy) async throws {
+        let a = try await sender.state().enrolled().card.id, b = try await recipient.state().enrolled().card.id
+        let text = "Caption 🌘 \(UUID())"
+        hide(text)
+        let caption = try XCTUnwrap(SnapCaption(text: text, y: 0.7))
+        let (clip, metadata, marker) = try await video(sender.vault.videoFiles, quality: .hd30, parts: 65, caption: caption)
+        let parts = clip.manifest.parts
+        _ = try await sender.exchange.sendVideo(clip, draft: metadata, to: .direct(b), playback: .loop, retention: .saved,
+                                                expectedPolicy: policy, audience: nil)
+        func queued() async throws -> VideoSend? { try await sender.state().videoOutbox[clip.assetID] }
+        try await sender.sync()
+        let started = try await queued()
+        let send = try XCTUnwrap(started)
+        XCTAssertEqual(send.lastPart, 0)
+        XCTAssertTrue(send.batch == nil && send.copies.count == 1)
+        let delivery = try XCTUnwrap(send.copies.first?.deliveryID)
+        evidence += try await inspect(endpoint, reserved: send, parts: [parts[0]])
+        for round in 1...8 {
+            for (from, to, peer, author) in [(sender, recipient, b, a), (recipient, sender, a, b)] {
+                let body = "Round \(round) \(UUID())"
+                _ = try await from.exchange.sendText(body, to: peer, expectedPolicy: policy)
+                try await from.sync()
+                try await to.sync()
+                let state = try await to.state()
+                XCTAssertTrue(state.history.values.contains { $0.author == author && $0.content == .text(body) })
+                sensitive.append(Data(body.utf8))
+            }
+        }
+        while let current = try await queued(), let last = current.lastPart, last < parts.count - 1 {
+            XCTAssertTrue(current.copies[0].packet == nil && !current.submitted, "Sealed before the upload finished")
+            try await sender.sync()
+            let next = try await queued()
+            XCTAssertGreaterThan(try XCTUnwrap(next?.lastPart), last)
+        }
+        evidence += try await inspect(endpoint, reserved: send, parts: parts)
+        try await sender.sync()
+        let sent = try await sender.state()
+        XCTAssertTrue(sent.videoOutbox.isEmpty && sent.history[clip.assetID]?.status == .sent)
+        evidence += try await inspect(endpoint, recipients: [b], video: send, parts: parts)
+
+        let phone = try Client(bobNamespace, endpoint)
+        for _ in parts { try await phone.sync() }
+        try await phone.expectVideoDenied(delivery)
+        evidence += try await inspect(endpoint, video: send)
+        let received = try await phone.state()
+        let id = try XCTUnwrap(received.videos.first { $0.value.deliveryID == delivery }?.key)
+        let copy = try XCTUnwrap(received.video(for: id, in: .direct(a), now: Date()))
+        XCTAssertTrue(copy.manifest == clip.manifest && copy.key == clip.key && copy.caption == caption)
+        XCTAssertTrue(copy.quality == .hd30 && copy.width == 1920 && copy.height == 1080 && copy.hasAudio)
+        let end = Int64(try copy.manifest.validate())
+        let local = SealedVideo(manifest: copy.manifest, key: copy.key, assetID: id)
+        let tail = try VideoParts.read((end - Int64(marker.count))..<end, from: local, in: phone.vault.videoFiles.committed)
+        XCTAssertTrue(tail == marker)
+        let thread = try await phone.vault.inspect { state, vault in
+            VerifiedThread(for: .direct(a), state: state, vault: vault)
+        }
+        let viewer = Viewer(vault: phone.vault)
+        defer { viewer.setActive(false) }
+        viewer.update(thread, deadline: nil)
+        try await viewer.openVideo(id, now: Date())
+        let player = try XCTUnwrap(viewer.video)
+        await player.play()
+        XCTAssertNotNil(player.layer.player?.currentItem)
+    }
+
     // A legal MP4 free-space box takes a short, playable fixture across the
     // first part boundary without holding a movie-sized buffer in memory.
-    private func video(_ files: VideoFiles) async throws -> (SealedVideo, VideoMetadata, Data) {
-        let draft = try await SyntheticScenario.movie(files, quality: .hd60, audio: true)
+    private func video(_ files: VideoFiles, quality: VideoQuality = .hd60, parts: Int = 2,
+                       caption: SnapCaption? = nil) async throws -> (SealedVideo, VideoMetadata, Data) {
+        let draft = try await SyntheticScenario.movie(files, quality: quality, audio: true)
+        let padding = UInt32((parts - 1) * VideoManifest.partSize)
         let marker = Data(UUID().uuidString.utf8)
         let header: Data
         do {
@@ -560,12 +838,12 @@ final class IntegrationTests: XCTestCase {
             defer { try? file.close() }
             header = try XCTUnwrap(file.read(upToCount: 48))
             let end = try file.seekToEnd()
-            try file.write(contentsOf: Data([0, 64, 0, 0] + "free".utf8))
-            try file.seek(toOffset: end + 4_194_304 - UInt64(marker.count))
+            try file.write(contentsOf: withUnsafeBytes(of: padding.bigEndian) { Data($0) } + Data("free".utf8))
+            try file.seek(toOffset: end + UInt64(padding) - UInt64(marker.count))
             try file.write(contentsOf: marker)
         }
         let sealed = try files.sealRecording(file: draft.url, id: UUID())
-        XCTAssertEqual(sealed.manifest.parts.count, 2)
+        XCTAssertEqual(sealed.manifest.parts.count, parts)
         // The probe matches each stored binary to this ciphertext by size and digest.
         let privateBytes = [sealed.key, header, marker]
         for part in sealed.manifest.parts {
@@ -573,7 +851,8 @@ final class IntegrationTests: XCTestCase {
             XCTAssertTrue(privateBytes.allSatisfy { bytes.range(of: $0) == nil })
         }
         sensitive += privateBytes
-        let metadata = VideoMetadata(quality: draft.quality, durationMS: draft.durationMS, hasAudio: draft.hasAudio)
+        let metadata = VideoMetadata(quality: draft.quality, durationMS: draft.durationMS, hasAudio: draft.hasAudio,
+                                     caption: caption)
         return (sealed, metadata, marker)
     }
 
@@ -597,7 +876,8 @@ final class IntegrationTests: XCTestCase {
         let a = try XCTUnwrap(send.copies.first { $0.peer.id == first }?.deliveryID)
         let d = try XCTUnwrap(send.copies.first { $0.peer.id == later }?.deliveryID)
         XCTAssertNotEqual(a, d)
-        evidence += try await inspect(endpoint, parts: [try XCTUnwrap(parts.first)])
+        XCTAssertTrue(send.copies.allSatisfy { $0.packet == nil && $0.descriptor != nil })
+        evidence += try await inspect(endpoint, reserved: send, parts: [try XCTUnwrap(parts.first)])
 
         // Relaunch with only the first part in R2. Resume the same reservation,
         // then publish a separate Signal packet to each current member.
@@ -605,7 +885,22 @@ final class IntegrationTests: XCTestCase {
         try await bob.sync()
         let resumed = try await bob.state().videoOutbox[clip.assetID]
         XCTAssertTrue(resumed?.uploadID == send.uploadID && resumed?.lastPart == 1)
-        try await bob.sync()
+        XCTAssertEqual(resumed?.isSealed, false)
+        evidence += try await inspect(endpoint, reserved: send, parts: parts)
+        // The relay takes the commit with its new digests, but the answer is lost. After another
+        // relaunch the same packets and digests go again, and the relay must recognize them.
+        bob = try Client(bobNamespace, endpoint, losing: .videoCommit)
+        do {
+            try await bob.sync()
+            XCTFail("Expected to lose the answer")
+        } catch URLError.timedOut {}
+        let waiting = try await bob.state()
+        let unanswered = try XCTUnwrap(waiting.videoOutbox[clip.assetID])
+        XCTAssertTrue(unanswered.submitted && unanswered.isSealed && unanswered.admitted != true)
+        XCTAssertTrue(unanswered.copies.allSatisfy { $0.descriptor == nil }, "The key outlived its use")
+        evidence += try await inspect(endpoint, group: roster.id, recipients: [first, later], video: unanswered, parts: parts)
+        bob = try Client(bobNamespace, endpoint)
+        try await bob.exchange.sync(now: Date() + 3) // Past the wait after a failed try.
         let sent = try await bob.state()
         XCTAssertEqual(sent.history[clip.assetID]?.status, .sent)
         XCTAssertTrue(sent.videoOutbox.isEmpty)
@@ -729,7 +1024,7 @@ final class IntegrationTests: XCTestCase {
     private func inspect(_ endpoint: URL, packets: [UUID] = [], photos: [UUID: SealedPhoto] = [:],
                          group: UUID? = nil, recipients: Set<UUID> = [], members: Int = 3,
                          verificationPeer: UUID? = nil, timer: UUID? = nil, video: VideoSend? = nil,
-                         parts: [VideoManifest.Part]? = nil) async throws -> [Data] {
+                         reserved: VideoSend? = nil, parts: [VideoManifest.Part]? = nil) async throws -> [Data] {
         let session = URLSession(configuration: .ephemeral)
         defer { session.invalidateAndCancel() }
         let (bytes, _) = try await session.data(from: endpoint.appending(path: "inspection"))
@@ -741,8 +1036,12 @@ final class IntegrationTests: XCTestCase {
         // Include nested JSON (such as a serialized reservation) in the scan.
         let routing = String(decoding: bytes, as: UTF8.self).replacingOccurrences(of: "\\", with: "")
         for field in ["quality", "hasAudio", "durationMS", "playback", "retention", "mediaType", "codec",
-                      "dynamicRange", "width", "height", "fps", "bitRate", "audioCodec", "audioBitRate"] {
-            XCTAssertFalse(routing.contains("\"\(field)\""), "Plaintext video field in relay storage")
+                      "dynamicRange", "width", "height", "fps", "bitRate", "audioCodec", "audioBitRate",
+                      "caption", "takesSaveNotices", "reaction", "emoji", "notice", "notices", "savedConfirmed"] {
+            XCTAssertFalse(routing.contains("\"\(field)\""), "Plaintext media field in relay storage")
+        }
+        if let send = reserved ?? video {
+            try checkReservation(of: send, admitted: reserved == nil, in: directory)
         }
         if let video {
             // Spent group grants persist for retries during the subsequent direct exchange.
@@ -818,6 +1117,8 @@ final class IntegrationTests: XCTestCase {
                 if isVideo, let video {
                     XCTAssertTrue(row["videoUploadID"] as? String == video.uploadID?.relayID)
                     XCTAssertTrue(video.copies.contains { $0.peer.id.relayID == recipient && $0.deliveryID == delivery })
+                    try checkDigest(of: packet, in: row, send: video, delivery: delivery, recipient: recipient,
+                                    directory: directory)
                 }
                 XCTAssertTrue(decoded[prefix + "/attachment"] == photos[message]?.ciphertext)
             }
@@ -840,5 +1141,53 @@ final class IntegrationTests: XCTestCase {
             }
         }
         return [bytes] + decoded.values + (try controls.map { try XCTUnwrap(Data(base64Encoded: $0)) })
+    }
+    private func upload(of send: VideoSend, in directory: [String: [[String: Any]]]) throws -> (row: [String: Any], request: [String: Any]) {
+        let id = try XCTUnwrap(send.uploadID).relayID
+        let row = try XCTUnwrap(directory["video_uploads"]?.first { $0["uploadID"] as? String == id })
+        let text = try XCTUnwrap(row["request"] as? String)
+        return (row, try XCTUnwrap(JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any]))
+    }
+
+    /// Packets are sealed only after the upload, so the reservation can't have their digests. Until the
+    /// commit, nothing about this send may be admitted.
+    private func checkReservation(of send: VideoSend, admitted: Bool, in directory: [String: [[String: Any]]]) throws {
+        let (row, request) = try upload(of: send, in: directory)
+        if let batch = send.batch {
+            XCTAssertEqual(Set(request.keys), ["manifest", "batch"])
+            let entries = try XCTUnwrap((request["batch"] as? [String: Any])?["entries"] as? [[String: Any]])
+            XCTAssertTrue(entries.compactMap { $0["deliveryID"] as? String } == batch.entries.map(\.deliveryID.relayID))
+            for entry in entries { XCTAssertEqual(Set(entry.keys), ["recipient", "deliveryID"]) }
+        } else {
+            XCTAssertEqual(Set(request.keys), ["manifest", "messageID", "deliveryID", "recipient", "expiresAt"])
+        }
+        guard !admitted else { return }
+        XCTAssertEqual(row["state"] as? String, "open")
+        let deliveries = Set(send.copies.map(\.deliveryID.relayID)), message = send.messageID.relayID
+        XCTAssertFalse(try XCTUnwrap(directory["video_grants"]).contains { deliveries.contains($0["deliveryID"] as? String ?? "") })
+        XCTAssertFalse(try XCTUnwrap(directory["sends"]).contains { deliveries.contains($0["id"] as? String ?? "") })
+        XCTAssertFalse(try XCTUnwrap(directory["group_batches"]).contains { $0["messageID"] as? String == message })
+    }
+
+    /// The digest that came with the commit is that of the packet in this inbox, everywhere the relay keeps it.
+    private func checkDigest(of packet: Data, in row: [String: Any], send: VideoSend, delivery: UUID, recipient: String,
+                             directory: [String: [[String: Any]]]) throws {
+        let request = try upload(of: send, in: directory).request
+        let manifest = try JSONDecoder().decode(VideoManifest.self, from:
+            JSONSerialization.data(withJSONObject: XCTUnwrap(request["manifest"])))
+        var envelope = Envelope(deliveryID: delivery.relayID, recipient: recipient, expiresAt: send.expiresAt,
+                                kind: try XCTUnwrap(row["kind"] as? UInt8), packet: packet,
+                                attachmentID: manifest.attachmentID.relayID, ciphertext: nil, sender: nil)
+        envelope.videoManifest = manifest
+        let digest = try envelope.digest(sender: send.sender.id).base64EncodedString()
+        let scoped = "video:" + (try XCTUnwrap(send.uploadID)).relayID + ":" + digest
+        let grant = try XCTUnwrap(directory["video_grants"]?.first { $0["deliveryID"] as? String == delivery.relayID })
+        XCTAssertTrue(grant["digest"] as? String == scoped && row["digest"] as? String == scoped)
+        guard send.batch != nil else { return }
+        let admission = try XCTUnwrap(directory["group_batches"]?.first { $0["messageID"] as? String == send.messageID.relayID })
+        for text in [admission["manifest"], row["receipt"]] {
+            let text = try XCTUnwrap(text as? String)
+            XCTAssertTrue(text.contains(digest), "The relay kept another digest for this packet")
+        }
     }
 }

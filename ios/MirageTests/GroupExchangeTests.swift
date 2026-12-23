@@ -279,9 +279,24 @@ final class GroupExchangeTests: XCTestCase {
         for (sender, scope) in [(a.id, Optional(roster.id)), (c.id, nil), (c.id, UUID())] {
             let notice = SnapOpen(deliveryID: UUID(), expiresAt: now + Snap.lifetimeMilliseconds,
                                   sender: sender, recipient: b.id, groupID: scope, token: token)
-            _ = try copy.acceptOpen(notice, from: sender, delivery: notice.deliveryID,
-                                    expiry: notice.expiresAt, now: now, ready: [roster.id])
+            try copy.acceptOpen(notice, from: sender, delivery: notice.deliveryID,
+                                expiry: notice.expiresAt, now: now, ready: [roster.id])
             XCTAssertEqual(copy.history[sent.id]?.openedCount, 0)
+            XCTAssertFalse(copy.holdsOpens)
+        }
+        // One that arrives while the group can't refresh is kept, and checked again before it counts.
+        let notice = SnapOpen(deliveryID: UUID(), expiresAt: now + Snap.lifetimeMilliseconds,
+                              sender: c.id, recipient: b.id, groupID: roster.id, token: token)
+        try copy.acceptOpen(notice, from: c.id, delivery: notice.deliveryID,
+                            expiry: notice.expiresAt, now: now, ready: [])
+        XCTAssertTrue(copy.holdsOpens)
+        XCTAssertEqual(copy.history[sent.id]?.openedCount, 0)
+        for trusted in [true, false] {
+            var later = copy
+            if !trusted { later.suspend(c.id) }
+            later.settleOpens(now: now, ready: [roster.id])
+            XCTAssertEqual(later.history[sent.id]?.openedBy, trusted ? [c.id] : nil)
+            XCTAssertFalse(later.holdsOpens)
         }
     }
 
@@ -929,11 +944,18 @@ final class GroupExchangeTests: XCTestCase {
         await assertDiscarded(session, roster)
     }
 
-    func testInterruptionDuringFailedRefreshStillClearsDrafts() async throws {
-        let (session, _, roster, _) = try await interruptedWrite()
+    func testInterruptionDuringFailedRefreshKeepsOnlyTheReview() async throws {
+        let (session, _, roster, image) = try await interruptedWrite()
         session.setActive(false)
         session.setActive(true)
-        defer { session.setActive(false) }
+        defer { session.leave() }
+        await session.refresh()
+        XCTAssertEqual(session.draft?.photo.digest, image.digest)
+        XCTAssertEqual(session.photoReview?.roster, roster)
+        XCTAssertEqual(session.message(for: .group(roster.id)).wrappedValue, "")
+        session.setActive(false)
+        session.leave()
+        session.setActive(true)
         await assertDiscarded(session, roster)
     }
 

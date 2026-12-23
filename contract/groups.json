@@ -16,7 +16,7 @@
     "packetBytes": 65536,
     "attachmentBytes": 5242908,
     "outstandingManifestsPerSender": 2880,
-    "deliveriesPerSenderPerRollingHour": 120,
+    "deliveriesPerSenderPerRollingHour": 600,
     "pendingDeliveriesPerInbox": 100,
     "deliveryWindowMilliseconds": 86400000,
     "clockSkewMilliseconds": 300000,
@@ -137,6 +137,13 @@
     "reservation": "Admission binds a group manifest but does not reserve its delivery IDs. For each sender, the first reservation in the shared ledger makes the ID exclusive to that DM, group delivery or timer copy for the life of the reservation. DMs and group deliveries reserve on upload after the inbox capacity check. Timer copies reserve when the setting is submitted. Conflicting use of a reserved ID returns 409 even for an earlier admitted manifest.",
     "quota": "Reserving an ordinary or group delivery consumes one slot in the shared rolling sender quota after checking inbox space. Admission alone consumes one outstanding manifest. A full inbox uses no sender slot. The sender receives 204 only after the corresponding inbox accepts the upload. ACK and R2 retention follow v1.json.",
     "fetch": "Authenticated /v1/fetch adds group containing the GroupReceipt only on group deliveries. /v1/list stays unchanged. Use the authenticated receipt and verify every encrypted routing field and both membership periods before showing content. Reject group packets on ordinary deliveries and the reverse."
+  },
+  "encryptedEvents": {
+    "transport": "Open receipts, reactions, save notices and their confirmations use the payloads in encryptedPayloads of v1.json with groupID set. Send each copy with /v1/send, not through a group manifest. Each copy uses one of the sender's 600 deliveries an hour. The relay doesn't learn that it belongs to a group.",
+    "recipients": "Send a reaction to every current member who can still have the item and advertises version 2, and skip the others. A reaction in a group of 16 uses 15 deliveries. Send an open receipt or a save notice to the author of the item only, and a confirmation only to the person who saved it.",
+    "membership": "Check the sender against a current roster. If it can't be refreshed, hold the event until it can or the event expires. Both people must have been members when the item was sent and still be, with no gap, for a reaction, an open receipt or a new save. A member who joined later or returned can't react to an older item. A save notice already sent stays valid if the person who saved the item leaves afterwards. Leaving ends any further attempts to send it and its confirmation.",
+    "marker": "Each recipient's copy of a Save in chat photo or video carries takesSaveNotices from v1.json.",
+    "videoReservation": "A group video reservation can leave out every packet digest and supply them on commit. See GroupReservation and VideoCommit in video.json."
   },
   "timers": {
     "change": "Submit only /v1/group-timer for settings. Change membership, author, policy or bytes only in a fresh operation. The relay validates admission, charges each setting once and updates the winning snapshot in one transaction. It stores no setting in the message inbox. Never send plaintext duration.",

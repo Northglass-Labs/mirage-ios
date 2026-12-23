@@ -86,7 +86,7 @@
         "ciphertext": "AQID"
       },
       "status": 204,
-      "notes": "Generate a random deliveryID. expiresAt must be in the future and no more than 24 hours plus five minutes of clock skew from admission. Signal kind is 2 for SignalMessage or 3 for PreKeySignalMessage. Omit attachmentID and ciphertext together for packet-only sends. A photo or video descriptor may include a distinct openToken UUID per recipient inside Signal encryption. On first display the recipient may return a packet-only Signal message to the original sender, including for a group copy. Its plaintext is mirage-snap-open-v1 followed by a NUL byte and JSON with deliveryID, expiresAt, sender, recipient, optional groupID and token. Use a fresh deliveryID and a 24-hour window. Only match the original conversation and authenticated recipient. Omit receipts for descriptors without a token. No sender field. Retries must reuse all fields unchanged. Maximum 8388608 JSON bytes, 65536 decoded packet bytes, 5242908 decoded ciphertext bytes, 100 pending entries per inbox and 120 distinct send reservations per device per rolling hour. A full inbox does not consume sender quota. Identical retries of admitted deliveries do not consume additional quota."
+      "notes": "Generate a random deliveryID. expiresAt must be in the future and no more than 24 hours plus five minutes of clock skew from admission. Signal kind is 2 for SignalMessage or 3 for PreKeySignalMessage. Omit attachmentID and ciphertext together for packet-only sends. Open receipts, reactions and save notices are packet-only sends described in encryptedPayloads. No sender field. Retries must reuse all fields unchanged. Maximum 8388608 JSON bytes, 65536 decoded packet bytes, 5242908 decoded ciphertext bytes, 100 pending entries per inbox and 600 distinct send reservations per device per rolling hour. A full inbox does not consume sender quota. Identical retries of admitted deliveries do not consume additional quota."
     },
     "/v1/list": {
       "request": {},
@@ -126,6 +126,65 @@
       },
       "status": 204,
       "notes": "Acknowledge after durable local commit. Repeated acknowledgments succeed."
+    }
+  },
+  "encryptedPayloads": {
+    "notes": "Plaintexts and fields inside Signal messages. The relay can't read them or tell these payloads from any other packet-only delivery. A payload's bytes are its prefix, one NUL byte and UTF-8 JSON. UUIDs in this JSON may be in either case.",
+    "delivery": "Send each payload to one person with /v1/send, even in a group. Use a fresh deliveryID. The window is 86400000 milliseconds, so expiresAt is issuedAt plus 86400000. Include groupID for a group item and omit it in a direct chat. On arrival check that deliveryID, sender and recipient match the delivery and its Signal session, that the issue time is at most 300000 milliseconds ahead, and that the relay's expiresAt is no later than the payload's and at most 300000 milliseconds earlier. If only the issue time is too far ahead, this device's clock may be slow. Leave an open receipt or a reaction on the relay then, without keeping the Signal session that opened it, and try again on the next sync. Acknowledge anything that fails another check, without effect. Do the same with a save notice or a confirmation in both cases, because the notice comes again in a fresh delivery.",
+    "openToken": "A photo or video descriptor may carry a distinct openToken UUID for each recipient. Omit receipts for descriptors without one.",
+    "openReceipt": {
+      "prefix": "mirage-snap-open-v1",
+      "fields": "deliveryID, expiresAt, sender, recipient, groupID?, token",
+      "example": {
+        "deliveryID": "22222222-2222-4222-8222-222222222222",
+        "expiresAt": 1800000000000,
+        "sender": "33333333-3333-4333-8333-333333333333",
+        "recipient": "11111111-1111-4111-8111-111111111111",
+        "token": "55555555-5555-4555-8555-555555555555"
+      },
+      "notes": "Return one to the author when a photo or video is first displayed. Match only the original conversation and authenticated recipient. Acknowledge an unrelated receipt without effect."
+    },
+    "chatEvent": {
+      "prefix": "mirage-chat-event-v1",
+      "fields": "deliveryID, issuedAt, expiresAt, sender, recipient, groupID?, kind",
+      "kind": "An object with exactly one key: reaction, saved or savedConfirmed. The keys _0, _1 and _2 are positions, as Swift encodes them.",
+      "support": "Send events only to accounts that advertise version 2 or higher through /v1/video-capability in video.json. An older app reports a sync error on an unknown payload until it expires.",
+      "item": "An item is named by its author and message ID, both taken from inside its own encryption. For a direct text or photo the message ID is its deliveryID. For a direct video it is messageID in the descriptor. A group item uses messageID from its GroupBatch. Apply an event only if the item is in the same conversation and both people had access to it when it was sent and still do. Save notices have their own rule. Acknowledge and drop an event whose item is gone, or one this device can't decode, such as a kind it doesn't know.",
+      "reaction": {
+        "example": {
+          "reaction": {
+            "_0": {
+              "author": "11111111-1111-4111-8111-111111111111",
+              "message": "66666666-6666-4666-8666-666666666666"
+            },
+            "_1": { "emoji": "👍", "revision": 1 }
+          }
+        },
+        "notes": "emoji is one fully spelled emoji of at most 64 UTF-8 bytes. Omit it to remove the reaction. Each person has one reaction per item. revision starts at 1 and increases with every change by that person, removals included. The highest revision wins. Acknowledge and ignore an emoji this device doesn't know."
+      },
+      "saved": {
+        "example": {
+          "saved": {
+            "notice": "77777777-7777-4777-8777-777777777777",
+            "_1": {
+              "author": "11111111-1111-4111-8111-111111111111",
+              "message": "66666666-6666-4666-8666-666666666666"
+            },
+            "_2": "photo"
+          }
+        },
+        "notes": "Tells the author that someone saved their photo or video to the camera roll. The last value is photo or video and must match the item. Store the notice before handing the file to Photos. Withdraw it if the save fails, unless it may have been sent. Repeat it with the same notice ID in a fresh delivery each day until the author confirms it, for at most 30 days (2592000000 milliseconds). Saving the same item again reuses the notice ID. The author shows one row for each person and item, even if their own copy is gone, and names only the media type. A repeat within 20 hours gets no new answer."
+      },
+      "savedConfirmed": {
+        "example": {
+          "savedConfirmed": { "notices": ["77777777-7777-4777-8777-777777777777"] }
+        },
+        "notes": "The author's answer. It lists every notice from one person in one conversation since the last answer, at most 100. Send at most one an hour to each person, because answers share the author's 600 deliveries an hour. Only the author of the saved item can confirm it."
+      }
+    },
+    "takesSaveNotices": {
+      "where": "A boolean in the photo descriptor and in the video descriptor. Set it to true on every Save in chat item from an app that supports save notices. Omit it on every other item.",
+      "notes": "This is the author's own word that they can be told about a save. Offer to save a received item only if it is Save in chat and has this mark. Version 1 apps ignore and drop it, so an item received on one can't be saved after an update either. An item with a chat timer that is first opened more than 30 days after it was sent can't be saved, because by then the author's app may have forgotten it. An author keeps a record of a sent item for as long as someone could still report a save, with its conversation, media type, recipients and deadlines but not its content or key."
     }
   },
   "errors": {

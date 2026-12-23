@@ -41,6 +41,8 @@ final class VideoResourceLoader: NSObject, @preconcurrency AVAssetResourceLoader
     let total: Int64
     private let authorized: () -> Bool
     private var buffer: VideoBuffer?
+    /// The video got closer to its first frame.
+    var onProgress: (() -> Void)?
     private var requests: [AVAssetResourceLoadingRequest: Task<Void, Never>] = [:]
 
     init(video: SealedVideo, root: URL, read: @escaping Read, authorized: @escaping () -> Bool) throws {
@@ -84,6 +86,7 @@ final class VideoResourceLoader: NSObject, @preconcurrency AVAssetResourceLoader
             guard self.buffer === buffer, authorized() else { throw CancellationError() }
             try send(data)
             offset += Int64(data.count)
+            onProgress?()
         }
     }
 
@@ -127,6 +130,7 @@ final class VideoResourceLoader: NSObject, @preconcurrency AVAssetResourceLoader
 
     func cancel() {
         buffer = nil
+        onProgress = nil
         let pending = requests
         requests.removeAll()
         for (request, task) in pending {

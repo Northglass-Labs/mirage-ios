@@ -170,6 +170,32 @@ final class GroupViewerTests: XCTestCase {
         XCTAssertTrue(cleared)
     }
 
+    func testGroupSnapsOpenFromChatsAndLeaveTheirReplaysToTheGroup() async throws {
+        let vault = try await seed(bob)
+        let first = try await photo(vault, from: alice, retention: .replay)
+        let second = try await photo(vault, from: casey, retention: .replay)
+        let personal = try await photo(vault, from: alice, retention: .once, direct: true)
+        let app = try await session(vault)
+        app.path = []
+        app.viewer.tapDelay = .zero
+        app.openSnaps(in: thread)
+        for _ in 0..<2 {
+            for _ in 0..<500 where !app.viewer.isPresenting { try await Task.sleep(for: .milliseconds(5)) }
+            XCTAssertTrue(app.viewer.isPresenting)
+            app.viewer.tap()
+        }
+        for _ in 0..<500 where app.showsSnaps { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertFalse(app.showsSnaps)
+        let state = try await vault.inspect { state, _ in state }
+        XCTAssertEqual(state.history.values.filter(\.isUnread).map(\.id), [personal], "Never another chat")
+        app.path = [.conversation(thread)]
+        await app.refresh()
+        XCTAssertEqual(app.viewer.replayIDs, [first, second])
+        _ = try app.viewer.replay(second)
+        app.viewer.dismiss()
+        XCTAssertEqual(app.viewer.replayIDs, [first])
+    }
+
     func testGroupAndDMIsolationIncludingArchive() async throws {
         let vault = try await seed(bob)
         let shared = try await photo(vault, from: alice)

@@ -22,10 +22,39 @@ enum VideoAudioTiming {
     static let startup = CMTime(value: 150, timescale: 1_000)
     static let sampleRate: Int32 = 48_000
     static let packet = CMTime(value: 1_024, timescale: sampleRate)
+    /// The file stores whole samples, so its sound can end up to two samples early. Stay that far inside the packet.
+    static let tail = packet - CMTime(value: 2, timescale: sampleRate)
+    /// Sound cut at the release also ends up to one microphone sample early. The slowest microphones use 8 kHz.
+    static let releaseTail = tail - CMTime(value: 1, timescale: 8_000)
+    /// Fill missing sound up to this long with silence. Longer means the microphone is gone.
+    static let maximumGap = CMTime(value: 250, timescale: 1_000)
+    /// How late sound can arrive while the microphone still works.
+    static let delivery = CMTime(value: 150, timescale: 1_000)
 }
 
 extension VideoQuality {
     var frameInterval: CMTime { CMTime(value: 1, timescale: Int32(fps)) }
+    var dimensions: CMVideoDimensions { CMVideoDimensions(width: Int32(width), height: Int32(height)) }
+
+    /// How every clip is encoded. A copy with text in it stands upright.
+    func encoding(width: Int, height: Int) -> [String: Any] {
+        [
+            AVVideoCodecKey: AVVideoCodecType.hevc,
+            AVVideoWidthKey: width,
+            AVVideoHeightKey: height,
+            AVVideoColorPropertiesKey: [
+                AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_709_2,
+                AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_709_2,
+                AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2
+            ],
+            AVVideoCompressionPropertiesKey: [
+                AVVideoAverageBitRateKey: bitRate,
+                AVVideoExpectedSourceFrameRateKey: fps,
+                AVVideoAllowFrameReorderingKey: false,
+                AVVideoProfileLevelKey: kVTProfileLevel_HEVC_Main_AutoLevel
+            ] as [String: Any]
+        ]
+    }
 
     func supports(width: Int, height: Int, rates: ClosedRange<Double>, encoder: @autoclosure () -> Bool) -> Bool {
         self.width == width && self.height == height && rates.contains(Double(fps)) && encoder()
@@ -64,56 +93,61 @@ extension VideoQuality {
     }
 }
 
-/// The frame count sets the encoded duration. The camera's wall deadline
-/// also rejects a stalled stream, even if it stopped close to the cap.
-struct VideoCaptureLimit {
-    static let seconds = VideoDescriptor.maximumDurationMS / 1_000
-    let quality: VideoQuality
-    private(set) var frames = 0
+/// Writes one file. Owned by the capture queue until detached for finishing. The delegate
+/// appends directly so the application never builds a queue of sample buffers.
+final class VideoRecorder {
+    // Room for a useful clip and its sealed copy.
+    static let minimumSpace = 100_000_000
+
+    private let files: VideoFiles
+    private let quality: VideoQuality
+    private let source: CMVideoDimensions
+    private let writer: AVAssetWriter
+    private let video: AVAssetWriterInput
+    private let pixels: AVAssetWriterInputPixelBufferAdaptor
+    private let audio: AVAssetWriterInput?
+    private var clock: FrameClock
+    private var lastImage: CVPixelBuffer?
     private var lastFrame: ContinuousClock.Instant?
+    private var audioFormat: CMAudioFormatDescription?
+    private(set) var audioEnd: CMTime?
+    private var audioCutoff: CMTime?
+    private var ownsFile = true
+    /// The microphone stopped. End the clip and keep it.
+    private(set) var soundLost = false
+    private var first: CMTime? { clock.origin }
+    var frames: Int { clock.frames }
+    var hasStarted: Bool { first != nil }
+    var hasSound: Bool { audioEnd != nil }
+    var videoReady: Bool { writer.status == .writing && video.isReadyForMoreMediaData }
+    #if DEBUG
+    /// Tests cannot make a real writer busy on demand.
+    var simulatesBusyAudio = false
+    #endif
+    var audioReady: Bool {
+        #if DEBUG
+        if simulatesBusyAudio { return false }
+        #endif
+        return audio?.isReadyForMoreMediaData ?? true
+    }
+    var drainingAudio: Bool { audioCutoff != nil }
 
-    init(quality: VideoQuality) { self.quality = quality }
+    var url: URL { writer.outputURL }
 
-    var atLimit: Bool { frames >= quality.fps * Self.seconds }
-    var duration: CMTime { CMTime(value: Int64(frames), timescale: Int32(quality.fps)) }
-
-    mutating func recordFrame(at time: ContinuousClock.Instant) {
-        frames += 1
-        lastFrame = time
+    // Read the attributes each time. A URL caches its resource values.
+    var bytes: Int {
+        (try? FileManager.default.attributesOfItem(atPath: writer.outputURL.path)[.size] as? Int) ?? 0
     }
 
+    /// The camera can lose a frame, but not stop.
     func recent(at time: ContinuousClock.Instant) -> Bool {
         guard let lastFrame else { return false }
         return lastFrame.duration(to: time) < .milliseconds(250)
     }
 
-    func deadlineError(at time: ContinuousClock.Instant) -> VideoCaptureError? {
-        recent(at: time) && duration.seconds >= Double(Self.seconds) - 0.5 ? nil : .interrupted
-    }
-}
-
-/// Owned by the capture queue until detached for finishing. The delegate
-/// appends directly so the application never builds a queue of sample buffers.
-final class VideoRecorder {
-    private let files: VideoFiles
-    private let quality: VideoQuality
-    private let writer: AVAssetWriter
-    private let video: AVAssetWriterInput
-    private let pixels: AVAssetWriterInputPixelBufferAdaptor
-    private let audio: AVAssetWriterInput?
-    private var first: CMTime?
-    private var audioEnd: CMTime?
-    private var audioCutoff: CMTime?
-    private(set) var limit: VideoCaptureLimit
-    private var ownsFile = true
-    var hasStarted: Bool { first != nil }
-    var videoReady: Bool { writer.status == .writing && video.isReadyForMoreMediaData }
-    var audioReady: Bool { audio?.isReadyForMoreMediaData ?? true }
-    var drainingAudio: Bool { audioCutoff != nil }
-
     private var duration: CMTime {
-        guard let first, let audioCutoff, first + limit.duration - audioCutoff > VideoAudioTiming.packet
-        else { return limit.duration }
+        guard let first, let audioCutoff, first + clock.duration - audioCutoff > VideoAudioTiming.releaseTail
+        else { return clock.duration }
         // A release near the start of the last frame can only use the
         // portion before the finger lifted. Keep the frame timestamps.
         return audioCutoff - first
@@ -122,50 +156,38 @@ final class VideoRecorder {
     var audioComplete: Bool {
         guard audio != nil else { return true }
         guard let first, let audioEnd else { return false }
-        return first + duration - audioEnd <= VideoAudioTiming.packet
+        return first + duration - audioEnd <= VideoAudioTiming.tail
     }
 
     // A 30 fps frame extends 33 ms past its timestamp, longer than the
     // allowed AAC tail. Freeze video while in-flight microphone data arrives.
-    func waitForAudio(until release: CMTime) -> Bool {
-        guard !audioComplete, let first, release.isNumeric else { return false }
-        let end = first + limit.duration
-        guard release > end - quality.frameInterval else { return false }
+    // Set the cutoff even if nothing is missing. Another file may still wait,
+    // and both get the same sound. Without a release, keep the whole clip.
+    func waitForAudio(until release: CMTime?) -> Bool {
+        guard audio != nil, let first else { return false }
+        let end = first + clock.duration, release = release ?? end
+        guard release.isNumeric else { return false }
         audioCutoff = min(end, release)
         return !audioComplete
     }
 
-    init(files: VideoFiles, quality: VideoQuality, audio: Bool, angle: CGFloat, front: Bool) throws {
+    /// Frames of another size are scaled while encoding.
+    init(files: VideoFiles, quality: VideoQuality, source: CMVideoDimensions? = nil, audio: Bool,
+         angle: CGFloat, front: Bool) throws {
         self.files = files
         self.quality = quality
-        limit = VideoCaptureLimit(quality: quality)
-        let rate = quality.bitRate + (audio ? VideoQuality.audioBitRate : 0)
-        // A full minute plus container/rate headroom and space for the sealed copy.
-        let budget = rate * VideoCaptureLimit.seconds / 8
+        self.source = source ?? quality.dimensions
+        clock = FrameClock(fps: quality.fps)
         let url: URL
-        do { url = try files.newRecording(reserving: 2 * (budget + budget / 5)) }
+        do { url = try files.newRecording(reserving: Self.minimumSpace) }
         catch CocoaError.fileWriteOutOfSpace { throw VideoCaptureError.insufficientSpace }
         var initialized = false
         defer { if !initialized { try? FileManager.default.removeItem(at: url) } }
         writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
         writer.directoryForTemporaryFiles = files.scratch
         writer.metadata = []
-        let settings: [String: Any] = [
-            AVVideoCodecKey: AVVideoCodecType.hevc,
-            AVVideoWidthKey: quality.width,
-            AVVideoHeightKey: quality.height,
-            AVVideoColorPropertiesKey: [
-                AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_709_2,
-                AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_709_2,
-                AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2
-            ],
-            AVVideoCompressionPropertiesKey: [
-                AVVideoAverageBitRateKey: quality.bitRate,
-                AVVideoExpectedSourceFrameRateKey: quality.fps,
-                AVVideoAllowFrameReorderingKey: false,
-                AVVideoProfileLevelKey: kVTProfileLevel_HEVC_Main_AutoLevel
-            ] as [String: Any]
-        ]
+        var settings = quality.encoding(width: quality.width, height: quality.height)
+        if Int(self.source.width) != quality.width { settings[AVVideoScalingModeKey] = AVVideoScalingModeResizeAspectFill }
         guard writer.canApply(outputSettings: settings, forMediaType: .video) else { throw VideoCaptureError.unsupported }
         video = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
         video.expectsMediaDataInRealTime = true
@@ -216,72 +238,130 @@ final class VideoRecorder {
         return .invalid
     }
 
-    @discardableResult
-    func appendVideo(_ sample: CMSampleBuffer) throws -> Bool {
-        guard !drainingAudio else { return false }
-        guard !limit.atLimit, writer.status == .writing, sample.dataReadiness == .ready,
-              let image = sample.imageBuffer, CVPixelBufferGetWidth(image) == quality.width,
-              CVPixelBufferGetHeight(image) == quality.height,
-              sample.presentationTimeStamp.isNumeric else { throw invalidate() }
-        let timestamp = sample.presentationTimeStamp
-        let origin = first ?? timestamp
-        if first == nil {
-            writer.startSession(atSourceTime: origin)
-            first = origin
+    func appendVideo(_ sample: CMSampleBuffer) throws {
+        guard !drainingAudio else { return }
+        guard writer.status == .writing, sample.dataReadiness == .ready,
+              let image = sample.imageBuffer, CVPixelBufferGetWidth(image) == source.width,
+              CVPixelBufferGetHeight(image) == source.height else { throw invalidate() }
+        // Only the picture shows that a silent microphone is gone.
+        if let audioEnd, sample.presentationTimeStamp - audioEnd > VideoAudioTiming.maximumGap + VideoAudioTiming.delivery {
+            soundLost = true
         }
-        // Emit clean frame times. Reject timing discontinuities instead of
-        // speeding up a truncated recording or silently changing the rate.
-        let expected = origin + limit.duration
-        guard abs((timestamp - expected).seconds) < quality.frameInterval.seconds,
-              videoReady, pixels.append(image, withPresentationTime: expected)
-        else { throw invalidate() }
-        limit.recordFrame(at: .now)
-        if limit.frames % quality.fps == 0 {
-            let bytes = try? writer.outputURL.resourceValues(forKeys: [.fileSizeKey]).fileSize
-            if let bytes, bytes > VideoParts.maximumClearSize {
-                cancel()
-                throw VideoCaptureError.tooLarge
+        // A busy encoder loses this frame the way a busy camera would. The next one fills its slot.
+        guard videoReady else { return }
+        let started = hasStarted
+        switch clock.accept(sample.presentationTimeStamp) {
+        case .gap:
+            cancel()
+            throw VideoCaptureError.interrupted
+        case .skip: break
+        case .write(let repeats):
+            guard let first else { throw invalidate() }
+            if !started { writer.startSession(atSourceTime: first) }
+            // Write exact slot times, so the file has a constant frame rate.
+            let slots = clock.frames
+            for slot in slots - 1 - repeats..<slots {
+                guard videoReady else {
+                    clock.giveBack(slots - slot)
+                    break
+                }
+                let time = first + CMTime(value: Int64(slot), timescale: Int32(quality.fps))
+                guard pixels.append(slot < slots - 1 ? lastImage ?? image : image, withPresentationTime: time)
+                else { throw invalidate() }
             }
+            lastImage = image
         }
-        return limit.atLimit
+        lastFrame = .now
     }
 
     func appendAudio(_ sample: CMSampleBuffer) throws {
         guard let audio, let first else { return }
+        guard writer.status == .writing else { throw invalidate() }
         let start = sample.presentationTimeStamp
-        guard start.isNumeric, sample.duration.isNumeric, sample.duration > .zero, sample.numSamples > 0
-        else { throw invalidate() }
+        // An unusable buffer is the same as a missing one. The writer fails if the format changes.
+        guard start.isNumeric, sample.duration.isNumeric, sample.duration > .zero, sample.numSamples > 0,
+              sample.dataReadiness == .ready, let format = sample.formatDescription,
+              audioFormat.map({
+                  CMAudioFormatDescriptionEqual($0, otherFormatDescription: format,
+                                                equalityMask: kCMAudioFormatDescriptionMask_StreamBasicDescription,
+                                                equalityMaskOut: nil)
+              }) ?? true
+        else { return }
         if audioEnd == nil, start < first { return }
-        let cutoff = audioCutoff ?? first + CMTime(value: Int64(VideoCaptureLimit.seconds), timescale: 1)
+        let cutoff = audioCutoff ?? first + CMTime(value: Int64(quality.maximumDurationMS), timescale: 1_000)
         guard start < cutoff else { return }
+        let period = sample.duration.seconds / Double(sample.numSamples)
+        var range = 0..<sample.numSamples
         if let audioEnd {
-            // Allow one input PCM sample of timestamp rounding, never a lost buffer.
-            let period = sample.duration.seconds / Double(sample.numSamples)
-            guard abs((start - audioEnd).seconds) <= period else { throw invalidate() }
+            // Allow one input PCM sample of timestamp rounding.
+            let gap = start - audioEnd
+            if gap > VideoAudioTiming.maximumGap {
+                soundLost = true
+                return
+            }
+            if gap.seconds > period {
+                guard try appendSilence(until: start) else { return }
+            } else if gap.seconds < -period {
+                range = min(range.upperBound, Int((-gap.seconds / period).rounded()))..<range.upperBound
+            }
         } else if start - first > VideoAudioTiming.startup {
             throw invalidate()
         }
         // Trim the PCM itself so the file never contains post-release sound,
         // even in an AAC packet straddling the end of the session.
-        var input = sample
         if start + sample.duration > cutoff {
-            let fraction = (cutoff - start).seconds / sample.duration.seconds
-            let count = Int(Double(sample.numSamples) * fraction)
-            guard count > 0 else { return }
-            do { input = try CMSampleBuffer(copying: sample, forRange: 0..<count) }
+            range = range.lowerBound..<max(range.lowerBound, Int((cutoff - start).seconds / period))
+        }
+        // A busy writer loses this buffer. The next one fills the gap.
+        guard !range.isEmpty, audioReady else { return }
+        var input = sample
+        if range.count < sample.numSamples {
+            do { input = try CMSampleBuffer(copying: sample, forRange: range) }
             catch { throw invalidate() }
         }
-        guard writer.status == .writing, input.dataReadiness == .ready,
-              audioReady, audio.append(input) else { throw invalidate() }
-        audioEnd = start + input.duration
+        guard audio.append(input) else { throw invalidate() }
+        audioFormat = format
+        audioEnd = input.presentationTimeStamp + input.duration
+    }
+
+    /// Keeps later sound in time with the picture. Returns false while the writer is busy.
+    private func appendSilence(until end: CMTime) throws -> Bool {
+        guard let audio, let audioEnd, let audioFormat, let layout = audioFormat.audioStreamBasicDescription
+        else { throw invalidate() }
+        let count = Int(((end - audioEnd).seconds * layout.mSampleRate).rounded())
+        guard count > 0 else { return true }
+        guard audioReady else { return false }
+        let planes = layout.mFormatFlags & kAudioFormatFlagIsNonInterleaved == 0 ? 1 : Int(layout.mChannelsPerFrame)
+        do {
+            // Zero is silence in every PCM format a microphone uses.
+            let data = try CMBlockBuffer(length: count * Int(layout.mBytesPerFrame) * planes, flags: .assureMemoryNow)
+            try data.fillDataBytes(with: 0)
+            let silence = try CMSampleBuffer(dataBuffer: data, formatDescription: audioFormat, numSamples: count,
+                                             presentationTimeStamp: audioEnd, packetDescriptions: [])
+            guard writer.status == .writing, audio.append(silence) else { throw VideoCaptureError.invalid }
+            self.audioEnd = audioEnd + silence.duration
+            return true
+        } catch { throw invalidate() }
+    }
+
+    // The last sound can be lost or still on its way when the clip has to end.
+    private func completeSound() async throws {
+        guard let first else { return }
+        let end = min(first + duration, audioCutoff ?? .positiveInfinity)
+        let deadline = ContinuousClock.now + .seconds(2)
+        while try !audioComplete && !appendSilence(until: end) {
+            guard ContinuousClock.now < deadline else { throw VideoCaptureError.invalid }
+            try await Task.sleep(for: .milliseconds(5))
+        }
     }
 
     func finish() async throws -> VideoDraft {
         defer { if ownsFile { cancel() } }
         try Task.checkCancellation()
-        guard let first, limit.frames > 0, writer.status == .writing else { throw VideoCaptureError.invalid }
+        guard let first, frames > 0, duration > .zero, writer.status == .writing, audio == nil || hasSound
+        else { throw VideoCaptureError.invalid }
         let end = first + duration
-        guard audioComplete else { throw VideoCaptureError.invalid }
+        try await completeSound()
         writer.endSession(atSourceTime: end)
         video.markAsFinished()
         audio?.markAsFinished()

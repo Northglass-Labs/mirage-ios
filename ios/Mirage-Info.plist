@@ -6,5 +6,7 @@
     <string>$(MIRAGE_RELAY_URL)</string>
     <key>NSMicrophoneUsageDescription</key>
     <string>Mirage records sound for the videos you choose to send.</string>
+    <key>NSPhotoLibraryAddUsageDescription</key>
+    <string>Mirage saves the photos and videos you choose to your camera roll.</string>
 </dict>
 </plist>

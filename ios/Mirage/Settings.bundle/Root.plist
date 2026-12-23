@@ -28,6 +28,20 @@
             <key>File</key>
             <string>Libsignal</string>
         </dict>
+        <dict>
+            <key>Type</key>
+            <string>PSGroupSpecifier</string>
+            <key>FooterText</key>
+            <string>The emoji list uses data from Unicode Emoji 17.0 and CLDR 48, copyright 1991–2026 Unicode, Inc., licensed under the Unicode License v3.</string>
+        </dict>
+        <dict>
+            <key>Type</key>
+            <string>PSChildPaneSpecifier</string>
+            <key>Title</key>
+            <string>Unicode license</string>
+            <key>File</key>
+            <string>Unicode</string>
+        </dict>
     </array>
 </dict>
 </plist>

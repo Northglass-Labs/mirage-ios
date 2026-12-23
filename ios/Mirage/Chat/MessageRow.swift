@@ -23,7 +23,7 @@ struct MessageRow: View {
     }
 
     private var alignment: HorizontalAlignment {
-        item.content == .setting ? .center : item.outgoing ? .trailing : .leading
+        item.isNotice ? .center : item.outgoing ? .trailing : .leading
     }
 
     private var author: String {
@@ -36,12 +36,13 @@ struct MessageRow: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            if item.outgoing || item.content == .setting { Spacer(minLength: 32) }
+            if item.outgoing || item.isNotice { Spacer(minLength: 32) }
             VStack(alignment: alignment, spacing: 4) {
-                if case .group = item.conversation, !item.outgoing, item.content != .setting {
+                if case .group = item.conversation, !item.outgoing, !item.isNotice {
                     Text(author).font(.subheadline.bold()).foregroundStyle(Color.glow)
                 }
                 content
+                    .anchorPreference(key: ItemMenuAnchor.self, value: .bounds) { controls.menu?.id == item.id ? $0 : nil }
                     .task(id: readable) {
                         guard readable, !Task.isCancelled else { return }
                         let committed = await session.markSeen(item.id)
@@ -53,11 +54,19 @@ struct MessageRow: View {
                     }
                     .font(.footnote).frame(minHeight: 44)
                 }
-                if item.inline {
+                if item.inline, let reactions {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 6) { counts(reactions); metadata }
+                        VStack(alignment: alignment, spacing: 6) { counts(reactions); metadata }
+                    }
+                } else if item.inline {
                     metadata
-                } else if let savedLifetime {
-                    savedLifetime
-                        .font(.caption).foregroundStyle(Color.muted)
+                } else {
+                    if let reactions { counts(reactions) }
+                    if let savedLifetime {
+                        savedLifetime
+                            .font(.caption).foregroundStyle(Color.muted)
+                    }
                 }
                 if let progress = session.videoProgress(for: item) {
                     Text(progress).font(.footnote).foregroundStyle(Color.muted)
@@ -70,7 +79,7 @@ struct MessageRow: View {
                     failureAdvice(progress).font(.footnote).foregroundStyle(Color.muted)
                 }
             }
-            if !item.outgoing || item.content == .setting { Spacer(minLength: 32) }
+            if !item.outgoing || item.isNotice { Spacer(minLength: 32) }
         }
         .onChange(of: item.status.map(delivery)) { _, status in
             if let status, session.isViewing(item.conversation),
@@ -84,15 +93,52 @@ struct MessageRow: View {
         }
     }
 
+    private var me: UUID? { session.inbox.card?.id }
+
+    private var reactions: ReactionSummary? { item.takesReactions ? ReactionSummary(item, me: me) : nil }
+
+    private func counts(_ reactions: ReactionSummary) -> some View {
+        var show: (() -> Void)?
+        if case .group = item.conversation { show = { controls.reactors = item.id } }
+        return ReactionCounts(summary: reactions, show: show)
+    }
+
+    /// Nil if holding this row has nothing to offer.
+    private var menu: (() -> Void)? {
+        guard item.takesReactions || item.canDelete else { return nil }
+        return { openMenu() }
+    }
+
+    private func openMenu() {
+        guard !controls.covered, !session.viewer.isOpening, !session.viewer.isPresenting else { return }
+        Task {
+            let support = await session.reactionSupport(for: item.id)
+            guard !controls.covered, !session.viewer.isOpening, !session.viewer.isPresenting,
+                  session.isViewing(item.conversation), support != .unavailable || item.canDelete else { return }
+            controls.menu = .init(id: item.id, support: support)
+        }
+    }
+
+    @ViewBuilder private var spokenActions: some View {
+        if item.takesReactions {
+            let reacted = item.reaction(of: me) != nil
+            Button(reacted ? "Change reaction" : "React", action: openMenu)
+            if reacted {
+                Button("Remove reaction") { Task { await session.react(nil, to: item.id) } }
+            }
+        }
+        if item.savedKind != nil {
+            Button("Save to camera roll") { Task { await session.saveItem(item.id) } }
+        }
+        if item.canDelete { Button("Delete") { controls.deletion = item.id } }
+    }
+
     @ViewBuilder private var content: some View {
         switch item.content {
         case .setting:
-            let name = author
-            let duration = item.policy?.duration ?? .oneDay
-            Label(timerNotice(name, duration), systemImage: "timer")
-                .font(.footnote.weight(.medium)).foregroundStyle(Color.muted)
-                .multilineTextAlignment(.center)
-                .trackVisibility($visible)
+            notice(timerNotice(author, item.policy?.duration ?? .oneDay), icon: "timer")
+        case .savedNotice(let kind):
+            notice(kind.notice(from: author), icon: "square.and.arrow.down")
         case let .text(body):
             let revealed = session.canReveal(item)
             Group {
@@ -109,7 +155,8 @@ struct MessageRow: View {
             .padding(.horizontal, 15).padding(.vertical, 10)
             .foregroundStyle(item.outgoing ? Color.ink : .white)
             .background(item.outgoing ? Color.glow : .white.opacity(0.1), in: bubble)
-            .deletable { controls.deletion = item.id }
+            .onLongPressGesture { menu?() }
+            .accessibilityActions { spokenActions }
             .accessibilityHidden(!revealed)
         case let .video(retention, playback, durationMS):
             mediaRow(retention, seconds: Int(ceil(Double(durationMS) / 1000)), playback: playback)
@@ -117,13 +164,21 @@ struct MessageRow: View {
             let revealed = session.canReveal(item)
             inlinePhoto(revealed: revealed)
                 .trackVisibility($visible)
-                .savedMediaGestures(open: openSnap) { controls.deletion = item.id }
+                .mediaGestures(open: openSnap, menu: menu)
+                .accessibilityActions { spokenActions }
                 .allowsHitTesting(failed || revealed)
                 .accessibilityHidden(!failed && !revealed)
                 .task(id: session.viewer.generation) { await loadPreview() }
         case let .photo(retention, seconds):
             mediaRow(retention, seconds: seconds)
         }
+    }
+
+    private func notice(_ text: String, icon: String) -> some View {
+        Label(text, systemImage: icon)
+            .font(.footnote.weight(.medium)).foregroundStyle(Color.muted)
+            .multilineTextAlignment(.center)
+            .trackVisibility($visible)
     }
 
     private func mediaRow(_ retention: Retention, seconds: Int?, playback: VideoPlayback? = nil) -> some View {
@@ -144,9 +199,10 @@ struct MessageRow: View {
                     .accessibilityValue(status.map { "\($0), \(value)" } ?? value)
                     .accessibilityAddTraits(.isButton)
                     .accessibilityAction { openSnap() }
-                    .savedMediaGestures(open: openSnap) { controls.deletion = item.id }
+                    .mediaGestures(open: openSnap, menu: menu)
+                    .accessibilityActions { spokenActions }
             } else if let status = item.status {
-                marker(delivery(status), video: video)
+                opened(marker(delivery(status), video: video))
             } else if item.isUnread {
                 let once = retention == .once
                 Button(action: openSnap) {
@@ -157,22 +213,27 @@ struct MessageRow: View {
                                           : (once ? "Open view once" : "Open replayable snap"))
                 .accessibilityValue(video ? value : "Photo, \(value)")
                 .disabled(session.viewer.isOpening || session.viewer.isPresenting)
-            } else if session.viewer.replayID == item.id {
-                Button {
-                    do {
-                        if video { try session.viewer.replayVideo() }
-                        else { _ = try session.viewer.replay() }
-                    } catch { session.alert = "That replay is no longer available." }
-                } label: {
-                    marker(video ? "Replay video" : "Replay", video: video, accessory: "arrow.counterclockwise")
-                }
-                .accessibilityLabel(video ? "Replay video" : "Replay")
+            } else if session.viewer.replayIDs.contains(item.id) {
+                marker(video ? "Replay video" : "Replay", video: video, accessory: "arrow.counterclockwise")
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(video ? "Replay video" : "Replay")
+                    .accessibilityAddTraits(.isButton)
+                    .accessibilityAction { replay(video: video) }
+                    .mediaGestures(open: { replay(video: video) }, menu: menu)
+                    .accessibilityActions { spokenActions }
             } else {
-                marker("Opened", video: video)
+                opened(marker("Opened", video: video))
             }
             Text(item.sent, style: .time).font(.caption).foregroundStyle(Color.muted).fixedSize()
         }
         .buttonStyle(.plain)
+    }
+
+    /// A row with nothing to open, but perhaps something to react to.
+    @ViewBuilder private func opened(_ marker: some View) -> some View {
+        if let menu {
+            marker.onLongPressGesture(perform: menu).accessibilityActions { spokenActions }
+        } else { marker }
     }
 
     private func timerNotice(_ name: String, _ duration: ChatDuration) -> String {
@@ -205,6 +266,7 @@ struct MessageRow: View {
             case .photo: Text("Check the recipients and timer, then take a new photo.")
             case .video: Text("Check the recipients and timer, then record a new video.")
             case .setting: Text("Check the recipients and choose a new timer.")
+            case .savedNotice: EmptyView()
             }
         }
     }
@@ -330,16 +392,20 @@ struct MessageRow: View {
         seconds.map { $0 == 1 ? "1 second" : "\($0) seconds" } ?? "Unlimited"
     }
 
+    private func replay(video: Bool) {
+        guard !controls.covered else { return }
+        do {
+            if video { try session.viewer.replayVideo(item.id) }
+            else { _ = try session.viewer.replay(item.id) }
+        } catch {
+            // AirPlay leaves it for later.
+            session.alert = session.viewer.replayIDs.contains(item.id) ? "Couldn’t play this video."
+                : "That replay is no longer available."
+        }
+    }
+
     private func openSnap() {
         guard !controls.covered, !session.viewer.isOpening, !session.viewer.isPresenting else { return }
-        if let replay = session.viewer.replayID {
-            switch item.content {
-            case .photo(.replay, _), .video(.replay, _, _):
-                controls.replacement = (item.id, replay)
-                return
-            default: break
-            }
-        }
         session.openSnap(item.id, in: item.conversation)
     }
 }
@@ -392,19 +458,13 @@ private extension View {
         onScrollVisibilityChange(threshold: 0.0001) { visible.wrappedValue = $0 }
     }
 
-    func deletable(_ action: @escaping () -> Void) -> some View {
-        onLongPressGesture(perform: action)
-            .accessibilityAction(named: "Delete", action)
-    }
-
-    // Holding saved media to delete it must never open it on release.
-    func savedMediaGestures(open: @escaping () -> Void, delete: @escaping () -> Void) -> some View {
+    // Holding media for its menu must never open it on release.
+    func mediaGestures(open: @escaping () -> Void, menu: (() -> Void)?) -> some View {
         gesture(LongPressGesture().exclusively(before: TapGesture()).onEnded { result in
             switch result {
-            case .first: delete()
+            case .first: menu?()
             case .second: open()
             }
         })
-        .accessibilityAction(named: "Delete", delete)
     }
 }

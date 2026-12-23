@@ -13,7 +13,7 @@ enum VideoParts {
 
     static let maximumClearSize = VideoManifest.maximumParts * VideoManifest.clearPartSize
 
-    /// Caller owns the source. For camera drafts use VideoFiles.sealRecording to consume it.
+    /// Caller owns the source. For camera drafts use VideoFiles.sealRecording, which checks where the file is.
     static func seal(file: URL, in root: URL, id: UUID) throws -> SealedVideo {
         let input = try FileHandle(forReadingFrom: file)
         defer { try? input.close() }
@@ -76,7 +76,8 @@ enum VideoParts {
         return result
     }
 
-    /// A receiver must authenticate every part before committing any Signal state.
+    /// A receiver must authenticate every part before the video joins the chat. The Signal
+    /// session was saved when the packet arrived.
     static func authenticate(_ video: SealedVideo, in root: URL) throws {
         let total = try video.manifest.validate()
         guard video.key.count == 32 else { throw Failure.invalidPart }

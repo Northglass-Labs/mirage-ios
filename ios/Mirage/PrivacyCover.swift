@@ -11,9 +11,13 @@ final class PrivacyCover: NSObject {
     override init() {
         super.init()
         let center = NotificationCenter.default
-        for event in [UIApplication.willResignActiveNotification, UIScene.willDeactivateNotification,
-                      UIApplication.protectedDataWillBecomeUnavailableNotification, UIScene.didEnterBackgroundNotification] {
+        for event in [UIApplication.willResignActiveNotification, UIScene.willDeactivateNotification] {
             center.addObserver(self, selector: #selector(cover), name: event, object: nil)
+        }
+        // Closing the app from the app switcher skips the background.
+        for event in [UIApplication.protectedDataWillBecomeUnavailableNotification, UIScene.didEnterBackgroundNotification,
+                      UIScene.didDisconnectNotification, UIApplication.willTerminateNotification] {
+            center.addObserver(self, selector: #selector(leave), name: event, object: nil)
         }
         center.addObserver(self, selector: #selector(reveal), name: UIApplication.didBecomeActiveNotification, object: nil)
         center.addObserver(self, selector: #selector(windowAppeared), name: UIWindow.didBecomeVisibleNotification, object: nil)
@@ -36,13 +40,24 @@ final class PrivacyCover: NSObject {
         shields.append(view)
     }
 
+    /// Control Center, Siri, an alert or the first step of leaving.
     @objc func cover() {
+        hide()
+        session?.setActive(false)
+    }
+
+    /// The app is in the background or closing, or the phone is locking.
+    @objc func leave() {
+        hide()
+        session?.leave()
+    }
+
+    private func hide() {
         generation = UUID()
         covered = true
         for scene in UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }) {
             scene.windows.forEach { shield($0) }
         }
-        session?.setActive(false)
     }
 
     @objc func reveal() {

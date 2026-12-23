@@ -14,13 +14,23 @@ struct LocalState: Codable, Sendable {
                 friendWaits = nil
                 friendDeliveries = nil
                 pendingOpens = nil
+                pendingEvents = nil
+                heldEvents = nil
+                sentRecords = nil
+                for id in videoInbox.keys { revokeDownload(id) }
+                for (id, send) in videoOutbox {
+                    if send.isSealed { videoOutbox[id]?.forgetKey() }
+                    else { failVideo(id, now: 0, review: true) }
+                }
                 for id in contacts.keys where contacts[id]?.connectedByLink == true {
                     contacts[id]?.linkConsent = nil
                 }
             }
         }
     }
-    var videoQuality: VideoQuality?
+    /// The user has read once what a copy in the camera roll means.
+    var cameraRollExplained: Bool?
+    var videoQuality: VideoQuality? // Saved by Build 6. Nothing reads it now.
     var friendNames: [UUID: String]?
     var friendInvites: [UUID: FriendInvite]?
     var friendScanCursor: UUID?
@@ -49,7 +59,13 @@ struct LocalState: Codable, Sendable {
     var inbox: [StoredPhoto] = []
     var history: [UUID: ChatItem] = [:]
     var pendingOpens: [UUID: PendingOpen]?
+    var pendingEvents: [String: PendingEvent]?
+    var heldEvents: [String: HeldEvent]?
+    // By message ID, for media whose own copy here is gone.
+    var sentRecords: [UUID: SentMedia]?
     var statuses: [UUID: SendRecord] = [:]
+    // Accounts known to accept capability version 2. A send still asks the relay.
+    var build7Peers: Set<UUID>?
     var receipts: [Receipt: Int64] = [:]
     var attachmentIDs: Set<UUID> = []
 
@@ -59,7 +75,8 @@ struct LocalState: Codable, Sendable {
     private var videoCopies: [UUID: VideoDescriptor]?
     private var pendingVideos: [UUID: VideoSend]?
     private var incomingVideos: [UUID: VideoReceive]?
-    // Outlive a discarded staging directory or retired outbox entry.
+    // Outlive a discarded staging directory or retired outbox entry. Other
+    // messages that Signal can't open are here too.
     private var rejectedVideos: [Receipt: RejectedVideo]?
     private var cancelledUploads: [UUID: VideoCancellation]?
     var videoRejections: [Receipt: RejectedVideo] {
@@ -70,8 +87,9 @@ struct LocalState: Codable, Sendable {
         get { cancelledUploads ?? [:] }
         set { cancelledUploads = newValue }
     }
-    // Each key is a private asset ID. Temporary outgoing sends retain only
-    // their frozen Signal packets and ciphertext inventory, never a copy.
+    // Each key is a private asset ID. The viewer reads only these copies, and
+    // a temporary outgoing send has none. Its content key stays in the outbox
+    // until its packets are final, or until the send fails or expires.
     var videos: [UUID: VideoDescriptor] {
         get { videoCopies ?? [:] }
         set { videoCopies = newValue }
@@ -191,15 +209,13 @@ enum Receipt: Hashable, Codable, Sendable {
     case friendLink(issuer: UUID, digest: Data)
     case message(sender: UUID, id: UUID)
     case group(id: UUID, sender: GroupParticipant, message: UUID)
+    // This person has told us that they saved this photo or video.
+    case save(sender: UUID, message: UUID)
+    // They have had their answer for this hour.
+    case saveAnswer(to: UUID)
 }
 
 extension LocalState {
-    // An explicit choice that is unavailable on this lens needs a decision.
-    func preferredVideoQuality(supported: Set<VideoQuality>) -> VideoQuality? {
-        if let videoQuality { return supported.contains(videoQuality) ? videoQuality : nil }
-        return VideoQuality.allCases.first { supported.contains($0) }
-    }
-
     func policy(for peer: UUID) -> ChatPolicy {
         contacts[peer]?.policy ?? .initial
     }
@@ -210,7 +226,7 @@ extension LocalState {
 
     // Record only authenticated events after checking the peer and deduplication receipts.
     mutating func record(_ content: ChatItem.Content, id: UUID, peer: UUID, issuedAt: Int64,
-                         outgoing: Bool, policy: ChatPolicy?, temporaryExpiry: Date? = nil) {
+                         outgoing: Bool, policy: ChatPolicy?, temporaryExpiry: Date? = nil, message: UUID? = nil) {
         guard history[id] == nil else { return }
         if let policy {
             if !outgoing, policy.revision > 0 {
@@ -222,6 +238,10 @@ extension LocalState {
         history[id] = ChatItem(id: id, peer: peer, issuedAt: issuedAt, content: content, policy: policy,
                                temporaryExpiry: temporaryExpiry, status: outgoing ? .queued : nil,
                                directAuthor: outgoing ? account?.card.id : peer)
+        if let message, content != .setting {
+            history[id]?.directMessage = message
+            history[id]?.directGeneration = contacts[peer]?.suspensionGeneration
+        }
     }
 
     // An embedded policy may outlive its control on the relay. Use the earliest
@@ -251,7 +271,8 @@ extension LocalState {
         let expiry = Date(timeIntervalSince1970: Double(snap.expiresAt) / 1000)
         record(.photo(retention: snap.retention, seconds: snap.seconds), id: photo.id,
                peer: outgoing ? snap.recipientID : snap.senderID, issuedAt: snap.issuedAt,
-               outgoing: outgoing, policy: snap.policy, temporaryExpiry: snap.retention == .saved ? nil : expiry)
+               outgoing: outgoing, policy: snap.policy, temporaryExpiry: snap.retention == .saved ? nil : expiry,
+               message: snap.messageID)
         if let token = snap.openToken {
             if outgoing, let contact = contacts[snap.recipientID] {
                 history[photo.id]?.openTargets = [snap.recipientID: OpenTarget(token: token,
@@ -315,7 +336,8 @@ extension LocalState {
 
     mutating func removePhoto(assetID: UUID) {
         inbox.removeAll { $0.assetID == assetID }
-        if history[assetID]?.temporaryExpiry == nil {
+        if let item = history[assetID], item.temporaryExpiry == nil {
+            rememberSent(item, now: Int64(Date().timeIntervalSince1970 * 1000))
             history.removeValue(forKey: assetID)
             pendingOpens?[assetID] = nil
         }
@@ -350,13 +372,11 @@ extension LocalState {
 extension LocalState {
     // Only an unread received marker can spend a temporary key. Keep both
     // delivery and logical receipts intact when retiring its persistent copy.
-    mutating func consumeVideo(_ id: UUID, in thread: ConversationID, now: Date,
-                               allowReplay: Bool) throws -> (VideoDescriptor, ChatItem) {
+    mutating func consumeVideo(_ id: UUID, in thread: ConversationID, now: Date) throws -> (VideoDescriptor, ChatItem) {
         guard let descriptor = video(for: id, in: thread, now: now), let item = history[id],
               item.issuedAt == descriptor.issuedAt, item.policy == descriptor.policy,
               item.content == .video(retention: descriptor.retention, playback: descriptor.playback,
-                                     durationMS: descriptor.durationMS),
-              descriptor.retention != .replay || allowReplay else { throw Viewer.Failure.unavailable }
+                                     durationMS: descriptor.durationMS) else { throw Viewer.Failure.unavailable }
         let me = try enrolled().card
         if let context = item.group {
             // The sender keeps the first recipient's sealed descriptor. Its
@@ -431,6 +451,7 @@ extension LocalState {
         for item in history.values {
             guard let deadline = item.deadline else { continue }
             if deadline <= now {
+                rememberSent(item, now: milliseconds)
                 history.removeValue(forKey: item.id)
                 if case .photo = item.content { removePhoto(assetID: item.id) }
                 if case .video = item.content { removeVideo(assetID: item.id) }
@@ -442,13 +463,17 @@ extension LocalState {
             removePhoto(assetID: photo.id)
         }
         pruneOpens(now: milliseconds)
+        pruneEvents(now: milliseconds)
+        pruneSentMedia(now: milliseconds)
         receipts = receipts.filter { $0.value > milliseconds }
         let temporary = inbox.filter { $0.snap.retention != .saved }.map { $0.snap.expiresAt }
         let invites = friendInvites?.values.map(\.expiresAt) ?? []
         let requests = pendingFriendRequests?.values.map(\.expiresAt) ?? []
         let controls = friendOutbox.values.map(\.expiresAt) + (friendWaits?.values.map(\.expiresAt) ?? [])
         let opens = pendingOpens?.values.map(\.expiresAt) ?? []
-        if let first = (temporary + receipts.values + invites + requests + controls + opens).min() {
+        let events = (pendingEvents?.values.map { min($0.expiresAt, $0.renewUntil ?? $0.expiresAt) } ?? [])
+            + (heldEvents?.values.map(\.event.expiresAt) ?? [])
+        if let first = (temporary + receipts.values + invites + requests + controls + opens + events).min() {
             let deadline = Date(timeIntervalSince1970: Double(first) / 1000)
             next = min(next ?? deadline, deadline)
         }

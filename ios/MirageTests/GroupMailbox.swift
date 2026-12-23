@@ -165,7 +165,8 @@ actor GroupMailbox {
                 let receipt = GroupReceipt(groupID: batch.groupID, revision: batch.revision, sender: batch.sender,
                                            messageID: batch.messageID, expiresAt: batch.expiresAt,
                                            expectedPolicy: batch.expectedPolicy, verificationPeer: nil,
-                                           recipient: entry.recipient, deliveryID: entry.deliveryID, digest: entry.digest)
+                                           recipient: entry.recipient, deliveryID: entry.deliveryID,
+                                           digest: try XCTUnwrap(entry.digest))
                 let timer = TimerSetting(group: receipt, copy: copy)
                 snapshot["timer"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(timer))
             }

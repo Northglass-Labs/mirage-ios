@@ -25,6 +25,14 @@ final class VideoFlowTests: XCTestCase {
         XCTAssertTrue(app.buttons["Discard video"].waitForExistence(timeout: 12))
     }
 
+    /// A press blocks the test, so a timer looks at the screen while the finger is down.
+    private func hold(_ app: XCUIApplication, for seconds: TimeInterval, look: @escaping @MainActor () -> Void) {
+        let timer = Timer(timeInterval: 0.25, repeats: true) { _ in MainActor.assumeIsolated(look) }
+        RunLoop.main.add(timer, forMode: .common)
+        defer { timer.invalidate() }
+        app.buttons["Take photo"].press(forDuration: seconds)
+    }
+
     func testHoldReleaseAndDiscard() {
         let app = camera()
         record(app)
@@ -42,10 +50,10 @@ final class VideoFlowTests: XCTestCase {
         snapshot("PhotoAfterVideo")
     }
 
-    func testShutterOnlyWithFlashAndSettings() {
+    func testShutterOnlyWithFlash() {
         let app = camera()
         XCTAssertFalse(app.buttons["Start recording"].exists)
-        XCTAssertFalse(app.staticTexts["4K · 30 fps"].exists)
+        XCTAssertFalse(app.buttons["Camera settings"].exists)
         let flash = app.buttons["Flash"]
         XCTAssertEqual(flash.value as? String, "Off")
         flash.tap()
@@ -55,8 +63,6 @@ final class VideoFlowTests: XCTestCase {
         XCTAssertFalse(flash.exists)
         app.buttons["Flip camera"].tap()
         XCTAssertEqual(flash.value as? String, "Off")
-        app.buttons["Camera settings"].tap()
-        XCTAssertTrue(app.buttons["4K · 30 fps"].waitForExistence(timeout: 4))
     }
 
     func testLinkArrivingDuringHoldWaitsForVideoDiscard() {
@@ -84,45 +90,30 @@ final class VideoFlowTests: XCTestCase {
         XCTAssertFalse(app.buttons["Verified"].exists)
     }
 
-    func testPersistBothFormatsAndUnsupportedLens() {
+    func testBothLensesRecord() {
         let app = camera("videoLens")
-        let quality = app.buttons["Camera settings"]
-        XCTAssertEqual(quality.value as? String, "4K · 30 fps")
-        quality.tap()
-        let hd = app.buttons["1080p · 60 fps"]
-        let uhd = app.buttons["4K · 30 fps"]
-        XCTAssertTrue(uhd.isSelected)
-        XCTAssertTrue((hd.value as? String)?.contains("87 MiB") == true)
-        XCTAssertTrue((uhd.value as? String)?.contains("201 MiB") == true)
-        snapshot("VideoQuality")
-        hd.tap()
+        record(app)
+        app.buttons["Discard video"].tap()
+        XCTAssertTrue(app.buttons["Flip camera"].waitForExistence(timeout: 4))
+        app.buttons["Flip camera"].tap()
+        XCTAssertEqual(app.buttons["Flip camera"].value as? String, "Front")
         record(app)
         snapshot("Video1080")
-        app.buttons["Discard video"].tap()
-        XCTAssertTrue(quality.waitForExistence(timeout: 4))
-        XCTAssertEqual(quality.value as? String, "1080p · 60 fps")
-        quality.tap()
-        uhd.tap()
-        app.buttons["Flip camera"].tap()
-        XCTAssertTrue(app.staticTexts["4K · 30 fps is unavailable on this camera."].waitForExistence(timeout: 4))
-        XCTAssertFalse(app.buttons["Start recording"].exists)
-        quality.tap()
-        XCTAssertFalse(uhd.exists)
-        XCTAssertTrue(hd.isEnabled)
-        snapshot("VideoUnsupportedLens")
-        app.buttons["Done"].tap()
-        app.buttons["Flip camera"].tap()
-        XCTAssertEqual(quality.value as? String, "4K · 30 fps")
     }
 
-    func testPhotosRemainAvailableAndHDIsTheDefaultOnAnHDOnlyLens() {
+    func testPhotosRemainAvailableOnALensWithoutVideo() {
         let app = camera("videoPhotoOnly")
         XCTAssertFalse(app.buttons["Start recording"].exists)
         app.buttons["Take photo"].tap()
         XCTAssertTrue(app.images["Snap preview"].waitForExistence(timeout: 5))
         app.buttons["Discard photo"].tap()
+        XCTAssertTrue(app.buttons["Take photo"].wait(for: \.isEnabled, toEqual: true, timeout: 4))
+        app.buttons["Take photo"].press(forDuration: 0.85)
+        let alert = app.alerts.firstMatch
+        XCTAssertTrue(alert.waitForExistence(timeout: 4))
+        XCTAssertTrue(alert.staticTexts["This camera can’t record video. Switch cameras or take a photo."].exists)
+        alert.buttons.firstMatch.tap()
         app.buttons["Flip camera"].tap()
-        XCTAssertEqual(app.buttons["Camera settings"].value as? String, "1080p · 60 fps")
         record(app)
         XCTAssertTrue(app.buttons["Mute video"].exists)
     }
@@ -172,11 +163,40 @@ final class VideoFlowTests: XCTestCase {
         XCTAssertTrue(app.staticTexts["Sent"].waitForExistence(timeout: 6))
     }
 
-    func testMinuteClipOpensExactlyOneReviewOnRelease() {
+    func testRecordingPassesAMinuteThenCountsDownIntoReview() throws {
+        let app = camera("videoLimit")
+        let countdown = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH 'Recording ends in'")).firstMatch
+        let discard = app.buttons["Discard video"]
+        var seen: [String] = []
+        var openedWhileHeld = false
+        // The finger cannot lift before this, because the press starts later.
+        let lift = ContinuousClock.now + .seconds(75)
+        hold(app, for: 75) {
+            if openedWhileHeld { return }
+            if countdown.exists {
+                if seen.isEmpty { self.snapshot("RecordingCountdown") }
+                seen.append(countdown.label)
+            } else if !seen.isEmpty, discard.exists {
+                openedWhileHeld = ContinuousClock.now < lift
+            }
+        }
+        XCTAssertTrue(openedWhileHeld, "Recording stops by itself")
+        XCTAssertEqual(seen.first, "Recording ends in 30 seconds")
+        let values = seen.compactMap { Int($0.filter(\.isNumber)) }
+        XCTAssertEqual(values.count, seen.count)
+        XCTAssertEqual(values, values.sorted(by: >))
+        XCTAssertLessThan(try XCTUnwrap(values.last), 10)
+        XCTAssertTrue(discard.exists)
+        XCTAssertEqual(app.buttons["Loop"].value as? String, "62 seconds")
+        XCTAssertFalse(countdown.exists)
+        XCTAssertFalse(app.images["Snap preview"].exists)
+    }
+
+    func testLongestClipOpensExactlyOneReviewOnRelease() {
         let app = camera("videoLimit")
         app.buttons["Take photo"].press(forDuration: 0.85)
         XCTAssertTrue(app.buttons["Discard video"].waitForExistence(timeout: 240))
-        XCTAssertEqual(app.buttons["Loop"].value as? String, "60 seconds")
+        XCTAssertEqual(app.buttons["Loop"].value as? String, "62 seconds")
         XCTAssertEqual(app.buttons.matching(identifier: "Discard video").count, 1)
         app.buttons["Discard video"].tap()
         XCTAssertTrue(app.buttons["Take photo"].waitForExistence(timeout: 4))
@@ -194,6 +214,89 @@ final class VideoFlowTests: XCTestCase {
         app.buttons["Discard video"].tap()
         XCTAssertTrue(app.buttons["Take photo"].waitForExistence(timeout: 5))
         XCTAssertFalse(app.staticTexts["Recording time"].exists)
+    }
+
+    /// Slides onto the padlock and lifts.
+    private func lock(_ app: XCUIApplication) {
+        let shutter = app.buttons["Take photo"].coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        shutter.press(forDuration: 0.7, thenDragTo: shutter.withOffset(CGVector(dx: -90, dy: -20)),
+                      withVelocity: .slow, thenHoldForDuration: 0.2)
+        XCTAssertTrue(app.images["Recording locked"].waitForExistence(timeout: 3))
+    }
+
+    private func drag(_ app: XCUIApplication, from start: CGVector, by offset: CGVector) {
+        let point = app.coordinate(withNormalizedOffset: start)
+        point.press(forDuration: 0.05, thenDragTo: point.withOffset(offset))
+    }
+
+    func testSlideLeftLocksUntilEndVideo() {
+        let app = camera()
+        lock(app)
+        XCTAssertTrue(app.buttons["End video"].isHittable)
+        XCTAssertFalse(app.buttons["Discard video"].waitForExistence(timeout: 2))
+        snapshot("RecordingLocked")
+
+        let time = app.otherElements["Recording time"]
+        XCTAssertFalse((time.value as? String ?? "").contains("×"))
+        drag(app, from: CGVector(dx: 0.5, dy: 0.6), by: CGVector(dx: 20, dy: -160))
+        XCTAssertTrue((time.value as? String ?? "").contains("×"), "\(String(describing: time.value))")
+        snapshot("RecordingLockedZoom")
+        // A swipe must not leave the camera and lose the clip.
+        for y in [0.08, 0.3, 0.6, 0.76] {
+            for direction in [-1.0, 1] {
+                drag(app, from: CGVector(dx: 0.5 - direction * 0.4, dy: y), by: CGVector(dx: direction * 300, dy: 0))
+                XCTAssertTrue(app.images["Recording locked"].isHittable, "Swipe \(direction) at \(y)")
+            }
+        }
+        app.buttons["End video"].tap()
+        XCTAssertTrue(app.buttons["Discard video"].waitForExistence(timeout: 12))
+        XCTAssertFalse(app.images["Recording locked"].exists)
+        app.buttons["Discard video"].tap()
+        XCTAssertTrue(app.buttons["Take photo"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.images["Snap preview"].exists)
+    }
+
+    func testLockedReplyCannotBeSwipedAway() {
+        let app = camera()
+        app.buttons["Chats"].tap()
+        app.buttons["River"].tap()
+        app.buttons["Camera"].tap()
+        XCTAssertTrue(app.buttons["Take photo"].wait(for: \.isEnabled, toEqual: true, timeout: 8))
+        lock(app)
+        for start in [0.0, 0.1] {
+            drag(app, from: CGVector(dx: start, dy: 0.5), by: CGVector(dx: 320, dy: 0))
+            XCTAssertTrue(app.images["Recording locked"].isHittable)
+        }
+        app.buttons["End video"].tap()
+        XCTAssertTrue(app.buttons["Discard video"].waitForExistence(timeout: 12))
+        XCTAssertTrue(app.staticTexts["River"].exists)
+    }
+
+    func testControlCenterAndNotificationCenterKeepALockedRecordingForReview() {
+        let app = camera()
+        let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+        func swipe(x: Double, from start: Double, to end: Double) {
+            springboard.coordinate(withNormalizedOffset: CGVector(dx: x, dy: start)).press(
+                forDuration: 0.1, thenDragTo: springboard.coordinate(withNormalizedOffset: CGVector(dx: x, dy: end)))
+        }
+        for (name, x) in [("ControlCenter", 0.95), ("NotificationCenter", 0.2)] {
+            lock(app)
+            swipe(x: x, from: 0, to: 0.9)
+            XCTAssertFalse(app.buttons["Discard video"].waitForExistence(timeout: 2), name)
+            snapshot("Recording\(name)")
+            swipe(x: 0.5, from: 0.995, to: 0.2)
+            XCTAssertTrue(app.buttons["Discard video"].waitForExistence(timeout: 8), name)
+            XCTAssertTrue(app.buttons["Discard video"].isHittable)
+            snapshot("RecordingKept")
+            app.buttons["Discard video"].tap()
+            XCTAssertTrue(app.buttons["Take photo"].wait(for: \.isEnabled, toEqual: true, timeout: 8))
+        }
+        // Going home discards it.
+        lock(app)
+        XCUIDevice.shared.press(.home)
+        app.activate()
+        XCTAssertTrue(app.buttons["Take photo"].waitForExistence(timeout: 8))
+        XCTAssertFalse(app.buttons["Discard video"].waitForExistence(timeout: 2))
     }
 
     func testBackgroundCancelsFinishingAndDiscardsReview() {

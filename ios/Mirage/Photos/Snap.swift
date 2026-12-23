@@ -25,6 +25,8 @@ struct Snap: Codable, Sendable, Equatable {
     let retention: Retention
     let policy: ChatPolicy?
     let openToken: UUID?
+    /// Its author's Mirage can be told that someone saved it. Only on Save in chat, and never from Build 6.
+    let takesSaveNotices: Bool?
 
     enum Failure: Error {
         case invalidDescriptor
@@ -51,6 +53,7 @@ struct Snap: Codable, Sendable, Equatable {
         self.seconds = seconds
         self.retention = retention
         self.policy = retention == .saved ? policy ?? .initial : policy
+        takesSaveNotices = retention == .saved ? true : nil
         try validate()
     }
 
@@ -71,6 +74,7 @@ struct Snap: Codable, Sendable, Equatable {
         retention = try values.decode(Retention.self, forKey: .retention)
         policy = try values.decodeIfPresent(ChatPolicy.self, forKey: .policy)
         openToken = try values.decodeIfPresent(UUID.self, forKey: .openToken)
+        takesSaveNotices = try values.decodeIfPresent(Bool.self, forKey: .takesSaveNotices)
         try validate()
     }
 
