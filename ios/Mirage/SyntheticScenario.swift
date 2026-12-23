@@ -153,14 +153,19 @@ enum SyntheticScenario: String {
                 }
                 if self == .chats {
                     state.contacts[peers[7]]?.remoteVerified = false
-                    let recent: [(index: Int, minutes: Int, outgoing: Bool)] =
-                        [(1, 2, false), (1, 3, false), (3, 37, true), (4, 68, false), (5, 137, true), (6, 334, false)]
-                    for (index, minutes, outgoing) in recent {
+                    for (index, minutes) in [(1, 0), (1, 2), (6, 40_320)] {
                         let id = UUID()
                         state.record(.text("Private test message"), id: id, peer: peers[index],
-                                     issuedAt: now - Int64(minutes) * 60_000, outgoing: outgoing, policy: .initial)
-                        if outgoing { state.history[id]?.status = .sent }
-                        else if index != 1 { state.markSeen(id, at: Date()) }
+                                     issuedAt: now - Int64(minutes) * 60_000, outgoing: false, policy: .initial)
+                        if index != 1 { state.markSeen(id, at: Date()) }
+                    }
+                    for (index, minutes) in [(3, 37), (5, 540)] {
+                        let id = UUID()
+                        state.record(.video(retention: .once, playback: .once, durationMS: 8_000),
+                                     id: id, peer: peers[index], issuedAt: now - Int64(minutes) * 60_000,
+                                     outgoing: true, policy: nil, temporaryExpiry: Date() + 3_600)
+                        state.history[id]?.status = .sent
+                        if index == 3 { state.history[id]?.openedBy = [peers[index]] }
                     }
                 }
                 if self == .mixed || self == .history {
@@ -195,6 +200,7 @@ enum SyntheticScenario: String {
             }
             if self == .chats {
                 try await addPhoto(vault, from: me, to: peers[2], time: now - 960_000, outgoing: true)
+                try await addPhoto(vault, from: me, to: peers[4], time: now - 4_080_000, outgoing: true, opened: true)
             }
             if self == .mixed {
                 try await addPhoto(vault, from: peers[0], to: me, time: now - 600_000, outgoing: false)
@@ -303,7 +309,8 @@ enum SyntheticScenario: String {
 
     @MainActor private func addPhoto(_ vault: Vault, from sender: UUID, to recipient: UUID,
                                      time: Int64, outgoing: Bool, seconds: Int? = nil,
-                                     retention: Retention = .saved, group: GroupAudience? = nil) async throws {
+                                     retention: Retention = .saved, group: GroupAudience? = nil,
+                                     opened: Bool = false) async throws {
         let photo = try PhotoCodec.prepare(Self.jpeg())
         let snap = try Snap(senderID: sender, recipientID: recipient, issuedAt: time,
                             digest: photo.digest, key: photo.key, seconds: seconds, retention: retention,
@@ -319,6 +326,7 @@ enum SyntheticScenario: String {
                 state.recordPhoto(StoredPhoto(snap: snap, assetID: asset), outgoing: outgoing)
             }
             if outgoing { state.history[asset]?.status = .sent }
+            if opened { state.history[asset]?.openedBy = [recipient] }
             if self == .blocked {
                 state.record(.text("Private test message"), id: UUID(), peer: sender,
                              issuedAt: time + 1, outgoing: false, policy: .initial)

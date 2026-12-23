@@ -3,6 +3,33 @@ import Observation
 import Synchronization
 import UIKit
 
+// Keep the identity of the authenticated opening through display. The vault
+// may have withdrawn access or removed the copy while a frame was in flight.
+private struct DisplayReceipt: Sendable {
+    let id: UUID
+    let thread: ConversationID
+    let token: UUID
+    let access: ViewingAccess
+
+    init?(_ item: ChatItem, access: ViewingAccess) {
+        guard !item.outgoing, item.openNotified != true, let token = item.openToken else { return nil }
+        self.id = item.id
+        self.thread = item.conversation
+        self.token = token
+        self.access = access
+    }
+
+    func record(in vault: Vault, at now: Date) async {
+        try? await vault.transaction { state, vault in
+            try Task.checkCancellation()
+            guard access.isValid, vault.viewingAccess(for: thread) === access,
+                  let item = state.history[id], item.conversation == thread,
+                  item.openToken == token, item.openNotified != true else { throw Viewer.Failure.unavailable }
+            state.noteSnapDisplayed(id, at: now)
+        }
+    }
+}
+
 private struct Presentation: Sendable {
     let access: ViewingAccess
     let image: CGImage
@@ -11,6 +38,7 @@ private struct Presentation: Sendable {
     let deadline: Date?
     let temporaryExpiry: Date?
     let replay: SealedPhoto?
+    let receipt: DisplayReceipt?
 }
 
 // The spend transaction unlinks the committed ciphertext. Retain protected
@@ -115,7 +143,8 @@ private extension Vault {
             return Presentation(access: access, image: image, seconds: snap.seconds, seenAt: state.history[id]?.seenAt,
                                 deadline: snap.retention == .saved ? state.history[id]?.deadline : nil,
                                 temporaryExpiry: snap.retention == .saved ? nil : expiry,
-                                replay: snap.retention == .replay ? sealed : nil)
+                                replay: snap.retention == .replay ? sealed : nil,
+                                receipt: DisplayReceipt(item, access: access))
         }
     }
 }
@@ -131,7 +160,7 @@ final class Viewer: NSObject {
     private var active = true
     private(set) var generation = UUID()
     private var conversation: VerifiedThread?
-    private var current: (id: UUID, access: ViewingAccess, image: CGImage, deadline: Date?)?
+    private var current: (id: UUID, access: ViewingAccess, image: CGImage, deadline: Date?, receipt: DisplayReceipt?)?
     private var seconds: Int?
     private var endsAt: ContinuousClock.Instant?
     private enum Replay {
@@ -342,7 +371,7 @@ final class Viewer: NSObject {
             pending = (id, view.access, expiry, .photo(sealed, view.seconds))
         }
         let deadline = view.deadline ?? temporaryDeadline(view.temporaryExpiry)
-        current = (id, view.access, view.image, deadline)
+        current = (id, view.access, view.image, deadline, view.receipt)
         seconds = view.seconds
         if let index = conversation?.items.firstIndex(where: { $0.id == id }) {
             conversation?.items[index].seenAt = view.seenAt
@@ -386,10 +415,10 @@ final class Viewer: NSObject {
         checkTime()
         guard replayID != nil, case let .video(grant) = pending?.media else { throw Failure.unavailable }
         pending = nil
-        try present(grant)
+        try present(grant, replay: true)
     }
 
-    private func present(_ grant: VideoGrant) throws {
+    private func present(_ grant: VideoGrant, replay: Bool = false) throws {
         guard active, grant.access === conversation?.access, grant.access.isValid, grant.audioGeneration == audioGeneration,
               grant.item.available(at: wall()) else { throw Failure.unavailable }
         let player = try VideoPlayer(video: grant.video, root: grant.root, metadata: grant.metadata,
@@ -403,6 +432,9 @@ final class Viewer: NSObject {
             dismiss()
             if report { playbackFailed?() }
         }
+        if !replay, let receipt = DisplayReceipt(grant.item, access: grant.access) {
+            player.onFirstFrame = { [weak self] in self?.recordDisplay(receipt) }
+        }
         audio.withLock { $0.active = (grant.access, player) }
         playing = (grant, player)
         schedule(nextSweep)
@@ -413,8 +445,26 @@ final class Viewer: NSObject {
         return expiry
     }
 
+    // Only the revealed Image in an uncovered, visible row calls this.
+    func didDisplayInline(_ item: ChatItem) async {
+        guard !isOpening, !isPresenting, item.content == .photo(retention: .saved, seconds: nil),
+              item.seenAt != nil, canReveal(item), let access = conversation?.access,
+              let receipt = DisplayReceipt(item, access: access) else { return }
+        await receipt.record(in: vault, at: wall())
+    }
+
+    private func recordDisplay(_ receipt: DisplayReceipt) {
+        guard active, !Task.isCancelled else { return }
+        Task { [vault, now = wall()] in await receipt.record(in: vault, at: now) }
+    }
+
     func didDisplay() {
-        guard image != nil, endsAt == nil, let seconds else { return }
+        guard image != nil, endsAt == nil else { return }
+        if let receipt = current?.receipt {
+            current?.receipt = nil
+            recordDisplay(receipt)
+        }
+        guard let seconds else { return }
         let deadline = monotonic() + .seconds(seconds)
         endsAt = deadline
         timer = Task { [weak self] in
@@ -441,7 +491,7 @@ final class Viewer: NSObject {
         self.pending = nil
         let decoded = try PhotoCodec.render(sealed)
         guard pending.access.isValid, wall() < pending.expiry else { throw Failure.unavailable }
-        current = (id, pending.access, decoded, temporaryDeadline(pending.expiry))
+        current = (id, pending.access, decoded, temporaryDeadline(pending.expiry), nil)
         self.seconds = seconds
         return decoded
     }

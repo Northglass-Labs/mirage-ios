@@ -13,6 +13,7 @@ struct LocalState: Codable, Sendable {
                 friendRequestName = nil
                 friendWaits = nil
                 friendDeliveries = nil
+                pendingOpens = nil
                 for id in contacts.keys where contacts[id]?.connectedByLink == true {
                     contacts[id]?.linkConsent = nil
                 }
@@ -47,6 +48,7 @@ struct LocalState: Codable, Sendable {
     }
     var inbox: [StoredPhoto] = []
     var history: [UUID: ChatItem] = [:]
+    var pendingOpens: [UUID: PendingOpen]?
     var statuses: [UUID: SendRecord] = [:]
     var receipts: [Receipt: Int64] = [:]
     var attachmentIDs: Set<UUID> = []
@@ -250,6 +252,14 @@ extension LocalState {
         record(.photo(retention: snap.retention, seconds: snap.seconds), id: photo.id,
                peer: outgoing ? snap.recipientID : snap.senderID, issuedAt: snap.issuedAt,
                outgoing: outgoing, policy: snap.policy, temporaryExpiry: snap.retention == .saved ? nil : expiry)
+        if let token = snap.openToken {
+            if outgoing, let contact = contacts[snap.recipientID] {
+                history[photo.id]?.openTargets = [snap.recipientID: OpenTarget(token: token,
+                    generation: contact.suspensionGeneration, period: nil)]
+            } else if !outgoing {
+                rememberOpenToken(token, for: photo.id, from: snap.senderID)
+            }
+        }
     }
 
     // Record this only after authenticated admission. The receiver's short-lived
@@ -305,7 +315,10 @@ extension LocalState {
 
     mutating func removePhoto(assetID: UUID) {
         inbox.removeAll { $0.assetID == assetID }
-        if history[assetID]?.temporaryExpiry == nil { history.removeValue(forKey: assetID) }
+        if history[assetID]?.temporaryExpiry == nil {
+            history.removeValue(forKey: assetID)
+            pendingOpens?[assetID] = nil
+        }
         for (delivery, record) in statuses where record.assetID == assetID { statuses[delivery]?.assetID = nil }
         releaseIfUnused(assetID)
     }
@@ -428,12 +441,14 @@ extension LocalState {
         for photo in inbox where photo.snap.retention != .saved && photo.snap.expiresAt <= milliseconds {
             removePhoto(assetID: photo.id)
         }
+        pruneOpens(now: milliseconds)
         receipts = receipts.filter { $0.value > milliseconds }
         let temporary = inbox.filter { $0.snap.retention != .saved }.map { $0.snap.expiresAt }
         let invites = friendInvites?.values.map(\.expiresAt) ?? []
         let requests = pendingFriendRequests?.values.map(\.expiresAt) ?? []
         let controls = friendOutbox.values.map(\.expiresAt) + (friendWaits?.values.map(\.expiresAt) ?? [])
-        if let first = (temporary + receipts.values + invites + requests + controls).min() {
+        let opens = pendingOpens?.values.map(\.expiresAt) ?? []
+        if let first = (temporary + receipts.values + invites + requests + controls + opens).min() {
             let deadline = Date(timeIntervalSince1970: Double(first) / 1000)
             next = min(next ?? deadline, deadline)
         }

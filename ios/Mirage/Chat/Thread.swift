@@ -1,6 +1,6 @@
 import Foundation
 
-// The list receives only a timestamp, count and a fixed description.
+// No content, sender, recipient identifiers or receipt tokens reach the list.
 struct ChatActivity: Sendable {
     enum Kind: String, Sendable {
         case queued = "Queued"
@@ -9,21 +9,53 @@ struct ChatActivity: Sendable {
         case timer = "Chat timer changed"
         case messageSent = "Message sent"
         case photoSent = "Photo sent"
+        case videoSent = "Video sent"
         case newMessage = "New message"
         case messageReceived = "Message received"
         case newSnap = "New snap"
         case photoReceived = "Photo received"
+        case newVideo = "New video"
+        case videoReceived = "Video received"
     }
 
     let sent: Date
     let unread: Int
     let kind: Kind
-    var label: String { kind.rawValue }
+    let opened: String?
+
+    // Keep the media type in the spoken label even when the icon supplies it visually.
+    var label: String {
+        guard let opened else { return kind.rawValue }
+        switch kind {
+        case .photoSent: return "Photo \(opened.lowercased())"
+        case .videoSent: return "Video \(opened.lowercased())"
+        default: return "\(kind.rawValue) · \(opened)"
+        }
+    }
+
+    var compactLabel: String {
+        switch kind {
+        case .photoSent, .videoSent: opened ?? "Sent"
+        case .messageSent: "Sent"
+        case .messageReceived, .photoReceived, .videoReceived: "Received"
+        default: label
+        }
+    }
+
+    func age(at now: Date) -> String {
+        let minutes = Int(now.timeIntervalSince(sent) / 60)
+        if minutes < 1 { return "now" }
+        if minutes < 60 { return "\(minutes)m" }
+        if minutes < 1_440 { return "\(minutes / 60)h" }
+        if minutes < 10_080 { return "\(minutes / 1_440)d" }
+        return "\(minutes / 10_080)w"
+    }
 
     init?(_ items: [ChatItem]) {
         guard let latest = items.max(by: ChatItem.earlier) else { return nil }
         sent = latest.sent
         unread = items.count(where: \.isUnread)
+        opened = latest.openedLabel
         kind = switch (latest.content, latest.status) {
         case (_, .queued): .queued
         case (_, .partial): .partial
@@ -31,10 +63,10 @@ struct ChatActivity: Sendable {
         case (.setting, _): .timer
         case (.text, .sent): .messageSent
         case (.photo, .sent): .photoSent
-        case (.video, .sent): .messageSent
+        case (.video, .sent): .videoSent
         case (.text, nil): latest.isUnread ? .newMessage : .messageReceived
         case (.photo, nil): latest.isUnread ? .newSnap : .photoReceived
-        case (.video, nil): latest.isUnread ? .newSnap : .messageReceived
+        case (.video, nil): latest.isUnread ? .newVideo : .videoReceived
         }
     }
 }
@@ -80,6 +112,18 @@ struct VerifiedThread: Sendable {
 }
 
 extension ChatItem {
+    // Only a receipt for sent media counts. Reading our own saved copy has no effect.
+    var openedLabel: String? {
+        guard openedCount > 0, outgoing else { return nil }
+        switch content {
+        case .text, .setting: return nil
+        case .photo, .video: break
+        }
+        guard group != nil else { return status == .sent ? "Opened" : nil }
+        guard let progress, openedCount <= progress.sent else { return nil }
+        return "Opened by \(openedCount) of \(progress.recipients.count)"
+    }
+
     fileprivate static func earlier(_ left: ChatItem, _ right: ChatItem) -> Bool {
         if left.issuedAt != right.issuedAt { return left.issuedAt < right.issuedAt }
         if (left.content == .setting) != (right.content == .setting) { return left.content == .setting }

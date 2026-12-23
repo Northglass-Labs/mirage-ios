@@ -16,6 +16,8 @@ The [Mirage iOS repository](https://github.com/Northglass-Labs/mirage-ios) conta
 
 **22 December 2026 · 0.1.1 (4).** Adds compact chat media markers, a custom recipient sheet, camera lighting and slide-to-zoom while recording. Moves quality selection to camera settings, defaults videos to looping, makes new saved photos inline and updates recording finalization and video compatibility feedback.
 
+**22 December 2026 · 0.1.1 (6).** Aligns full-screen camera framing with photo review, adds a compact activity line to Chats, and adds encrypted photo and video open receipts for direct and group conversations.
+
 ## libsignal and dependencies
 
 libsignal is copyright © 2020–2026 Signal Messenger, LLC. Mirage uses the unmodified Swift package and native iOS XCFramework at version 0.110.0 under [AGPL-3.0-only](https://github.com/signalapp/libsignal/blob/v0.110.0/LICENSE).

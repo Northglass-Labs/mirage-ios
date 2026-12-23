@@ -91,7 +91,7 @@ actor Exchange {
             let snap = try Snap(senderID: me.id, recipientID: peer, issuedAt: issuedAt, digest: photo.digest,
                                 key: photo.key, seconds: seconds, retention: retention,
                                 messageID: delivery, attachmentID: id,
-                                policy: retention == .saved ? contact.policy : nil)
+                                policy: retention == .saved ? contact.policy : nil, openToken: UUID())
             let engine = SignalEngine(id: me.id, records: state.records, pins: [peer: contact.card.identityKey])
             let packet = try engine.seal(JSONEncoder().encode(snap), to: peer)
             state.records = try engine.records()
@@ -115,6 +115,7 @@ actor Exchange {
         try Task.checkCancellation()
         let (account, queue) = try await vault.transaction { state in
             state.pruneFriendLinks(now: clock.milliseconds)
+            state.pruneOpens(now: clock.milliseconds)
             state.receipts = state.receipts.filter { $0.value > clock.milliseconds }
             _ = state.sweepVideoTransfers(at: clock.milliseconds)
             return (try state.enrolled(), state.contacts.flatMap { peer, contact in
@@ -191,6 +192,8 @@ actor Exchange {
         }
         try Task.checkCancellation()
         do { try await syncFriendControls(account: account, clock: clock) }
+        catch { failure = failure ?? error }
+        do { try await syncOpens(account: account, clock: clock, ready: refreshed) }
         catch { failure = failure ?? error }
         // The issuer may have just one free inbox slot. Its confirmation
         // must reach the relay before any chat that depends on it.
@@ -337,17 +340,13 @@ actor Exchange {
                                                       expiry: entry.expiresAt, now: now) {
                         return .acknowledge
                     }
-                    guard let contact = state.contacts[peer], contact.canConfirm || contact.canSend else {
+                    guard let contact = state.contacts[peer], contact.canConfirm || contact.canSend ||
+                            state.hasGroupPeer(peer, in: groupsReady, now: now) else {
                         return state.expectsFriendControl(from: peer, now: now) ? .deferContent : .skip
                     }
-                    if !contact.canSend {
-                        return try state.receiveConfirmation(packet, from: peer, deliveryID: entry.deliveryID,
-                                                             relayExpiry: entry.expiresAt, now: now)
-                            ? .acknowledge : .deferContent
-                    }
                     return try state.receiveChat(packet, from: peer, deliveryID: entry.deliveryID,
-                                                 relayExpiry: entry.expiresAt, now: now)
-                        ? .acknowledge : .skip
+                                                 relayExpiry: entry.expiresAt, now: now, readyGroups: groupsReady)
+                        ? .acknowledge : (contact.canSend ? .skip : .deferContent)
                 }
             }
         }

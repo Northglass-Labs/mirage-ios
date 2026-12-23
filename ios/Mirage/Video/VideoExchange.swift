@@ -139,14 +139,18 @@ extension LocalState {
         let pins = Dictionary(uniqueKeysWithValues: review.peers.map { ($0.id, $0.identityKey) })
         let engine = SignalEngine(id: me.id, records: records, pins: pins)
         var copies: [VideoSend.Copy] = []
+        var targets: [UUID: OpenTarget] = [:]
         var entries: [GroupEntry] = []
         for peer in review.peers {
             let context = try review.context(message: message, owner: peer.id)
+            guard let generation = review.generations[peer.id] else { throw Pairing.Failure.identityChanged }
+            let token = UUID()
+            targets[peer.id] = OpenTarget(token: token, generation: generation, period: context?.owner.period)
             let descriptor = VideoDescriptor(manifest: video.manifest, key: video.key, sender: me, recipient: peer,
                                              context: context, messageID: message, deliveryID: UUID(), issuedAt: now,
                                              expiresAt: expiry, quality: draft.quality, hasAudio: draft.hasAudio,
                                              durationMS: draft.durationMS, retention: retention, playback: playback,
-                                             policy: policy)
+                                             policy: policy, openToken: token)
             try descriptor.validate(sender: me, recipient: peer, context: context, now: now)
             let packet = try engine.seal(JSONEncoder().encode(descriptor), to: peer.id)
             guard (1...65_536).contains(packet.bytes.count) else { throw Relay.Failure.status(413) }
@@ -178,6 +182,7 @@ extension LocalState {
             statuses[message] = SendRecord(recipient: peer, issuedAt: now, status: .queued,
                                            assetID: retention == .saved ? id : nil)
         }
+        history[id]?.openTargets = targets
         videoOutbox[id] = VideoSend(sender: me, messageID: message, expiresAt: expiry, batch: batch, copies: copies,
                                     generations: review.generations, policy: policy, deadline: expiry, progress: progress)
         return message
@@ -185,7 +190,10 @@ extension LocalState {
 
     mutating func removeVideo(assetID: UUID) {
         videos[assetID] = nil
-        if history[assetID]?.temporaryExpiry == nil { history[assetID] = nil }
+        if history[assetID]?.temporaryExpiry == nil {
+            history[assetID] = nil
+            pendingOpens?[assetID] = nil
+        }
         for (message, record) in statuses where record.assetID == assetID { statuses[message]?.assetID = nil }
         if videoOutbox[assetID] == nil { videoAssets[assetID] = nil }
     }
@@ -320,6 +328,7 @@ extension LocalState {
                    outgoing: false, policy: descriptor.policy, temporaryExpiry: expiry)
         }
         videos[id] = descriptor
+        if let token = descriptor.openToken { rememberOpenToken(token, for: id, from: descriptor.sender.id) }
         receipts[message] = descriptor.expiresAt
         videoInbox[id] = nil
     }

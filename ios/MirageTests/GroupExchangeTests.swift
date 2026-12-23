@@ -246,6 +246,65 @@ final class GroupExchangeTests: XCTestCase {
         XCTAssertTrue(try unchanged.receiveGroupConfirmation(pending.packet, expected: proof, relayExpiry: proof.expiresAt))
     }
 
+    func testOpenReceiptsAreScopedToOriginalGroupCopies() async throws {
+        let (a, b, c, roster) = try await setup()
+        let message = try await b.exchange.sendGroup(.photo(photo(), seconds: 4, retention: .saved), expected: roster)
+        try await b.sync()
+        let first = try await b.state()
+        let sent = try XCTUnwrap(first.history.values.first { $0.group?.messageID == message })
+        let targets = try XCTUnwrap(sent.openTargets)
+        XCTAssertEqual(Set(targets.values.map(\.token)).count, 2)
+        XCTAssertFalse(first.canMessage(c.id, in: .direct(c.id)))
+
+        for phone in [c, a] {
+            try await phone.sync()
+            try await phone.vault.transaction { state in
+                let item = try XCTUnwrap(state.history.values.first { $0.group?.messageID == message })
+                XCTAssertEqual(item.openToken, targets[phone.id]?.token)
+                state.markSeen(item.id, at: Date())
+                state.noteSnapDisplayed(item.id, at: Date())
+                XCTAssertEqual(state.pendingOpens?.count, 1)
+            }
+            try await phone.sync()
+            try await b.sync()
+            let updated = try await b.state()
+            XCTAssertEqual(updated.history[sent.id]?.openedCount, phone.id == c.id ? 1 : 2)
+            XCTAssertEqual(updated.history.count, first.history.count)
+            XCTAssertFalse(updated.canMessage(c.id, in: .direct(c.id)))
+        }
+        // A receipt for one recipient cannot be used by another or as a DM.
+        var copy = first
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        let token = try XCTUnwrap(targets[c.id]?.token)
+        for (sender, scope) in [(a.id, Optional(roster.id)), (c.id, nil), (c.id, UUID())] {
+            let notice = SnapOpen(deliveryID: UUID(), expiresAt: now + Snap.lifetimeMilliseconds,
+                                  sender: sender, recipient: b.id, groupID: scope, token: token)
+            _ = try copy.acceptOpen(notice, from: sender, delivery: notice.deliveryID,
+                                    expiry: notice.expiresAt, now: now, ready: [roster.id])
+            XCTAssertEqual(copy.history[sent.id]?.openedCount, 0)
+        }
+    }
+
+    func testLeavingBeforeSyncDropsPendingGroupOpen() async throws {
+        let (_, b, c, roster) = try await setup()
+        _ = try await b.exchange.sendGroup(.photo(photo(), seconds: nil, retention: .saved), expected: roster)
+        try await b.sync()
+        try await c.sync()
+        try await c.vault.transaction { state in
+            let item = try XCTUnwrap(state.inbox.first)
+            state.markSeen(item.id, at: Date())
+            state.noteSnapDisplayed(item.id, at: Date())
+            XCTAssertEqual(state.pendingOpens?.count, 1)
+        }
+        try await c.service.leave(roster.id)
+        try await c.sync()
+        try await b.sync()
+        let after = try await c.state()
+        XCTAssertTrue(after.pendingOpens?.isEmpty != false)
+        let result = try await b.state()
+        XCTAssertTrue(result.history.values.allSatisfy { $0.openedCount == 0 })
+    }
+
     func testSingleHistoryRow() async throws {
         let (a, b, c, roster) = try await setup()
         let message = try await a.exchange.sendGroup(.text("one logical message"), expected: roster)

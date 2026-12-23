@@ -329,7 +329,21 @@ final class IntegrationTests: XCTestCase {
             let image = try await viewer.open(single, now: Date())
             let firstRenderSize = CGSize(width: image.width, height: image.height)
             XCTAssertEqual(firstRenderSize, expectedSize)
+            let downloaded = try await restartedBob.state()
+            XCTAssertNil(downloaded.pendingOpens?[single])
+            let token = try XCTUnwrap(downloaded.history[single]?.openToken)
+            sensitive += [Data(token.uuidString.utf8), Data(token.relayID.utf8), Data("mirage-snap-open-v1".utf8)]
+            viewer.didDisplay()
+            try await restartedBob.vault.waitForOpenReceipt(single)
+            let displayed = try await restartedBob.state()
+            let receipt = try XCTUnwrap(displayed.pendingOpens?[single]?.deliveryID)
             viewer.dismiss()
+            try await restartedBob.sync()
+            evidence += try await inspect(endpoint, packets: [receipt])
+            try await restartedAlice.sync()
+            let acknowledged = try await restartedAlice.state()
+            let sent = try XCTUnwrap(acknowledged.history.values.first { $0.outgoing && $0.temporaryExpiry != nil })
+            XCTAssertEqual(sent.openedBy, [b.id])
             do {
                 _ = try await restartedBob.pairing.relay.authenticated(receiver).post(
                     .fetch, ["deliveryID": delivery.uuidString.lowercased()], as: Empty.self)
@@ -617,6 +631,8 @@ final class IntegrationTests: XCTestCase {
         sensitive.append(Data(body.utf8))
         let text = try await bob.exchange.sendGroup(.text(body), expected: roster)
         try await bob.sync()
+        let firstOpen = try await bob.state()
+        XCTAssertEqual(firstOpen.history[clip.assetID]?.openedBy, [first])
         for phone in [alice, drew] {
             try await phone.sync()
             let state = try await phone.state()
@@ -627,6 +643,9 @@ final class IntegrationTests: XCTestCase {
         try await drew.sync()
         try await drew.expectVideoDenied(d)
         try await checkSavedVideo(drew, delivery: d, send: send, clip: clip, roster: roster)
+        try await bob.sync()
+        let bothOpened = try await bob.state()
+        XCTAssertEqual(bothOpened.history[clip.assetID]?.openedBy, [first, later])
         evidence += try await inspect(endpoint, video: send)
     }
 
@@ -653,6 +672,13 @@ final class IntegrationTests: XCTestCase {
         XCTAssertNotNil(player.layer.player?.currentItem)
         let opened = try await client.state()
         XCTAssertEqual(opened.history[item.id]?.deadline, now + 3600)
+        // The headless player has no surface. Stand in for the visible-frame
+        // callback here. VideoViewerTests exercises the mounted player layer.
+        try await client.vault.transaction { [now] state in
+            state.noteSnapDisplayed(item.id, at: now)
+            XCTAssertNotNil(state.pendingOpens?[item.id])
+        }
+        try await client.sync()
         now += 3600
         try await viewer.sweep()
         XCTAssertNil(viewer.video)

@@ -24,9 +24,9 @@ struct HomeView: View {
         } else {
             VStack(spacing: 0) {
                 TabView(selection: $session.page) {
-                    ChatsView().tag(HomePage.chats)
+                    ChatsView().background(Color.ink).tag(HomePage.chats)
                     CaptureView(thread: nil).tag(HomePage.camera)
-                    StoriesView().tag(HomePage.stories)
+                    StoriesView().background(Color.ink).tag(HomePage.stories)
                 }
                 .tabViewStyle(.page(indexDisplayMode: .never))
                 HStack(spacing: 6) {
@@ -36,10 +36,13 @@ struct HomeView: View {
                 }
                 .padding(6)
                 .background(.white.opacity(0.055), in: Capsule())
-                .overlay(Capsule().stroke(.white.opacity(0.09)))
+                .background(Color.ink.opacity(0.78), in: Capsule())
+                .overlay(Capsule().stroke(.white.opacity(0.14)))
                 .padding(.horizontal, 22).padding(.vertical, 8)
             }
-            .background(Color.ink.ignoresSafeArea())
+            // Page views clip at their bounds. Only the controls belong inside
+            // the pager, so the feed can extend under both the tabs and status bar.
+            .background { CameraBackdrop(thread: nil) }
         }
     }
 

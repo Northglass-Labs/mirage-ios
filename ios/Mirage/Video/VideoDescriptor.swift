@@ -82,11 +82,14 @@ struct VideoDescriptor: Codable, Equatable, Sendable {
     let retention: Retention
     let playback: VideoPlayback
     let policy: ChatPolicy?
+    let openToken: UUID?
 
     init(manifest: VideoManifest, key: Data, sender: Card, recipient: Card, context: GroupMessageContext?,
          messageID: UUID, deliveryID: UUID, issuedAt: Int64, expiresAt: Int64, quality: VideoQuality,
-         hasAudio: Bool, durationMS: Int, retention: Retention, playback: VideoPlayback, policy: ChatPolicy?) {
+         hasAudio: Bool, durationMS: Int, retention: Retention, playback: VideoPlayback, policy: ChatPolicy?,
+         openToken: UUID? = nil) {
         version = 1
+        self.openToken = openToken
         self.manifest = manifest
         self.key = key
         self.sender = sender

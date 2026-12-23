@@ -74,10 +74,9 @@ struct ChatsView: View {
                         }
                         ForEach(rows) { chat in
                             ChatRow(chat: chat, now: clock.date)
-                            Divider().padding(.leading, 68).accessibilityHidden(true)
                         }
                     }
-                    .padding(.horizontal, 20)
+                    .padding(.horizontal, 16)
                 }
             }
             .refreshable { session.sync() }
@@ -115,6 +114,8 @@ struct ChatsView: View {
 
 private struct ChatRow: View {
     @Environment(Session.self) private var session
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @ScaledMetric(relativeTo: .subheadline) private var iconSize = 15.0
     let chat: Chat
     let now: Date
 
@@ -124,45 +125,91 @@ private struct ChatRow: View {
     }
     private var activity: ChatActivity? { chat.activity }
     private var unread: Int { activity?.unread ?? 0 }
-    private var state: String {
+
+    private var state: (label: String, icon: String) {
         switch chat {
-        case .friend(let friend, _): return friend.state
+        case .friend(let friend, _):
+            if friend.changed { return (friend.state, "exclamationmark.shield") }
+            guard friend.canSend else { return (friend.state, friend.waiting ? "clock" : "shield") }
+            return (friend.state, friend.verified ? "checkmark.shield" : "person.2")
         case .group(let group):
-            guard group.active else { return "Archived group" }
-            if let pending = group.pending { return pending.label }
-            if !group.missingChecks.isEmpty { return "Verification needed" }
-            return "\(group.memberCount) members"
+            guard group.active else { return ("Archived group", "archivebox") }
+            if let pending = group.pending { return (pending.label, "clock") }
+            if !group.missingChecks.isEmpty { return ("Verification needed", "exclamationmark.shield") }
+            return ("\(group.memberCount) members", "person.2")
         }
     }
-    private var status: String { activity?.label ?? state }
-    private var icon: String {
-        if let friend {
-            if friend.changed { return "exclamationmark.shield" }
-            guard friend.canSend else { return friend.waiting ? "clock" : "shield" }
-            if activity == nil && !friend.verified { return "person.2" }
-        } else if activity == nil { return "person.2" }
-        switch activity?.kind {
-        case .newSnap: return "camera.fill"
-        case .newMessage: return "bubble.left.fill"
-        case .photoSent, .messageSent: return "arrow.up.right"
-        case .photoReceived: return "camera"
-        case .messageReceived: return "bubble.left"
-        case .timer: return "timer"
-        case .failed: return "exclamationmark.circle"
-        case .queued, .partial: return "clock"
-        case nil: return "checkmark.shield"
+
+    private var subtitle: String {
+        guard let activity else { return state.label }
+        return "\(activity.compactLabel) ·\u{00a0}\(activity.age(at: now))"
+    }
+
+    @ViewBuilder private var icon: some View {
+        let blue = Color(red: 0.33, green: 0.70, blue: 1)
+        let kind = activity?.kind
+        switch kind {
+        case .newMessage, .messageReceived:
+            Image(systemName: kind == .newMessage ? "bubble.left.fill" : "bubble.left")
+                .foregroundStyle(blue)
+        case .photoSent, .videoSent, .messageSent:
+            let accent = kind == .videoSent ? Color.glow : MediaGlyph.photoColor
+            MediaGlyph(outgoing: true, filled: activity?.opened == nil, video: kind == .videoSent, size: iconSize)
+                .foregroundStyle(kind == .messageSent ? blue : accent)
+        case .newSnap, .newVideo, .photoReceived, .videoReceived:
+            let video = kind == .newVideo || kind == .videoReceived
+            MediaGlyph(outgoing: false, filled: kind == .newSnap || kind == .newVideo, video: video, size: iconSize)
+                .foregroundStyle(video ? Color.glow : MediaGlyph.photoColor)
+        case .timer: Image(systemName: "timer")
+        case .failed: Image(systemName: "exclamationmark.circle")
+        case .queued, .partial: Image(systemName: "clock")
+        case nil: Image(systemName: state.icon)
         }
     }
 
     private var description: String {
-        var parts = [status]
+        var parts = [activity?.label ?? state.label]
         if unread > 0 { parts.append("\(unread) unread") }
         if let activity {
+            if activity.kind == .newSnap { parts.append("Photo") }
             parts.append(activity.sent.formatted(.relative(presentation: .named)))
-            parts.append(state)
+            parts.append(state.label)
         }
         if friend == nil { parts.append("Group chat") }
         return parts.joined(separator: ", ")
+    }
+
+    private var name: some View {
+        HStack(spacing: 8) {
+            Text(chat.name)
+                .font(.title3.weight(unread > 0 ? .semibold : .medium))
+                .foregroundStyle(.white)
+                .lineLimit(typeSize.isAccessibilitySize ? nil : 2)
+            if case .group(let group) = chat, activity != nil,
+               !group.active || group.pending != nil || !group.missingChecks.isEmpty {
+                Image(systemName: state.icon).font(.footnote).foregroundStyle(Color.muted)
+            }
+            if unread > 0 {
+                Text("\(unread)").font(.caption.bold()).monospacedDigit()
+                    .padding(.horizontal, 6).frame(minWidth: 20, minHeight: 20).fixedSize()
+                    .background(Color.glow, in: Capsule()).foregroundStyle(Color.ink)
+            }
+        }
+    }
+
+    private var details: some View {
+        let baseline = iconSize * 0.36
+        return VStack(alignment: .leading, spacing: 4) {
+            name
+            HStack(alignment: .firstTextBaseline, spacing: 7) {
+                icon.fontWeight(.semibold)
+                    .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + baseline }
+                Text(subtitle).fontWeight(unread > 0 ? .semibold : .medium)
+            }
+            .font(.subheadline)
+            .foregroundStyle(friend?.changed == true || activity?.kind == .failed ? Color.orange : .muted)
+        }
+        .multilineTextAlignment(.leading)
     }
 
     var body: some View {
@@ -171,71 +218,42 @@ private struct ChatRow: View {
                 if let friend, !friend.canSend { session.path.append(.verify(friend.id)) }
                 else { session.path.append(.conversation(chat.id)) }
             } label: {
-                HStack(spacing: 14) {
+                HStack(spacing: 12) {
                     if let friend {
-                        Initials(name: friend.name, highlighted: unread > 0)
+                        Initials(name: friend.name, highlighted: unread > 0, diameter: 56)
                     } else {
-                        GroupIcon(highlighted: unread > 0)
+                        GroupIcon(highlighted: unread > 0).scaleEffect(1.18)
+                            .frame(width: 64, height: 64)
                     }
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack(spacing: 8) {
-                            Text(chat.name)
-                                .font(.headline.weight(unread > 0 ? .bold : .semibold))
-                                .lineLimit(2)
-                            if unread > 0 {
-                                Text("\(unread)").font(.caption.bold()).monospacedDigit()
-                                    .padding(.horizontal, 5).frame(minWidth: 19, minHeight: 19)
-                                    .background(Color.glow, in: Capsule()).foregroundStyle(Color.ink)
-                            }
-                        }
-                        HStack(spacing: 5) {
-                            Image(systemName: icon).font(.caption.weight(.semibold))
-                            Text(status).fontWeight(unread > 0 ? .semibold : .regular)
-                            if let activity {
-                                Text("·")
-                                Text(relativeTime(activity.sent)).monospacedDigit()
-                            }
-                        }
-                        .font(.subheadline)
-                        .foregroundStyle(friend?.changed == true || activity?.kind == .failed ? .orange :
-                                            unread > 0 ? Color.glow : .muted)
-                    }
+                    details
                     Spacer(minLength: 0)
-                    if friend?.canSend != true {
+                    if friend?.canSend == false {
                         Image(systemName: "chevron.right").font(.footnote.bold()).foregroundStyle(Color.muted)
                             .frame(width: 44)
                     }
                 }
-                .padding(.vertical, 12).contentShape(Rectangle())
+                .padding(.vertical, 9).contentShape(Rectangle())
             }
             .accessibilityLabel(chat.name).accessibilityValue(description)
             if let friend, friend.canSend {
                 Button { session.capture(for: .direct(friend.id)) } label: {
                     Image(systemName: "camera")
                         .font(.title3)
-                        .foregroundStyle(Color.muted)
+                        .foregroundStyle(Color.muted.opacity(0.75))
                         .frame(width: 44, height: 44)
-                        .background(.white.opacity(0.055), in: Circle())
-                        .contentShape(Circle())
+                        .contentShape(Rectangle())
                 }
                 .accessibilityLabel("Send photo to \(friend.name)")
             }
         }
         .buttonStyle(.plain)
     }
-
-    private func relativeTime(_ date: Date) -> String {
-        let minutes = Int(now.timeIntervalSince(date) / 60)
-        if minutes < 1 { return "now" }
-        if minutes < 60 { return "\(minutes)m" }
-        if minutes < 1_440 { return "\(minutes / 60)h" }
-        return "\(minutes / 1_440)d"
-    }
 }
 
 struct Initials: View {
     let name: String
     var highlighted = false
+    var diameter: CGFloat = 46
 
     private var letters: String {
         let parts = name.split(whereSeparator: \.isWhitespace)
@@ -246,18 +264,18 @@ struct Initials: View {
 
     private var tint: Color {
         // Keep the same local name's tint across relaunches and row reordering.
-        let hue = 244 + name.utf8.reduce(0) { (101 * $0 + Int($1)) % 49 }
-        return Color(hue: Double(hue) / 360, saturation: 0.64, brightness: 0.96)
+        let hue = 206 + name.utf8.reduce(0) { (101 * $0 + Int($1)) % 131 }
+        return Color(hue: Double(hue) / 360, saturation: 0.58, brightness: 0.96)
     }
 
     var body: some View {
         Text(letters)
-            .font(.system(.headline, design: .rounded, weight: .bold))
+            .font(.system(.title3, design: .rounded, weight: .semibold))
             .lineLimit(1).minimumScaleFactor(0.5).padding(4)
-            .frame(width: 46, height: 46)
-            .foregroundStyle(tint.mix(with: .white, by: 0.55))
+            .frame(width: diameter, height: diameter)
+            .foregroundStyle(tint.mix(with: .white, by: 0.78))
             .background(
-                LinearGradient(colors: [tint.opacity(0.5), tint.opacity(0.14)],
+                LinearGradient(colors: [tint.opacity(0.68), tint.opacity(0.22)],
                                startPoint: .topLeading, endPoint: .bottomTrailing),
                 in: Circle())
             .padding(4)

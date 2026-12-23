@@ -15,6 +15,7 @@ final class VideoPlayer {
     private var started = false
     private var status: NSKeyValueObservation?
     private var observers: [NSObjectProtocol] = []
+    var onFirstFrame: (() -> Void)?
 
     // allowsExternalPlayback governs video. Check the separate audio route too.
     nonisolated static var usesAirPlay: Bool {
@@ -126,6 +127,14 @@ final class VideoPlayer {
         if output.isMuted || !authorized() { silence() }
     }
 
+    fileprivate func displayedFrame() {
+        guard layer.player === output, output.currentItem?.status == .readyToPlay,
+              !output.isMuted, authorized(), !Self.usesAirPlay else { return }
+        let notify = onFirstFrame
+        onFirstFrame = nil
+        notify?()
+    }
+
     // These AVPlayer operations are nonisolated. Never wait for the main
     // actor, touch the layer, or hold a lock while calling AVFoundation.
     nonisolated func silence() {
@@ -135,6 +144,7 @@ final class VideoPlayer {
 
     func stop() {
         silence()
+        onFirstFrame = nil
         started = true
         layer.player = nil
         layer.removeFromSuperlayer()
@@ -155,6 +165,39 @@ struct VideoSurface: UIViewRepresentable {
 
     final class Surface: UIView {
         weak var videoLayer: AVPlayerLayer?
+        weak var video: VideoPlayer?
+        private var displayLink: CADisplayLink?
+
+        // A player can decode offscreen. Wait for the mounted surface and
+        // a ready frame to coincide on a display refresh, including late mounts.
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            displayLink?.invalidate()
+            displayLink = nil
+            guard window != nil, video?.onFirstFrame != nil else { return }
+            let link = CADisplayLink(target: self, selector: #selector(checkFirstFrame))
+            displayLink = link
+            link.add(to: .main, forMode: .common)
+        }
+
+        @objc private func checkFirstFrame() {
+            defer {
+                if video?.onFirstFrame == nil {
+                    displayLink?.invalidate()
+                    displayLink = nil
+                }
+            }
+            guard let video, video.layer.superlayer === layer, video.layer.isReadyForDisplay,
+                  !video.layer.isHidden, video.layer.opacity > 0, !video.layer.bounds.isEmpty,
+                  let window, window.windowScene?.activationState == .foregroundActive,
+                  convert(bounds, to: window).intersects(window.bounds) else { return }
+            var ancestor: UIView? = self
+            while let view = ancestor {
+                guard !view.isHidden, view.alpha > 0 else { return }
+                ancestor = view.superview
+            }
+            video.displayedFrame()
+        }
 
         override func layoutSubviews() {
             super.layoutSubviews()
@@ -165,6 +208,7 @@ struct VideoSurface: UIViewRepresentable {
     func makeUIView(context: Context) -> Surface {
         let surface = Surface()
         surface.videoLayer = video.layer
+        surface.video = video
         surface.layer.addSublayer(video.layer)
         return surface
     }

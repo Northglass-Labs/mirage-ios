@@ -81,9 +81,10 @@ extension LocalState {
     }
 
     mutating func receiveChat(_ packet: Packet, from peer: UUID, deliveryID: UUID, relayExpiry: Int64?,
-                              now: Int64, confirmationsOnly: Bool = false) throws -> Bool {
+                              now: Int64, confirmationsOnly: Bool = false, readyGroups: Set<UUID> = []) throws -> Bool {
         let me = try enrolled().card
-        guard let contact = contacts[peer], contact.isFriend, !contact.changed,
+        guard let contact = contacts[peer], !contact.changed,
+              contact.isFriend || hasGroupPeer(peer, in: readyGroups, now: now),
               try checkIdentity(packet, from: peer) else {
             return false
         }
@@ -91,6 +92,16 @@ extension LocalState {
         let bytes = try engine.open(packet, from: peer)
         // A friend's request can arrive after its invitation was cancelled.
         guard !FriendControl.hasPrefix(bytes) else { return false }
+        if let opened = try SnapOpen.decode(bytes) {
+            guard let relayExpiry, !confirmationsOnly,
+                  try acceptOpen(opened, from: peer, delivery: deliveryID,
+                                 expiry: relayExpiry, now: now, ready: readyGroups) else { return false }
+            records = try engine.records()
+            receipts[.delivery(sender: peer, id: deliveryID)] = opened.expiresAt
+            return true
+        }
+        // A group-only session grants no authority to chat or verify directly.
+        guard contact.isFriend, confirmationsOnly || contact.canSend || contact.canConfirm else { return false }
         let chat = try JSONDecoder().decode(ChatPacket.self, from: bytes)
         let event = try chat.event(from: contact.card, to: me, delivery: deliveryID,
                                    relayExpiry: relayExpiry ?? chat.expiresAt, now: now)

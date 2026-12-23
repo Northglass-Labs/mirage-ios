@@ -32,7 +32,6 @@ final class Camera {
     private(set) var flashEnabled = false
     private(set) var zoom: CGFloat = 1
     @ObservationIgnored private var maximumZoom: CGFloat = 1
-    var reviewSize: CGSize = .zero
     fileprivate let surface = CameraSurface.Surface()
     @ObservationIgnored private var vault: Vault?
     @ObservationIgnored private var interruptions: [NSObjectProtocol] = []
@@ -50,7 +49,20 @@ final class Camera {
 
     #if DEBUG
     var synthetic: SyntheticScenario?
+    @ObservationIgnored private let simulatedPreview = UIImageView()
     @ObservationIgnored private var generatedVideo: Task<VideoDraft, Error>?
+
+    // Feed the same source through the full-size preview and the photo encoder.
+    private func simulateLens() throws {
+        let bytes = try SyntheticScenario.jpeg()
+        guard let image = UIImage(data: bytes) else { throw PhotoCodec.Failure.invalidImage }
+        simulatedPreview.image = front ? image.withHorizontallyFlippedOrientation() : image
+        simulatedPreview.contentMode = .scaleAspectFill
+        simulatedPreview.clipsToBounds = true
+        simulatedPreview.frame = surface.bounds
+        simulatedPreview.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        surface.addSubview(simulatedPreview)
+    }
     #endif
 
     func start() async {
@@ -62,7 +74,9 @@ final class Camera {
         state = .starting
         #if DEBUG
         if let synthetic {
-            state = synthetic == .denied ? .denied : .ready
+            if synthetic == .denied { state = .denied; return }
+            do { try simulateLens(); state = .ready }
+            catch { state = .unavailable }
             flashAvailable = state == .ready && !front
             return
         }
@@ -117,15 +131,22 @@ final class Camera {
         state = .unavailable
     }
 
-    func capture() async throws -> Data {
+    func capture() async throws -> Draft {
         guard state == .ready, videoID == nil else { throw PhotoCodec.Failure.invalidImage }
+        // Freeze the aspect-fill viewport at shutter time, before awaiting the camera.
+        let framing = surface.bounds.size
         #if DEBUG
-        if synthetic != nil { return try SyntheticScenario.jpeg() }
+        if synthetic != nil {
+            guard let bytes = simulatedPreview.image?.jpegData(compressionQuality: 0.9) else {
+                throw PhotoCodec.Failure.invalidImage
+            }
+            return try await Draft.prepare(bytes, framing: framing)
+        }
         #endif
         let request = generation
         let bytes = try await device.capture(flash: flashEnabled)
         guard request == generation else { throw CancellationError() }
-        return bytes
+        return try await Draft.prepare(bytes, framing: framing)
     }
 
     func useVideoStorage(in vault: Vault) {
@@ -334,14 +355,10 @@ private final class CaptureDevice: NSObject, AVCapturePhotoCaptureDelegate, @unc
                 if session.canAddInput(input) { session.addInput(input) }
                 if session.outputs.isEmpty, session.canAddOutput(output) { session.addOutput(output) }
                 session.commitConfiguration()
-                guard !session.inputs.isEmpty, let connection = output.connection(with: .video) else {
+                guard !session.inputs.isEmpty, output.connection(with: .video) != nil else {
                     return continuation.resume(returning: (false, false))
                 }
                 rotation = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: nil)
-                if connection.isVideoMirroringSupported {
-                    connection.automaticallyAdjustsVideoMirroring = false
-                    connection.isVideoMirrored = front
-                }
                 self.unavailable = unavailable
                 let ready = checkPhotoSession()
                 let flash = ready && device.isFlashAvailable && output.supportedFlashModes.contains(.on)
@@ -390,13 +407,19 @@ private final class CaptureDevice: NSObject, AVCapturePhotoCaptureDelegate, @unc
     func capture(flash: Bool) async throws -> Data {
         try await withCheckedThrowingContinuation { continuation in
             queue.async { [self] in
-                guard recording == nil, checkPhotoSession() else {
+                guard recording == nil, checkPhotoSession(), let connection = output.connection(with: .video) else {
                     return continuation.resume(throwing: PhotoCodec.Failure.invalidImage)
                 }
-                if let angle = rotation?.videoRotationAngleForHorizonLevelCapture,
-                   let connection = output.connection(with: .video),
+                // The interface stays in portrait even when the phone tilts.
+                // Use the preview connection's transform, including after a flip or video.
+                let preview = session.connections.first { $0.videoPreviewLayer != nil }
+                if let angle = preview?.videoRotationAngle ?? rotation?.videoRotationAngleForHorizonLevelCapture,
                    connection.isVideoRotationAngleSupported(angle) {
                     connection.videoRotationAngle = angle
+                }
+                if connection.isVideoMirroringSupported {
+                    connection.automaticallyAdjustsVideoMirroring = false
+                    connection.isVideoMirrored = preview?.isVideoMirrored ?? (lens?.position == .front)
                 }
                 let settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.jpeg])
                 if flash, lens?.isFlashAvailable == true, output.supportedFlashModes.contains(.on) {
@@ -594,10 +617,6 @@ extension CaptureDevice: AVCaptureVideoDataOutputSampleBufferDelegate, AVCapture
             lens.unlockForConfiguration()
         }
         if session.canAddOutput(output) { session.addOutput(output) }
-        if let connection = output.connection(with: .video), connection.isVideoMirroringSupported {
-            connection.automaticallyAdjustsVideoMirroring = false
-            connection.isVideoMirrored = lens?.position == .front
-        }
         session.commitConfiguration()
     }
 

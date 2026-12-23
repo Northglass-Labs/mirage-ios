@@ -73,6 +73,13 @@ struct ChatItem: Identifiable, Codable, Sendable, Equatable {
     var senderGeneration: UUID?
     var directAuthor: UUID?
     var progress: GroupProgress?
+    // Only media sent by clients supporting open receipts has a token.
+    var openToken: UUID?
+    var openGeneration: UUID?
+    var openNotified: Bool?
+    var openTargets: [UUID: OpenTarget]?
+    var openedBy: Set<UUID>?
+    var openedCount: Int { openedBy?.count ?? 0 }
 
     var conversation: ConversationID { group.map { .group($0.groupID) } ?? .direct(peer) }
     var author: UUID? { group?.sender.id ?? directAuthor ?? (outgoing ? nil : peer) }

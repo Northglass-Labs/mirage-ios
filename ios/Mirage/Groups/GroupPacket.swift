@@ -100,6 +100,7 @@ extension LocalState {
         if receipts[message] == nil {
             recordGroup(content, context: context, id: localID, issuedAt: decoded.issuedAt, policy: policy, photo: photo,
                         verifiedSender: contact)
+            if let token = photo?.openToken { rememberOpenToken(token, for: localID, from: peer) }
         }
         records = try engine.records()
         receipts[message] = max(receipts[message] ?? 0, receipt.expiresAt)

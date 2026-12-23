@@ -125,10 +125,12 @@ private extension LocalState {
         let localPhoto: Snap?
         let attachmentID = UUID()
 
-        func snap(_ image: SealedPhoto, to recipient: UUID, seconds: Int?, retention: Retention) throws -> Snap {
+        func snap(_ image: SealedPhoto, to recipient: UUID, seconds: Int?, retention: Retention,
+                  token: UUID? = nil) throws -> Snap {
             try Snap(senderID: me.id, recipientID: recipient, issuedAt: issuedAt, digest: image.digest,
                      key: image.key, seconds: seconds, retention: retention, messageID: message,
-                     attachmentID: attachmentID, policy: retention == .saved ? expected.policy : nil, groupID: id)
+                     attachmentID: attachmentID, policy: retention == .saved ? expected.policy : nil,
+                     groupID: id, openToken: token)
         }
 
         switch content {
@@ -162,6 +164,7 @@ private extension LocalState {
         var entries: [GroupEntry] = []
         var copies: [String: ControlPacket] = [:]
         var generations: [UUID: UUID] = [:]
+        var targets: [UUID: OpenTarget] = [:]
         func context(for recipient: GroupMember) -> GroupMessageContext {
             GroupMessageContext(groupID: id, revision: expected.revision, messageID: message,
                                 sender: sender, owner: recipient)
@@ -180,7 +183,10 @@ private extension LocalState {
                 switch content {
                 case let .text(body): payload = .text(body, expected.policy)
                 case let .photo(image, seconds, retention):
-                    payload = .photo(try snap(image, to: peer, seconds: seconds, retention: retention))
+                    guard let generation = generations[peer] else { throw Pairing.Failure.identityChanged }
+                    let token = UUID()
+                    targets[peer] = OpenTarget(token: token, generation: generation, period: target.period)
+                    payload = .photo(try snap(image, to: peer, seconds: seconds, retention: retention, token: token))
                 case .timer: throw ChatPacket.Failure.invalidPolicy
                 }
                 bytes = try JSONEncoder().encode(GroupPacket(version: 1, context: context(for: target),
@@ -213,5 +219,6 @@ private extension LocalState {
                                         packets: copies, timer: timer.map(PolicyStamp.init), progress: progress)
         recordGroup(event, context: context(for: sender), id: localID, issuedAt: issuedAt,
                     policy: timer ?? (base == nil ? nil : expected.policy), photo: localPhoto, progress: progress)
+        if !targets.isEmpty { history[localID]?.openTargets = targets }
     }
 }

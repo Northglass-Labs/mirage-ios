@@ -727,6 +727,30 @@ final class VideoExchangeTests: XCTestCase {
         XCTAssertFalse(received.canTransferVideo(to: sender.id))
     }
 
+    func testReceivedVideoReceiptSurvivesSpentKeyAndDoesNotChangeReplayPolicy() async throws {
+        let (a, b, _) = try await setup()
+        let clip = try await send(a, to: b)
+        try await drain(a)
+        try await drain(b)
+        try await drain(a)
+        let delivered = try await a.state()
+        XCTAssertEqual(delivered.history[clip.assetID]?.openedCount, 0)
+        try await b.vault.transaction { state in
+            let id = try XCTUnwrap(state.videos.keys.first)
+            _ = try state.consumeVideo(id, in: .direct(a.id), now: Date(), allowReplay: true)
+            XCTAssertNil(state.videos[id])
+            XCTAssertNil(state.pendingOpens?[id])
+            state.noteSnapDisplayed(id, at: Date())
+            XCTAssertNotNil(state.pendingOpens?[id])
+        }
+        try await drain(b)
+        try await drain(a)
+        let received = try await a.state()
+        XCTAssertEqual(received.history[clip.assetID]?.openedBy, [b.id])
+        XCTAssertEqual(received.history[clip.assetID]?.deadline, delivered.history[clip.assetID]?.deadline)
+        XCTAssertTrue(received.videos.isEmpty)
+    }
+
     func testLostAckCannotRestoreSpentView() async throws {
         let (a, b, _) = try await setup()
         _ = try await send(a, to: b)

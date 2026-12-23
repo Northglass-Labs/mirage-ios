@@ -146,14 +146,72 @@ final class HistoryTests: XCTestCase {
         XCTAssertTrue(state.history.isEmpty)
     }
 
+    func testPhotoReceiptChangesStatusWithoutReorderingActivityOrReadingMessages() throws {
+        var photo = ChatItem(id: UUID(), peer: peer, issuedAt: 1_000_000,
+                             content: .photo(retention: .saved, seconds: nil), policy: .initial,
+                             temporaryExpiry: nil, status: .sent, seenAt: sent + 90)
+        let message = ChatItem(id: UUID(), peer: peer, issuedAt: 1_001_000,
+                               content: .text("Private"), policy: .initial, temporaryExpiry: nil)
+        XCTAssertEqual(ChatActivity([photo])?.label, "Photo sent")
+        XCTAssertEqual(ChatActivity([photo])?.compactLabel, "Sent")
+        photo.openedBy = [peer]
+        let opened = try XCTUnwrap(ChatActivity([photo]))
+        XCTAssertEqual(opened.label, "Photo opened")
+        XCTAssertEqual(opened.compactLabel, "Opened")
+        XCTAssertEqual(opened.sent, sent)
+        let latest = try XCTUnwrap(ChatActivity([message, photo]))
+        XCTAssertEqual(latest.label, "New message")
+        XCTAssertEqual(latest.sent, sent + 1)
+        XCTAssertEqual(latest.unread, 1)
+    }
+
+    func testActivityAgeUsesElapsedSendTimeEvenAfterReadingAnOlderSnap() throws {
+        var item = ChatItem(id: UUID(), peer: peer, issuedAt: 1_000_000,
+                            content: .photo(retention: .saved, seconds: nil), policy: .initial,
+                            temporaryExpiry: nil)
+        XCTAssertEqual(ChatActivity([item])?.compactLabel, "New snap")
+        item.seenAt = sent + 2_419_200
+        let activity = try XCTUnwrap(ChatActivity([item]))
+        XCTAssertEqual(activity.compactLabel, "Received")
+        XCTAssertEqual(activity.unread, 0)
+        for (seconds, age) in [(-30, "now"), (59, "now"), (120, "2m"), (32_400, "9h"),
+                               (86_400, "1d"), (604_799, "6d"), (604_800, "1w"), (2_419_200, "4w")] {
+            XCTAssertEqual(activity.age(at: sent + Double(seconds)), age)
+        }
+    }
+
+    func testGroupActivityCountsOpensAgainstOriginalRecipientsAndPreservesDeliveryIssues() {
+        let author = GroupMember(card: Card(id: me, identityKey: Data()), period: UUID())
+        let group = GroupMessageContext(groupID: UUID(), revision: 1, messageID: UUID(),
+                                        sender: author, owner: author)
+        let other = UUID()
+        var item = ChatItem(id: UUID(), peer: group.groupID, issuedAt: 1_000_000,
+                            content: .video(retention: .once, playback: .once, durationMS: 2_000),
+                            policy: nil, temporaryExpiry: nil, status: .sent, group: group,
+                            progress: GroupProgress(recipients: [peer: .sent, other: .sent]))
+        XCTAssertEqual(ChatActivity([item])?.label, "Video sent")
+        item.openedBy = [peer]
+        XCTAssertEqual(ChatActivity([item])?.label, "Video opened by 1 of 2")
+        XCTAssertEqual(ChatActivity([item])?.compactLabel, "Opened by 1 of 2")
+        item.openedBy = [peer, other]
+        XCTAssertEqual(ChatActivity([item])?.label, "Video opened by 2 of 2")
+        item.openedBy = [peer]
+        item.progress?.recipients[other] = .queued
+        item.status = .partial
+        XCTAssertEqual(ChatActivity([item])?.label, "Partially sent · Opened by 1 of 2")
+        item.progress?.recipients[other] = .failed
+        item.status = .failed
+        XCTAssertEqual(ChatActivity([item])?.label, "Send failed · Opened by 1 of 2")
+    }
+
     func testSentMediaFitsOneRowAndOmitsViewingRules() throws {
         let relay = try Relay(base: URL(string: "https://fixture.invalid")!) { _ in
             throw Relay.Failure.invalidEndpoint
         }
         let session = try Session(vault: Vault(namespace: namespace), relay: relay, camera: Camera())
-        func sentMarker(_ content: ChatItem.Content) throws -> Data {
+        func sentMarker(_ content: ChatItem.Content, opened: Bool = false) throws -> Data {
             let item = ChatItem(id: UUID(), peer: peer, issuedAt: 1_000_000, content: content,
-                                policy: nil, temporaryExpiry: nil, status: .sent)
+                                policy: nil, temporaryExpiry: nil, status: .sent, openedBy: opened ? [peer] : nil)
             let row = MessageRow(item: item).environment(session).environment(ThreadControls())
                 .dynamicTypeSize(.large).frame(width: 300)
             let image = try XCTUnwrap(ImageRenderer(content: row).uiImage)
@@ -166,6 +224,9 @@ final class HistoryTests: XCTestCase {
         let video = try sentMarker(.video(retention: .once, playback: .once, durationMS: 8_000))
         XCTAssertEqual(video, try sentMarker(.video(retention: .replay, playback: .loop, durationMS: 23_000)))
         XCTAssertNotEqual(photo, video)
+        XCTAssertNotEqual(photo, try sentMarker(.photo(retention: .once, seconds: 10), opened: true))
+        XCTAssertNotEqual(video, try sentMarker(.video(retention: .once, playback: .once, durationMS: 8_000),
+                                                opened: true))
     }
 
     func testQueuedSavedCopyLosesKeyBeforeDelivery() async throws {

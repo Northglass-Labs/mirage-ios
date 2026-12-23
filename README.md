@@ -6,6 +6,10 @@ Mirage is a SwiftUI messenger for a small circle of friends. Tap the shutter for
 
 This repository contains the iOS client, tests and relay protocol. You can explore the app offline using the simulator. Live messaging requires a compatible relay, which is operated separately.
 
+**Open receipts.** The first time a new photo or video appears on your screen, including a saved photo shown inline, Mirage queues an encrypted receipt for its sender. No receipts go to other group members. Texts, downloads and replays don’t generate receipts. Both people need Build 6 or later for this feature. The relay still sees routing, timing and size.
+
+**Chats.** A filled arrow means sent. A hollow arrow on a photo or video means opened. Groups show the number of recipients who opened it. The time beside the status is the age of the message. Older receipts update the original item without moving it above newer messages.
+
 ## Try the app offline
 
 1. Clone this repository and open [`ios/Mirage.xcodeproj`](ios/Mirage.xcodeproj) in Xcode. Allow Swift Package Manager to fetch the pinned dependencies.
@@ -46,7 +50,7 @@ xcodebuild test -project ios/Mirage.xcodeproj -scheme Mirage \
   -parallel-testing-enabled NO
 ```
 
-To build Mirage 0.1.1 (4) for a device without signing, run this command.
+To build Mirage 0.1.1 (6) for a device without signing, run this command.
 
 ```sh
 xcodebuild build -project ios/Mirage.xcodeproj -scheme Mirage \

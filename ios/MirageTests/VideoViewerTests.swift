@@ -1,4 +1,5 @@
 @preconcurrency import AVFoundation
+import SwiftUI
 import Synchronization
 import UIKit
 import XCTest
@@ -65,7 +66,7 @@ final class VideoViewerTests: XCTestCase {
 
     private func seed(_ vault: Vault, _ retention: Retention, _ playback: VideoPlayback = .once,
                       group: Bool = false, clip: VideoDraft? = nil, durationMS: Int = 200,
-                      bytes: Data = Data(repeating: 1, count: 1024)) async throws -> UUID {
+                      bytes: Data = Data(repeating: 1, count: 1024), openToken: UUID? = nil) async throws -> UUID {
         let files = try vault.videoFiles
         let video: SealedVideo
         if let clip {
@@ -84,10 +85,12 @@ final class VideoViewerTests: XCTestCase {
                                          recipient: me.card, context: context, messageID: message, deliveryID: UUID(),
                                          issuedAt: 1_000_000, expiresAt: 87_400_000, quality: .hd60, hasAudio: clip?.hasAudio ?? false,
                                          durationMS: durationMS, retention: retention, playback: playback,
-                                         policy: retention == .saved ? policy : nil)
+                                         policy: retention == .saved ? policy : nil, openToken: openToken)
         try await vault.transaction(publishingVideo: video) { state in
             state.account = Account(card: me.card, credential: Data(), pending: [])
-            state.contacts[sender.id] = Contact(card: sender.card, isFriend: true, localVerified: true, remoteVerified: true)
+            if state.contacts[sender.id] == nil {
+                state.contacts[sender.id] = Contact(card: sender.card, isFriend: true, localVerified: true, remoteVerified: true)
+            }
             let receipt: Receipt
             if group {
                 let roster = GroupAudience(id: sender.id, revision: 1, members: [sender, me], policy: policy)
@@ -119,6 +122,68 @@ final class VideoViewerTests: XCTestCase {
         let timeout = ContinuousClock.now + .seconds(5)
         while !condition(), ContinuousClock.now < timeout { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertTrue(condition())
+    }
+
+    func testVideoReceiptRequiresAVisibleFirstFrameEvenForALoop() async throws {
+        let vault = try Vault(namespace: namespace)
+        let clip = try await Self.movie(vault.videoFiles)
+        defer { clip.discard() }
+        let id = try await seed(vault, .once, .loop, group: true, clip: clip, openToken: UUID())
+        let viewer = try await viewer(vault, group: true)
+        defer { viewer.leaveConversation() }
+        try await viewer.openVideo(id, now: now)
+        let player = try XCTUnwrap(viewer.video)
+        await player.play()
+        try await waitFor { player.layer.player?.timeControlStatus == .playing }
+        let prepared = try await vault.inspect { state, _ in state.history[id] }
+        XCTAssertEqual(prepared?.seenAt, now)
+        XCTAssertNotEqual(prepared?.openNotified, true)
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = UIHostingController(rootView: VideoSurface(video: player))
+        window.rootViewController?.view.isHidden = true
+        window.isHidden = false
+        defer { window.isHidden = true }
+        try await waitFor { player.layer.isReadyForDisplay }
+        try await Task.sleep(for: .milliseconds(100))
+        let hidden = try await vault.inspect { state, _ in state.history[id] }
+        XCTAssertNotEqual(hidden?.openNotified, true)
+        window.rootViewController?.view.isHidden = false
+        try await vault.waitForOpenReceipt(id)
+    }
+
+    func testVideoReceiptSkipsFailedPlaybackAndReplayAfterCancelledOpening() async throws {
+        let vault = try Vault(namespace: namespace)
+        let clip = try await Self.movie(vault.videoFiles)
+        defer { clip.discard() }
+        let invalid = try await seed(vault, .once, clip: clip, durationMS: 1_000, openToken: UUID())
+        let cancelled = try await seed(vault, .replay, .loop, clip: clip, openToken: UUID())
+        let valid = try await seed(vault, .saved, .loop, clip: clip, openToken: UUID())
+        let viewer = try await viewer(vault)
+        defer { viewer.leaveConversation() }
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        defer { window.isHidden = true }
+        func show(_ player: VideoPlayer) async {
+            window.rootViewController = UIHostingController(rootView: VideoSurface(video: player))
+            window.isHidden = false
+            await player.play()
+        }
+        try await viewer.openVideo(invalid, now: now)
+        await show(try XCTUnwrap(viewer.video))
+        XCTAssertFalse(viewer.isPresenting)
+        try await viewer.openVideo(cancelled, now: now)
+        viewer.dismiss()
+        try viewer.replayVideo()
+        let replay = try XCTUnwrap(viewer.video)
+        await show(replay)
+        try await waitFor { replay.layer.isReadyForDisplay && (replay.layer.player?.currentTime().seconds ?? 0) > 0.05 }
+        viewer.dismiss()
+        try await viewer.openVideo(valid, now: now)
+        await show(try XCTUnwrap(viewer.video))
+        try await vault.waitForOpenReceipt(valid)
+        let notified = try await vault.inspect { state, _ in state.history.values.filter { $0.openNotified == true } }
+        XCTAssertEqual(notified.map(\.id), [valid])
     }
 
     func testIncomingLinkWaitsForVideoPresentationAndReplay() async throws {

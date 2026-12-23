@@ -24,6 +24,7 @@ struct Snap: Codable, Sendable, Equatable {
     let seconds: Int?
     let retention: Retention
     let policy: ChatPolicy?
+    let openToken: UUID?
 
     enum Failure: Error {
         case invalidDescriptor
@@ -32,11 +33,12 @@ struct Snap: Codable, Sendable, Equatable {
     init(senderID: UUID, recipientID: UUID, issuedAt: Int64,
          digest: Data, key: Data, seconds: Int? = 10, retention: Retention = .once,
          messageID: UUID = UUID(), attachmentID: UUID = UUID(), policy: ChatPolicy? = nil,
-         groupID: UUID? = nil) throws {
+         groupID: UUID? = nil, openToken: UUID? = nil) throws {
         let (expiresAt, overflow) = issuedAt.addingReportingOverflow(Self.lifetimeMilliseconds)
         guard !overflow else { throw Failure.invalidDescriptor }
         self.version = groupID == nil ? 1 : 2
         self.groupID = groupID
+        self.openToken = openToken
         self.messageID = messageID
         self.attachmentID = attachmentID
         self.senderID = senderID
@@ -68,6 +70,7 @@ struct Snap: Codable, Sendable, Equatable {
         seconds = try values.decodeIfPresent(Int.self, forKey: .seconds)
         retention = try values.decode(Retention.self, forKey: .retention)
         policy = try values.decodeIfPresent(ChatPolicy.self, forKey: .policy)
+        openToken = try values.decodeIfPresent(UUID.self, forKey: .openToken)
         try validate()
     }
 

@@ -4,6 +4,17 @@ import UIKit
 import XCTest
 @testable import Mirage
 
+extension Vault {
+    func waitForOpenReceipt(_ id: UUID, file: StaticString = #filePath, line: UInt = #line) async throws {
+        let end = ContinuousClock.now + .seconds(3)
+        repeat {
+            if try inspect({ state, _ in state.history[id]?.openNotified == true }) { return }
+            try await Task.sleep(for: .milliseconds(20))
+        } while ContinuousClock.now < end
+        XCTFail("Visible snap did not queue an open receipt", file: file, line: line)
+    }
+}
+
 @MainActor
 final class ViewerTests: XCTestCase {
     private let namespace = UUID()
@@ -33,21 +44,96 @@ final class ViewerTests: XCTestCase {
     }
 
     private func seed(_ vault: Vault, _ retention: Retention, seconds: Int? = nil,
-                      width: CGFloat = 6, outgoing: Bool = false) async throws -> UUID {
+                      width: CGFloat = 6, outgoing: Bool = false, openToken: UUID? = nil) async throws -> UUID {
         let source = UIGraphicsImageRenderer(size: CGSize(width: width, height: 6))
             .jpegData(withCompressionQuality: 1) { $0.fill(CGRect(x: 0, y: 0, width: width, height: 6)) }
         let photo = try PhotoCodec.prepare(source)
         let me = recipient, peer = sender
         let snap = try Snap(senderID: outgoing ? me : peer, recipientID: outgoing ? peer : me, issuedAt: 1_000_000,
-                            digest: photo.digest, key: photo.key, seconds: seconds, retention: retention)
+                            digest: photo.digest, key: photo.key, seconds: seconds, retention: retention,
+                            openToken: openToken)
         let id = UUID()
         try await vault.transaction(staging: photo.ciphertext, id: id) { state in
             state.account = Account(card: Card(id: me, identityKey: Data()), credential: Data(), pending: [])
-            state.contacts[peer] = Contact(card: Card(id: peer, identityKey: Data()),
-                                           isFriend: true, localVerified: true, remoteVerified: true)
+            if state.contacts[peer] == nil {
+                state.contacts[peer] = Contact(card: Card(id: peer, identityKey: Data()),
+                                               isFriend: true, localVerified: true, remoteVerified: true)
+            }
             state.recordPhoto(StoredPhoto(snap: snap, assetID: id), outgoing: outgoing)
         }
         return id
+    }
+
+    func testPhotoReceiptWaitsForFirstDisplayAndIgnoresReplayAndCancellation() async throws {
+        let vault = try Vault(namespace: namespace)
+        let replay = try await seed(vault, .replay, openToken: UUID())
+        let cancelled = try await seed(vault, .once, openToken: UUID())
+        let timed = try await seed(vault, .once, seconds: 1, openToken: UUID())
+        let unlimited = try await seed(vault, .saved, openToken: UUID())
+        let session = try session(vault)
+        await session.refresh()
+        let viewer = session.viewer
+        _ = try await viewer.open(replay, now: wall)
+        viewer.dismiss()
+        _ = try viewer.replay()
+        viewer.didDisplay()
+        viewer.dismiss()
+        _ = try await viewer.open(cancelled, now: wall)
+        session.setActive(false)
+        viewer.didDisplay()
+        let resumed = try self.session(vault)
+        await resumed.refresh()
+        let active = resumed.viewer
+        _ = try await active.open(timed, now: wall)
+        let before = try await vault.inspect { state, _ in state }
+        XCTAssertEqual(before.inbox.map(\.id), [unlimited])
+        XCTAssertEqual(before.history[timed]?.seenAt, wall)
+        XCTAssertFalse(before.history.values.contains { $0.openNotified == true })
+        active.didDisplay()
+        active.didDisplay()
+        try await vault.waitForOpenReceipt(timed)
+        active.dismiss()
+        _ = try await active.open(unlimited, now: wall)
+        active.didDisplay()
+        try await vault.waitForOpenReceipt(unlimited)
+        let notified = try await vault.inspect { state, _ in state.history.values.filter { $0.openNotified == true } }
+        XCTAssertEqual(Set(notified.map(\.id)), [timed, unlimited])
+    }
+
+    func testInlinePhotoReceiptRequiresUncoveredVisibleDecodedImage() async throws {
+        let vault = try Vault(namespace: namespace)
+        let id = try await seed(vault, .saved, openToken: UUID())
+        let hidden = try await seed(vault, .saved, openToken: UUID())
+        let session = try session(vault)
+        await session.refresh()
+        _ = try await session.viewer.preview(id, peer: sender)
+        await session.markSeen(id)
+        await session.markSeen(hidden)
+        let item = try XCTUnwrap(session.thread(for: sender).first { $0.id == id })
+        let offscreen = try XCTUnwrap(session.thread(for: sender).first { $0.id == hidden })
+        XCTAssertTrue(session.canReveal(item))
+        XCTAssertTrue(session.canReveal(offscreen))
+        let controls = ThreadControls()
+        controls.timer = true
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let rows = ScrollView {
+            VStack {
+                MessageRow(item: item)
+                Color.clear.frame(height: 500)
+                MessageRow(item: offscreen)
+            }
+        }.frame(height: 320).environment(session).environment(controls)
+        window.rootViewController = UIHostingController(rootView: rows)
+        window.isHidden = false
+        defer { window.isHidden = true }
+        try await Task.sleep(for: .milliseconds(200))
+        let covered = try await vault.inspect { state, _ in state.history[id] }
+        XCTAssertNotEqual(covered?.openNotified, true)
+        controls.timer = false
+        try await vault.waitForOpenReceipt(id)
+        let prefetched = try await vault.inspect { state, _ in state.history[hidden] }
+        XCTAssertNotEqual(prefetched?.openNotified, true)
     }
 
     func testTextTimerIgnoresBubblePadding() async throws {

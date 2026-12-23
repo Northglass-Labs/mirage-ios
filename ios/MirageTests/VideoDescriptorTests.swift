@@ -154,11 +154,13 @@ final class VideoDescriptorTests: XCTestCase {
                          policy: retention == .saved ? .initial : nil)
             var item = try XCTUnwrap(state.history[id])
             XCTAssertFalse(item.inline)
-            XCTAssertEqual(ChatActivity([item])?.kind, .newSnap)
+            XCTAssertEqual(ChatActivity([item])?.label, "New video")
             item.seenAt = Date()
-            XCTAssertEqual(ChatActivity([item])?.kind, .messageReceived)
+            XCTAssertEqual(ChatActivity([item])?.label, "Video received")
             item.status = .sent
-            XCTAssertEqual(ChatActivity([item])?.kind, .messageSent)
+            XCTAssertEqual(ChatActivity([item])?.label, "Video sent")
+            item.openedBy = [sender.id]
+            XCTAssertEqual(ChatActivity([item])?.label, "Video opened")
         }
         XCTAssertEqual(Inbox(state).blockedCopies(for: .direct(sender.id)).map(\.id), [savedID])
     }

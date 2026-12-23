@@ -225,6 +225,9 @@ final class FlowTests: XCTestCase {
         XCTAssertTrue((app.buttons["Alex Morgan"].value as? String)?.contains("Photo sent") == true)
         XCTAssertEqual(app.buttons["Leo Park"].value as? String, "Waiting for verification")
         snapshot("Chats")
+        XCTAssertTrue((app.buttons["Nia Brooks"].value as? String)?.contains("Video opened") == true)
+        XCTAssertTrue((app.buttons["Oliver Reed"].value as? String)?.contains("Photo opened") == true)
+        XCTAssertTrue((app.buttons["Zoe Kim"].value as? String)?.contains("Video sent") == true)
         XCTAssertFalse(app.buttons["Send photo to Leo Park"].exists)
         app.buttons["Send photo to Maya Chen"].tap()
         XCTAssertTrue(app.staticTexts["To Maya Chen"].waitForExistence(timeout: 4))
@@ -236,6 +239,23 @@ final class FlowTests: XCTestCase {
         app.buttons["Stories"].tap()
         XCTAssertTrue(app.buttons["Stories"].wait(for: \.isSelected, toEqual: true, timeout: 4))
         XCTAssertEqual(app.buttons["Camera"].value as? String, "Off")
+    }
+
+    func testOpenedReceiptsInThreadAndSavedPhotoMetadata() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-mirage-ui", "chats"]
+        app.launch()
+        XCTAssertTrue(app.buttons["Chats"].waitForExistence(timeout: 6))
+        app.buttons["Chats"].tap()
+        app.buttons["Nia Brooks"].tap()
+        XCTAssertTrue(app.staticTexts["Opened"].waitForExistence(timeout: 4))
+        XCTAssertEqual(app.staticTexts["Opened"].value as? String, "Video")
+        snapshot("VideoOpened")
+        app.navigationBars.buttons.firstMatch.tap()
+        app.buttons["Oliver Reed"].tap()
+        XCTAssertTrue(app.images["Saved photo"].waitForExistence(timeout: 4))
+        XCTAssertTrue(app.staticTexts["Opened"].exists)
+        snapshot("SavedPhotoOpened")
     }
 
     func testReplyRetakeCancelAndSend() {

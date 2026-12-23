@@ -9,13 +9,17 @@ struct MessageRow: View {
     @State private var preview: CGImage?
     @State private var failed = false
     @State private var readFailed = false
+    @ScaledMetric(relativeTo: .body) private var markerSize = 20.0
 
     private var savedImage: Bool { item.content == .photo(retention: .saved, seconds: nil) }
 
-    private var readable: Bool {
-        visible && !readFailed && item.isUnread && item.inline && (!savedImage || preview != nil)
-            && !controls.covered && session.alert == nil && !session.viewer.isOpening
+    private var uncovered: Bool {
+        visible && !controls.covered && session.alert == nil && !session.viewer.isOpening
             && !session.viewer.isPresenting && session.isViewing(item.conversation)
+    }
+
+    private var readable: Bool {
+        uncovered && !readFailed && item.isUnread && item.inline && (!savedImage || preview != nil)
     }
 
     private var alignment: HorizontalAlignment {
@@ -68,10 +72,10 @@ struct MessageRow: View {
             }
             if !item.outgoing || item.content == .setting { Spacer(minLength: 32) }
         }
-        .onChange(of: item.progress) {
-            if let status = item.status, session.isViewing(item.conversation),
+        .onChange(of: item.status.map(delivery)) { _, status in
+            if let status, session.isViewing(item.conversation),
                !controls.covered, !session.viewer.isPresenting {
-                AccessibilityNotification.Announcement(delivery(status)).post()
+                AccessibilityNotification.Announcement(status).post()
             }
         }
         .onDisappear {
@@ -181,12 +185,14 @@ struct MessageRow: View {
     }
 
     private func delivery(_ status: SendStatus) -> String {
+        if status == .sent, let opened = item.openedLabel { return opened }
         guard let progress = item.progress, !progress.recipients.isEmpty else { return status.rawValue.capitalized }
         if status == .queued { return "Queued for \(progress.queued)" }
         let sent = "Sent to \(progress.sent) of \(progress.recipients.count)"
         var parts = [sent]
         if progress.failed > 0 { parts.append("\(progress.failed) failed") }
         if progress.queued > 0 { parts.append("\(progress.queued) queued") }
+        if let opened = item.openedLabel { parts.append(opened) }
         return parts.joined(separator: " · ")
     }
 
@@ -250,11 +256,15 @@ struct MessageRow: View {
         ZStack {
             Color.lagoon
             if let preview, revealed {
+                let displayed = uncovered && item.seenAt != nil
                 Image(preview, scale: 1, label: Text("Saved photo"))
                     .resizable().scaledToFill().frame(width: 168, height: 218)
                     .accessibilityHint("Opens full screen")
                     .accessibilityAction(named: "Open photo") { openSnap() }
                     .accessibilityRemoveTraits(.isButton)
+                    .task(id: displayed) {
+                        if displayed { await session.viewer.didDisplayInline(item) }
+                    }
             } else if failed {
                 Label("Open photo", systemImage: "photo")
                     .accessibilityAction { openSnap() }
@@ -289,9 +299,10 @@ struct MessageRow: View {
     }
 
     private func marker(_ title: String, video: Bool, accessory: String? = nil, seconds: Int? = nil) -> some View {
-        let accent = video ? Color.glow : Color(red: 1, green: 0.42, blue: 0.59)
+        let accent = video ? Color.glow : MediaGlyph.photoColor
         return HStack(spacing: 7) {
-            MediaGlyph(outgoing: item.outgoing, unopened: item.isUnread, video: video)
+            MediaGlyph(outgoing: item.outgoing, filled: item.outgoing ? item.openedLabel == nil : item.isUnread,
+                       video: video, size: markerSize)
                 .foregroundStyle(accent)
             Text(title)
                 .font(.subheadline.weight(.semibold))
@@ -333,11 +344,12 @@ struct MessageRow: View {
     }
 }
 
-private struct MediaGlyph: View {
+struct MediaGlyph: View {
+    static let photoColor = Color(red: 1, green: 0.42, blue: 0.59)
     let outgoing: Bool
-    let unopened: Bool
+    let filled: Bool
     let video: Bool
-    @ScaledMetric(relativeTo: .body) private var size = 20.0
+    let size: CGFloat
 
     var body: some View {
         ZStack {
@@ -349,14 +361,14 @@ private struct MediaGlyph: View {
                     path.addLine(to: CGPoint(x: size * 0.17, y: size / 2))
                     path.closeSubpath()
                 }
-                if video {
+                if filled {
+                    arrow
+                } else {
                     // Keep the inner half of the stroke, including the notch.
                     arrow.stroke(style: StrokeStyle(lineWidth: size * 0.18, lineJoin: .miter))
                         .clipShape(arrow)
-                } else {
-                    arrow
                 }
-            } else if unopened {
+            } else if filled {
                 RoundedRectangle(cornerRadius: size * 0.22).fill()
             } else {
                 RoundedRectangle(cornerRadius: size * 0.22).strokeBorder(lineWidth: size * 0.12)
@@ -364,7 +376,7 @@ private struct MediaGlyph: View {
             if video && !outgoing {
                 Image(systemName: "play.fill")
                     .font(.system(size: size * 0.39))
-                    .foregroundStyle(unopened ? Color.ink : Color.glow)
+                    .foregroundStyle(filled ? Color.ink : Color.glow)
             }
         }
         .frame(width: outgoing ? size * 1.15 : size, height: size)

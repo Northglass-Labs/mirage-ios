@@ -149,15 +149,7 @@ struct ReviewView: View {
                 }
                 .frame(width: geometry.size.width, height: geometry.size.height)
                 .clipped()
-                .overlay {
-                    LinearGradient(stops: [
-                        .init(color: .black.opacity(0.3), location: 0),
-                        .init(color: .clear, location: 0.22),
-                        .init(color: .clear, location: 0.69),
-                        .init(color: .black.opacity(0.48), location: 1)
-                    ], startPoint: .top, endPoint: .bottom)
-                    .allowsHitTesting(false)
-                }
+                .overlay { CameraShading() }
             }
             .ignoresSafeArea()
         }
@@ -474,6 +466,18 @@ struct ReviewView: View {
                 await session.sendPhoto(to: friend.id, seconds: viewingSeconds, retention: policy, expectedPolicy: savedTimer)
             }
         }
+    }
+}
+
+struct CameraShading: View {
+    var body: some View {
+        LinearGradient(stops: [
+            .init(color: .black.opacity(0.3), location: 0),
+            .init(color: .clear, location: 0.22),
+            .init(color: .clear, location: 0.69),
+            .init(color: .black.opacity(0.48), location: 1)
+        ], startPoint: .top, endPoint: .bottom)
+        .allowsHitTesting(false)
     }
 }
 

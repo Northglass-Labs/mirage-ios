@@ -314,6 +314,9 @@ private struct ChatTimer: View {
                             .font(.headline).foregroundStyle(.white)
                         Text("On your phone, the countdown starts when you send. For each recipient, it starts when they first see the message or photo, or open a timed photo or video.")
                         Text("No deletion keeps each copy until it’s removed on that phone. View-once and replay snaps keep their own rules.")
+                        Label("Open receipts", systemImage: "eye")
+                            .font(.headline).foregroundStyle(.white)
+                        Text("When a photo or video appears, Mirage sends an encrypted receipt to its sender. This includes photos shown in chat. Text messages don’t send receipts.")
                     }
                     .font(.subheadline).foregroundStyle(Color.muted).lineSpacing(2)
                 }

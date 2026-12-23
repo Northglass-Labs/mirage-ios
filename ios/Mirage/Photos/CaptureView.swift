@@ -19,6 +19,32 @@ extension Retention {
     }
 }
 
+private extension Session {
+    func cameraIsLive(for thread: ConversationID?) -> Bool {
+        guard active, review == nil else { return false }
+        if let thread { return path.last == .capture(thread) }
+        return path.isEmpty && page == .camera
+    }
+}
+
+struct CameraBackdrop: View {
+    @Environment(Session.self) private var session
+    let thread: ConversationID?
+
+    var body: some View {
+        let camera = session.camera
+        ZStack {
+            Color.ink
+            if session.cameraIsLive(for: thread), camera.state != .denied, camera.state != .unavailable {
+                CameraSurface(camera: camera)
+                    .overlay { CameraShading() }
+            }
+        }
+        .ignoresSafeArea()
+        .allowsHitTesting(false)
+    }
+}
+
 struct CaptureView: View {
     @Environment(Session.self) private var session
     @Environment(\.dismiss) private var dismiss
@@ -51,11 +77,7 @@ struct CaptureView: View {
     }
 
     private var camera: Camera { session.camera }
-    private var live: Bool {
-        guard session.active, session.review == nil else { return false }
-        if let thread { return session.path.last == .capture(thread) }
-        return session.path.isEmpty && session.page == .camera
-    }
+    private var live: Bool { session.cameraIsLive(for: thread) }
 
     var body: some View {
         Group {
@@ -63,9 +85,13 @@ struct CaptureView: View {
                 ReviewView(draft: draft, replyTo: thread)
             } else {
                 viewfinder
+                    // A departing review must never mount the shared preview
+                    // while the reply camera is coming back for a retake.
+                    .background {
+                        if let thread { CameraBackdrop(thread: thread) }
+                    }
             }
         }
-        .background(Color.ink.ignoresSafeArea())
         .task(id: live) {
             if live { await restart() }
             else { cancelCapture() }
@@ -111,44 +137,32 @@ struct CaptureView: View {
     }
 
     private var viewfinder: some View {
-        ZStack {
-            if live && camera.state != .denied && camera.state != .unavailable {
-                #if DEBUG
-                if camera.synthetic != nil { Horizon().ignoresSafeArea() }
-                else { CameraSurface(camera: camera).ignoresSafeArea() }
-                #else
-                CameraSurface(camera: camera).ignoresSafeArea()
-                #endif
-                LinearGradient(colors: [.black.opacity(0.55), .clear, .clear, .ink.opacity(0.88)],
-                               startPoint: .top, endPoint: .bottom).ignoresSafeArea()
-            }
-            VStack {
-                if thread != nil {
-                    HStack(spacing: 12) {
-                        Button("Cancel", systemImage: "xmark") { dismiss() }
-                            .labelStyle(.iconOnly).buttonStyle(CircleControl())
-                        Text("To \(title ?? "chat")")
-                            .font(.headline).lineLimit(2)
-                            .padding(.horizontal, 18).frame(minHeight: 44)
-                            .background(.black.opacity(0.65), in: Capsule())
-                        Spacer()
+        VStack {
+            if thread != nil {
+                HStack(spacing: 12) {
+                    Button("Cancel", systemImage: "xmark") { dismiss() }
+                        .labelStyle(.iconOnly).buttonStyle(CircleControl())
+                    Text("To \(title ?? "chat")")
+                        .font(.headline).lineLimit(2)
+                        .padding(.horizontal, 18).frame(minHeight: 44)
+                        .background(.black.opacity(0.65), in: Capsule())
+                    Spacer()
+                    if camera.state == .ready { settings }
+                }
+                .padding()
+            } else {
+                Wordmark().scaleEffect(0.78)
+                    .frame(maxWidth: .infinity, minHeight: 52)
+                    .overlay(alignment: .trailing) {
                         if camera.state == .ready { settings }
                     }
-                    .padding()
-                } else {
-                    Wordmark().scaleEffect(0.78)
-                        .frame(maxWidth: .infinity, minHeight: 52)
-                        .overlay(alignment: .trailing) {
-                            if camera.state == .ready { settings }
-                        }
-                        .padding(16)
-                }
-                if camera.state == .denied || camera.state == .unavailable {
-                    unavailable
-                } else {
-                    Spacer()
-                    shutter
-                }
+                    .padding(16)
+            }
+            if camera.state == .denied || camera.state == .unavailable {
+                unavailable
+            } else {
+                Spacer()
+                shutter
             }
         }
     }
@@ -384,7 +398,7 @@ struct CaptureView: View {
             }
             guard current(id) else { return }
             do {
-                let draft = try await Draft.prepare(camera.capture(), framing: camera.reviewSize)
+                let draft = try await camera.capture()
                 guard !Task.isCancelled, current(id) else { return }
                 session.finishCapture(draft, generation: request)
             } catch {
