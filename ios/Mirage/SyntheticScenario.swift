@@ -359,6 +359,14 @@ enum SyntheticScenario: String {
         case "problem": session.alert = "Couldn’t create a link. Check your connection and storage, then try again."
         case "stories": session.page = .stories
         case "camera": session.page = .camera
+        case "return":
+            session.page = .camera
+            Task {
+                for page in [HomePage.chats, .camera] {
+                    try? await Task.sleep(for: .seconds(2))
+                    withAnimation(.snappy) { session.page = page }
+                }
+            }
         case "later":
             session.page = .camera
             Task {

@@ -174,6 +174,42 @@ final class InterruptedRecordingTests: XCTestCase {
         XCTAssertEqual(try scratch, [], file: file, line: line)
     }
 
+    // MARK: Pages
+
+    /// The picture lies behind the pager, so anything a page leaves behind would hide it.
+    func testTheCameraShowsAgainAfterEveryOtherPage() async throws {
+        try await open()
+        session.page = .camera
+        let window = try XCTUnwrap(window)
+        func picture() -> [UInt8] {
+            let size = CGSize(width: 40, height: 80), format = UIGraphicsImageRendererFormat()
+            format.scale = 1
+            let image = UIGraphicsImageRenderer(size: size, format: format).image { _ in
+                window.drawHierarchy(in: CGRect(origin: .zero, size: size), afterScreenUpdates: true)
+            }
+            // The middle of the screen, away from the controls.
+            var pixels = [UInt8](repeating: 0, count: 20 * 20 * 4)
+            let context = CGContext(data: &pixels, width: 20, height: 20, bitsPerComponent: 8, bytesPerRow: 80,
+                                    space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
+            context?.draw(image.cgImage!.cropping(to: CGRect(x: 10, y: 25, width: 20, height: 20))!,
+                          in: CGRect(x: 0, y: 0, width: 20, height: 20))
+            return pixels
+        }
+        func difference(_ a: [UInt8], _ b: [UInt8]) -> Double {
+            zip(a, b).reduce(0) { $0 + abs(Double($1.0) - Double($1.1)) } / Double(a.count)
+        }
+        try await Task.sleep(for: .seconds(1))
+        let camera = picture()
+        for page in [HomePage.chats, .stories] {
+            withAnimation(.snappy) { session.page = page }
+            try await Task.sleep(for: .seconds(1))
+            XCTAssertGreaterThan(difference(picture(), camera), 20, "\(page) covers the camera")
+            withAnimation(.snappy) { session.page = .camera }
+            try await Task.sleep(for: .seconds(1))
+            XCTAssertLessThan(difference(picture(), camera), 5, "The camera is back after \(page)")
+        }
+    }
+
     // MARK: Inactive and back
 
     func testInactiveEndsTheRecordingOnceAndKeepsItForTheReturn() async throws {

@@ -6,6 +6,10 @@ Mirage is a SwiftUI messenger for a small circle of friends. Tap the shutter for
 
 This repository contains the iOS client, tests and relay protocol. You can explore the app offline using the simulator. Live messaging requires a compatible relay, which is operated separately.
 
+**New in Build 12**
+
+- **Camera.** The picture is back after visiting **Chats** or **Stories**. In Build 11 it stayed blank.
+
 **New in Build 11**
 
 - **Light and dark.** Mirage follows the iPhone’s appearance. Choose one for Mirage alone in **Settings → Appearance**. The camera and opened snaps are always dark.
@@ -125,7 +129,7 @@ xcodebuild test -project ios/Mirage.xcodeproj -scheme Mirage \
   -parallel-testing-enabled NO
 ```
 
-To build Mirage 0.1.1 (11) for a device without signing, run this command.
+To build Mirage 0.1.1 (12) for a device without signing, run this command.
 
 ```sh
 xcodebuild build -project ios/Mirage.xcodeproj -scheme Mirage \

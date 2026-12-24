@@ -15,8 +15,6 @@ enum HomePage: String, CaseIterable {
 struct HomeView: View {
     @Environment(Session.self) private var session
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    /// How far to the right Chats and Stories are, also while swiping.
-    @State private var places: [HomePage: CGFloat] = [:]
 
     var body: some View {
         @Bindable var session = session
@@ -28,12 +26,12 @@ struct HomeView: View {
                 TabView(selection: $session.page) {
                     BarPage(title: "Chats", leading: [settings], trailing: [newGroup, addFriend]) { ChatsView() }
                         .ignoresSafeArea().followsAppearance()
-                        .tracked(.chats, in: $places).tag(HomePage.chats)
+                        .background { FullHeightPager() }.tag(HomePage.chats)
                     CaptureView(thread: nil).safeAreaPadding(.bottom, TabBar.height).alwaysDark()
                         .background { FullHeightPager() }.tag(HomePage.camera)
                     BarPage(title: "Stories") { StoriesView() }
                         .ignoresSafeArea().followsAppearance()
-                        .tracked(.stories, in: $places).tag(HomePage.stories)
+                        .background { FullHeightPager() }.tag(HomePage.stories)
                 }
                 .tabViewStyle(.page(indexDisplayMode: .never))
                 .ignoresSafeArea(.container)
@@ -47,18 +45,9 @@ struct HomeView: View {
                     .allowsHitTesting(!session.recordingLocked)
                     .accessibilityHidden(session.recordingLocked)
             }
-            // The camera's picture stays where it is while its controls move with the pager.
-            .background {
-                CameraBackdrop(thread: nil).alwaysDark()
-                // Behind the bars too, and moving with its page, so neither ever shows the other's color.
-                GeometryReader { geometry in
-                    ForEach([HomePage.chats, .stories], id: \.self) { page in
-                        Color.ink.followsAppearance()
-                            .offset(x: places[page] ?? (page == session.page ? 0 : geometry.size.width))
-                    }
-                }
-                .ignoresSafeArea()
-            }
+            // The camera's picture stays where it is while its controls move with the pager. The other
+            // pages cover it with their own backgrounds. Nothing else may lie between them.
+            .background { CameraBackdrop(thread: nil).alwaysDark() }
         }
     }
 
@@ -132,7 +121,7 @@ private struct BarPage<Content: View>: UIViewControllerRepresentable {
         page.navigationItem.leftBarButtonItems = leading.map(\.item)
         // UIKit starts at the edge.
         page.navigationItem.rightBarButtonItems = trailing.reversed().map(\.item)
-        controller.view.backgroundColor = .clear
+        controller.view.backgroundColor = Tone.ink.color
         controller.navigationBar.prefersLargeTitles = true
         controller.navigationBar.tintColor = Tone.glow.color
         // Lists end above the tab bar and scroll below it.
@@ -166,12 +155,6 @@ private struct FullHeightPager: UIViewRepresentable {
                 view = next.superview
             }
         }
-    }
-}
-
-private extension View {
-    func tracked(_ page: HomePage, in places: Binding<[HomePage: CGFloat]>) -> some View {
-        background { FullHeightPager() }.onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minX } action: { places.wrappedValue[page] = $0 }
     }
 }
 

@@ -26,6 +26,8 @@ The [Mirage iOS repository](https://github.com/Northglass-Labs/mirage-ios) conta
 
 **24 December 2026 · 0.1.1 (11).** Includes the changes of 0.1.1 (10), which was not released on its own: groups without required checks, usernames and nicknames, profiles, adding friends from a group, sending right after an approval, drawing on photos and videos, a default reaction, pasted photos and pinch to zoom. Adds light and dark appearance with a setting, system bars, lists, sheets and buttons, and changing the chat timer from Details.
 
+**24 December 2026 · 0.1.1 (12).** Fixes the camera, which stayed blank after visiting another page.
+
 ## Emoji data
 
 The [emoji list](ios/Mirage/Chat/Emoji.json) is made from Unicode Emoji 17.0 and CLDR 48 data, copyright © 1991–2026 Unicode, Inc., under the [Unicode License v3](ios/Mirage/Settings.bundle/Unicode.plist). The license is also in iOS Settings under **Apps → Mirage → Unicode license**.
