@@ -135,6 +135,35 @@ struct VideoSend: Codable, Sendable {
     }
 }
 
+extension VideoManifest {
+    func fraction(of bytes: Int) -> Double {
+        let total = parts.reduce(0) { $0 + $1.size }
+        return total > 0 ? min(1, Double(bytes) / Double(total)) : 0
+    }
+}
+
+/// What a row says about its own video on the way out.
+enum UploadState: Equatable {
+    case paused, finishing
+    case sending(Double)
+
+    init(_ send: VideoSend, _ manifest: VideoManifest) {
+        if send.retry.after > 0 { self = .paused }
+        else if send.submitted || send.lastPart == manifest.parts.indices.last { self = .finishing }
+        else { self = .sending(manifest.fraction(of: manifest.parts.prefix((send.lastPart ?? -1) + 1).reduce(0) { $0 + $1.size })) }
+    }
+
+    /// `live` is newer than what the vault has. A part that starts again must not take the number back.
+    func text(live: Double?) -> String {
+        switch self {
+        case .paused: "Upload paused. Mirage will retry automatically."
+        case .finishing: "Finishing upload…"
+        // The relay hasn't got all of it until the upload is finishing.
+        case .sending(let stored): "Uploading · \(min(99, Int(max(stored, live ?? 0) * 100)))%"
+        }
+    }
+}
+
 extension VideoDescriptor {
     func sealed(by engine: SignalEngine) throws -> ControlPacket {
         let packet = try engine.seal(JSONEncoder().encode(self), to: recipient.id)
@@ -253,6 +282,8 @@ private struct VideoResults: Decodable, Sendable {
 }
 
 struct VideoTransfer: Sendable {
+    /// Hears which video is uploading and how much of it the relay has or is getting.
+    @TaskLocal static var progress: (@Sendable (UUID, Double) -> Void)?
     enum Failure: Error { case unsupported, unadvertised, duplicate }
     let vault: Vault
     let relay: Relay
@@ -489,7 +520,11 @@ struct VideoTransfer: Sendable {
         guard let current else { return [] }
         if let index = status.missing.first {
             let bytes = try VideoParts.ciphertext(manifest.parts[index], assetID: id, in: vault.videoFiles.committed)
-            try await client.uploadPart(bytes, uploadID: status.uploadID, index: index)
+            let missing = Set(status.missing), report = Self.progress
+            let done = manifest.parts.indices.reduce(0) { $0 + (missing.contains($1) ? 0 : manifest.parts[$1].size) }
+            try await client.uploadPart(bytes, uploadID: status.uploadID, index: index) { sent in
+                report?(id, manifest.fraction(of: done + min(Int(sent), bytes.count)))
+            }
             try await vault.transaction { state in
                 try state.requireCurrentAccount(account)
                 guard state.videoOutbox[id]?.messageID == send.messageID else { return }

@@ -138,12 +138,13 @@ extension LocalState {
         }
         guard !awaitsFriendConfirmation(peer) else { return nil }
         let bytes = try send.assetID.map { try vault.read($0) }
-        let envelope = packet.delivery(to: peer, id: entry.deliveryID, expiresAt: send.batch.expiresAt,
+        var envelope = packet.delivery(to: peer, id: entry.deliveryID, expiresAt: send.batch.expiresAt,
                                        attachment: send.attachmentID, bytes: bytes)
         guard try envelope.digest(sender: owner.id) == entry.digest else {
             finishGroupSend(message, peer: peer, status: .failed)
             return nil
         }
+        envelope.alert = true
         return GroupUpload(groupID: send.batch.groupID, messageID: message, delivery: envelope)
     }
 

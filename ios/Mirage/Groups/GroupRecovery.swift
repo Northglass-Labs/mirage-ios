@@ -55,7 +55,7 @@ extension LocalState {
             packetID = nil
             fresh = false
         } else {
-            guard let contact = contacts[creator], contact.canSend, contact.card.id == creator,
+            guard let contact = contacts[creator], contact.trusted(in: id), contact.card.id == creator,
                   snapshot.copies.count == 1, let copy = snapshot.copies[me.id.relayID]
             else { throw Pairing.Failure.notReady }
             packetID = copy.identifier
@@ -149,7 +149,7 @@ extension LocalState {
         if PolicyStamp(previousPolicy) > PolicyStamp(base) { group.roster.policy = previousPolicy }
         group.pendingPolicy = head.policy
         guard let contact = contacts[peer], contact.card == sender.card, !contact.changed,
-              contact.canSend || verified, let trusted = try? checkIdentity(packet, from: peer) else { return }
+              contact.trusted(in: head.groupID) || verified, let trusted = try? checkIdentity(packet, from: peer) else { return }
         guard trusted else { throw GroupIdentityWarning(peer: peer) }
         let engine = SignalEngine(id: me.id, records: records, pins: [peer: sender.card.identityKey])
         guard let bytes = try? engine.open(packet, from: peer),

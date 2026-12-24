@@ -12,13 +12,15 @@ The [Mirage iOS repository](https://github.com/Northglass-Labs/mirage-ios) conta
 
 **22 December 2026 · Initial public source based on 0.1.0 (1).** This edition removes operator-specific relay and team settings, substitutes example bundle identifiers and a generic camera queue label, adds a client source notice in Settings, and adjusts local testing instructions for the standalone client. The app does not ship a relay implementation.
 
-**22 December 2026 · 0.1.0 (3).** Adds open account setup, single-use friend links with approval, encrypted video for direct and group chats, microphone and disk-space disclosures, updated protocol examples and tests. Updates camera startup, full-screen review and the group creation button. The [Associated Domains template](ios/Configuration/FriendLinks.entitlements.example) supports opening friend links directly. Signing and relay settings remain local.
+**22 December 2026 · 0.1.0 (3).** Adds open account setup, single-use friend links with approval, encrypted video for direct and group chats, microphone and disk-space disclosures, updated protocol examples and tests. Updates camera startup, full-screen review and the group creation button. The [Associated Domains template](ios/Configuration/Mirage.entitlements.example) supports opening friend links directly. Signing and relay settings remain local.
 
 **22 December 2026 · 0.1.1 (4).** Adds compact chat media markers, a custom recipient sheet, camera lighting and slide-to-zoom while recording. Moves quality selection to camera settings, defaults videos to looping, makes new saved photos inline and updates recording finalization and video compatibility feedback.
 
 **22 December 2026 · 0.1.1 (6).** Aligns full-screen camera framing with photo review, adds a compact activity line to Chats, and adds encrypted photo and video open receipts for direct and group conversations.
 
 **23 December 2026 · 0.1.1 (7).** Adds reactions, hands-free recording, longer videos with automatic quality, text on photos and videos, photos from the library, and saving to the camera roll with an encrypted notice to the author. Adds emoji data from Unicode.
+
+**23 December 2026 · 0.1.1 (8).** Adds notifications with an extension that names the friend or group on the phone, a live connection to the relay, a choice of camera lenses, removing a friend, first frames for saved videos and upload percentages. Signing, push and relay settings remain local.
 
 ## Emoji data
 

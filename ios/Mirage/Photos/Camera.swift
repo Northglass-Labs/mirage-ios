@@ -26,6 +26,34 @@ enum RecordingZoom {
     }
 }
 
+/// The lenses of a camera, as the zoom that people know them by. The wide lens is 1×.
+struct LensZoom: Equatable, Sendable {
+    static let single = LensZoom(multiplier: 1, factors: [])
+
+    /// Turns the device's own factor, which starts at 1 for its widest lens, into the one to show.
+    let multiplier: CGFloat
+    /// Empty if there is nothing to choose.
+    let factors: [CGFloat]
+
+    private init(multiplier: CGFloat, factors: [CGFloat]) {
+        self.multiplier = multiplier
+        self.factors = factors
+    }
+
+    /// `native` are the factors at which the middle of a sensor is as sharp as a lens of its own.
+    init(multiplier: CGFloat, switchOvers: [CGFloat], native: [CGFloat], maximum: CGFloat) {
+        func shown(_ factor: CGFloat) -> CGFloat { (factor * multiplier * 10).rounded() / 10 }
+        let double = native.map(shown).filter { $0 == 2 }
+        let factors = Set(([1] + switchOvers).filter { $0 <= maximum }.map(shown) + double).sorted()
+        self.multiplier = multiplier
+        self.factors = factors.count > 1 ? factors : []
+    }
+
+    static func text(_ factor: CGFloat) -> String {
+        Double(factor).formatted(.number.precision(.fractionLength(0...1))) + "×"
+    }
+}
+
 /// The writing of a clip. Whoever ended the recording can cancel it, until someone else keeps the clip.
 private final class ClipEnding: Sendable {
     private let task: Task<VideoDraft, Error>
@@ -56,6 +84,10 @@ final class Camera {
     private(set) var flashAvailable = false
     private(set) var flashEnabled = false
     private(set) var zoom: CGFloat = 1
+    /// To choose from, such as 0.5×, 1× and 4×. Empty for a camera with one lens.
+    private(set) var lenses: [CGFloat] = []
+    /// The chosen one. A slide zooms in from here. It stays until the camera is flipped.
+    private(set) var lens: CGFloat = 1
     @ObservationIgnored private var maximumZoom: CGFloat = 1
     fileprivate let surface = CameraSurface.Surface()
     @ObservationIgnored private var vault: Vault?
@@ -126,18 +158,36 @@ final class Camera {
             do { try simulateLens(); state = .ready }
             catch { state = .unavailable }
             flashAvailable = state == .ready && !front
+            offer(state == .ready && !front ? [0.5, 1, 2, 4] : [])
             return
         }
         #endif
         let authorized = await AVCaptureDevice.requestAccess(for: .video)
         guard request == generation, !Task.isCancelled else { return }
         guard authorized else { state = .denied; return }
-        let setup = await device.start(front: front) { [weak self] in
+        let setup = await device.start(front: front, zoom: lens) { [weak self] in
             self?.photoUnavailable(for: request)
         }
         guard request == generation else { return }
         flashAvailable = setup.flash
+        offer(setup.lenses)
         state = setup.ready ? .ready : .unavailable
+    }
+
+    private func offer(_ factors: [CGFloat]) {
+        lenses = factors
+        if !factors.contains(lens) { lens = 1 }
+        if videoID == nil { zoom = lens }
+    }
+
+    func choose(lens factor: CGFloat) {
+        guard state == .ready, lenses.contains(factor), finishing == nil else { return }
+        lens = factor
+        zoom = factor
+        #if DEBUG
+        if synthetic != nil { return }
+        #endif
+        device.choose(lens: factor)
     }
 
     func toggleFlash() {
@@ -147,7 +197,7 @@ final class Camera {
 
     func zoomVideo(travel: CGFloat) {
         guard let id = videoID, finishing == nil else { return }
-        let factor = RecordingZoom.factor(travel: travel, maximum: maximumZoom)
+        let factor = lens * RecordingZoom.factor(travel: travel, maximum: maximumZoom / lens)
         guard factor != zoom else { return }
         zoom = factor
         #if DEBUG
@@ -159,6 +209,7 @@ final class Camera {
     func flip() async {
         guard videoID == nil else { return }
         front.toggle()
+        lens = 1
         await start()
     }
 
@@ -386,7 +437,7 @@ final class Camera {
         filmed = false
         finishing = nil
         maximumZoom = 1
-        zoom = 1
+        zoom = lens
         for observer in interruptions { NotificationCenter.default.removeObserver(observer) }
         interruptions.removeAll()
     }
@@ -469,17 +520,47 @@ private final class CaptureDevice: NSObject, AVCapturePhotoCaptureDelegate, @unc
     private var pending: [Int64: CheckedContinuation<Data, Error>] = [:]
     private var recording: Recording?
     private var unavailable: (@MainActor @Sendable () -> Void)?
+    private var lensZoom = LensZoom.single
+    // What to go back to after a clip, or after a change of format.
+    private var chosen: CGFloat = 1
 
-    func start(front: Bool, unavailable: @escaping @MainActor @Sendable () -> Void) async -> (ready: Bool, flash: Bool) {
+    /// The combined back camera changes lens by its zoom factor alone, without a gap in a recording.
+    private static func camera(front: Bool) -> AVCaptureDevice? {
+        let back: [AVCaptureDevice.DeviceType] = [.builtInTripleCamera, .builtInDualWideCamera, .builtInDualCamera]
+        return (front ? [] : back).lazy.compactMap { AVCaptureDevice.default($0, for: .video, position: .back) }.first
+            ?? AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: front ? .front : .back)
+    }
+
+    /// The device must be locked for configuration.
+    private func setZoom(_ shown: CGFloat, on lens: AVCaptureDevice) {
+        let maximum = min(lens.activeFormat.videoMaxZoomFactor, lens.maxAvailableVideoZoomFactor)
+        lens.videoZoomFactor = max(lens.minAvailableVideoZoomFactor, min(shown / lensZoom.multiplier, maximum))
+    }
+
+    private func returnToLens() {
+        dispatchPrecondition(condition: .onQueue(queue))
+        guard let lens, (try? lens.lockForConfiguration()) != nil else { return }
+        setZoom(chosen, on: lens)
+        lens.unlockForConfiguration()
+    }
+
+    func choose(lens factor: CGFloat) {
+        queue.async { [self] in
+            if let recording, recording.stopped || recording.recorder.drainingAudio { return }
+            chosen = factor
+            returnToLens()
+        }
+    }
+
+    func start(front: Bool, zoom: CGFloat,
+               unavailable: @escaping @MainActor @Sendable () -> Void) async -> (ready: Bool, flash: Bool, lenses: [CGFloat]) {
         await withCheckedContinuation { continuation in
             queue.async { [self] in
                 self.unavailable = nil
                 discardRecording()
                 if session.isRunning { session.stopRunning() }
-                guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video,
-                                                           position: front ? .front : .back),
-                      let input = try? AVCaptureDeviceInput(device: device) else {
-                    return continuation.resume(returning: (false, false))
+                guard let device = Self.camera(front: front), let input = try? AVCaptureDeviceInput(device: device) else {
+                    return continuation.resume(returning: (false, false, []))
                 }
                 session.beginConfiguration()
                 session.sessionPreset = .photo
@@ -488,14 +569,22 @@ private final class CaptureDevice: NSObject, AVCapturePhotoCaptureDelegate, @unc
                 if session.outputs.isEmpty, session.canAddOutput(output) { session.addOutput(output) }
                 session.commitConfiguration()
                 guard !session.inputs.isEmpty, output.connection(with: .video) != nil else {
-                    return continuation.resume(returning: (false, false))
+                    return continuation.resume(returning: (false, false, []))
                 }
+                lensZoom = front ? .single : LensZoom(
+                    multiplier: device.displayVideoZoomFactorMultiplier,
+                    switchOvers: device.virtualDeviceSwitchOverVideoZoomFactors.map { CGFloat(truncating: $0) },
+                    native: device.activeFormat.secondaryNativeResolutionZoomFactors,
+                    maximum: device.maxAvailableVideoZoomFactor)
+                chosen = lensZoom.factors.contains(zoom) ? zoom : 1
+                // A combined camera starts at its widest lens.
+                returnToLens()
                 rotation = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: nil)
                 self.unavailable = unavailable
                 let ready = checkPhotoSession()
                 let flash = ready && device.isFlashAvailable && output.supportedFlashModes.contains(.on)
                     && device.isTorchAvailable && device.isTorchModeSupported(.on)
-                continuation.resume(returning: (ready, flash))
+                continuation.resume(returning: (ready, flash, lensZoom.factors))
             }
         }
     }
@@ -684,7 +773,8 @@ extension CaptureDevice: AVCaptureVideoDataOutputSampleBufferDelegate, AVCapture
                         lens.unlockForConfiguration()
                     }
                     watchFrames(id, startBy: .now + .seconds(3))
-                    continuation.resume(returning: min(format.videoMaxZoomFactor, lens.maxAvailableVideoZoomFactor))
+                    continuation.resume(returning: min(format.videoMaxZoomFactor, lens.maxAvailableVideoZoomFactor)
+                        * lensZoom.multiplier)
                 } catch {
                     if recording?.id == id {
                         discardRecording()
@@ -721,6 +811,7 @@ extension CaptureDevice: AVCaptureVideoDataOutputSampleBufferDelegate, AVCapture
         lens.isVideoHDREnabled = false
         lens.activeVideoMinFrameDuration = interval
         lens.activeVideoMaxFrameDuration = interval
+        setZoom(chosen, on: lens)
         lens.unlockForConfiguration()
 
         let video = clip.video
@@ -755,8 +846,7 @@ extension CaptureDevice: AVCaptureVideoDataOutputSampleBufferDelegate, AVCapture
             guard let clip = recording, clip.id == id, !clip.stopped, !clip.recorder.drainingAudio, let lens,
                   (try? lens.lockForConfiguration()) != nil else { return }
             defer { lens.unlockForConfiguration() }
-            let maximum = min(lens.activeFormat.videoMaxZoomFactor, lens.maxAvailableVideoZoomFactor)
-            lens.videoZoomFactor = max(lens.minAvailableVideoZoomFactor, min(factor, maximum))
+            setZoom(factor, on: lens)
             clip.changedLens = true
         }
     }
@@ -766,7 +856,7 @@ extension CaptureDevice: AVCaptureVideoDataOutputSampleBufferDelegate, AVCapture
         guard clip.changedLens, let lens, (try? lens.lockForConfiguration()) != nil else { return }
         defer { lens.unlockForConfiguration() }
         if lens.hasTorch, lens.isTorchModeSupported(.off) { lens.torchMode = .off }
-        lens.videoZoomFactor = max(1, lens.minAvailableVideoZoomFactor)
+        setZoom(chosen, on: lens)
         clip.changedLens = false
     }
 
@@ -788,6 +878,7 @@ extension CaptureDevice: AVCaptureVideoDataOutputSampleBufferDelegate, AVCapture
         }
         if session.canAddOutput(output) { session.addOutput(output) }
         session.commitConfiguration()
+        returnToLens() // The photo format can start at the widest lens again.
     }
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer,

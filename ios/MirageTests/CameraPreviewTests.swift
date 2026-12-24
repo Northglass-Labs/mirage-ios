@@ -71,6 +71,15 @@ final class CameraPreviewTests: XCTestCase {
         travel = []
         drag([-900, -890])
         XCTAssertEqual(travel, [0, 10])
+        control.show(zoom: 4, lens: 4)
+        travel = []
+        drag([5])
+        XCTAssertEqual(travel, [5], "A new lens starts over")
+        control.show(zoom: 4.2, lens: 4)
+        drag([5])
+        control.show(zoom: 4, lens: 4)
+        drag([5])
+        XCTAssertEqual(travel, [5, 10, 5], "So does the chosen one after a drag")
         XCTAssertEqual(RecordingZoom.factor(travel: 268, maximum: 6), 6)
         XCTAssertFalse(control.gestureRecognizerShouldBegin(UIPanGestureRecognizer()), "A swipe would leave the camera")
     }
@@ -86,7 +95,60 @@ final class CameraPreviewTests: XCTestCase {
         XCTAssertEqual(RecordingZoom.factor(travel: 120, maximum: 1), 1)
     }
 
+    // Factors as each kind of iPhone reports them. The widest lens is always 1 to the device.
+    func testLensesAreNamedByTheZoomPeopleKnow() {
+        func lenses(_ multiplier: CGFloat, _ switchOvers: [CGFloat], native: [CGFloat] = [], maximum: CGFloat = 100) -> [CGFloat] {
+            LensZoom(multiplier: multiplier, switchOvers: switchOvers, native: native, maximum: maximum).factors
+        }
+        XCTAssertEqual(lenses(0.5, [2, 8], native: [4, 16]), [0.5, 1, 2, 4], "Wide, ultra wide and a 4× lens")
+        XCTAssertEqual(lenses(0.5, [2, 10], native: [4]), [0.5, 1, 2, 5])
+        XCTAssertEqual(lenses(0.5, [2, 6]), [0.5, 1, 3])
+        XCTAssertEqual(lenses(0.5, [2]), [0.5, 1])
+        XCTAssertEqual(lenses(1, [2], native: [2]), [1, 2], "A lens isn't offered twice")
+        XCTAssertEqual(lenses(1, [], native: [2]), [1, 2])
+        XCTAssertEqual(lenses(1, []), [], "Nothing to choose")
+        XCTAssertEqual(lenses(0.5, [2, 8], maximum: 6), [0.5, 1])
+        XCTAssertEqual([0.5, 1, 4, 12.34].map(LensZoom.text), ["0.5×", "1×", "4×", "12.3×"])
+    }
+
     #if DEBUG
+    @MainActor
+    func testAChosenLensStaysForTheNextCaptureAndSlidesZoomFromIt() async throws {
+        let namespace = UUID()
+        defer {
+            DeviceKey(account: namespace.uuidString).rollbackCreation()
+            try? FileManager.default.removeItem(at: URL.applicationSupportDirectory.appending(path: namespace.uuidString))
+        }
+        let camera = Camera()
+        camera.synthetic = .capture
+        camera.useVideoStorage(in: try Vault(namespace: namespace))
+        await camera.start()
+        defer { camera.stop() }
+        XCTAssertEqual(camera.lenses, [0.5, 1, 2, 4])
+        camera.choose(lens: 3)
+        XCTAssertEqual(camera.lens, 1, "There is no such lens")
+        camera.choose(lens: 0.5)
+        XCTAssertEqual(camera.zoom, 0.5)
+        try await camera.beginVideo(audio: false)
+        camera.zoomVideo(travel: 0)
+        XCTAssertEqual(camera.zoom, 0.5)
+        camera.zoomVideo(travel: 268)
+        XCTAssertEqual(camera.zoom, 3)
+        camera.choose(lens: 2)
+        XCTAssertEqual(camera.zoom, 2, "Another lens during a recording")
+        camera.zoomVideo(travel: 268)
+        XCTAssertEqual(camera.zoom, 6, "The synthetic lens limit")
+        camera.cancelVideo()
+        XCTAssertEqual(camera.zoom, 2)
+        await camera.start()
+        XCTAssertEqual(camera.lens, 2)
+        await camera.flip()
+        XCTAssertEqual(camera.lenses, [])
+        XCTAssertEqual(camera.zoom, 1)
+        await camera.flip()
+        XCTAssertEqual(camera.lens, 1)
+    }
+
     @MainActor
     func testLightingAndZoomDoNotLeakIntoAnotherCapture() async throws {
         let namespace = UUID()

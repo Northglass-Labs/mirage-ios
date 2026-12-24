@@ -126,6 +126,7 @@ final class IntegrationTests: XCTestCase {
         try await checkDirectRoundTrip(fixture)
         try await checkGroupRoundTrip(fixture)
         try await checkSavedMedia(fixture)
+        try await checkLiveConnection(fixture)
         try await exerciseFriendLink(fixture)
         for name in ["worker.log", "debug.log", "xcode.log"] {
             let log = try Data(contentsOf: root.appending(path: name))
@@ -181,6 +182,35 @@ final class IntegrationTests: XCTestCase {
     private struct Listing: Decodable {
         struct Entry: Decodable { let sender: UUID, deliveryID: UUID, hasAttachment: Bool }
         let entries: [Entry]
+    }
+
+    /// The app's own socket against the real Worker.
+    private func checkLiveConnection(_ fixture: Fixture) async throws {
+        let alice = try Client(aliceNamespace, fixture.endpoint), bob = try Client(bobNamespace, fixture.endpoint)
+        let stream = try await bob.exchange.live()
+        let events = try XCTUnwrap(stream)
+        let to = try await bob.state().enrolled().card.id
+        let sender = try await alice.state()
+        let policy = try XCTUnwrap(sender.contacts[to]).policy
+        let heard = expectation(description: "heard of the delivery")
+        let listener = Task {
+            var connected = false
+            for try await event in events {
+                switch event {
+                case .alive where !connected:
+                    connected = true
+                    _ = try await alice.exchange.sendText("Now", to: to, expectedPolicy: policy)
+                    try await alice.sync()
+                case .alive: break
+                case .changed:
+                    XCTAssertTrue(connected)
+                    return heard.fulfill()
+                }
+            }
+        }
+        await fulfillment(of: [heard], timeout: 15)
+        listener.cancel()
+        try await bob.sync()
     }
 
     private func exerciseFriendLink(_ fixture: Fixture) async throws {

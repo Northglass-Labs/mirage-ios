@@ -52,7 +52,7 @@ struct GroupService: Sendable {
                   expected != nil || peers.count >= 2 else { throw Failure.invalidSelection }
             var generations: [UUID: UUID] = [:]
             for peer in peers {
-                guard let contact = state.contacts[peer], contact.canSend else { throw Failure.invalidSelection }
+                guard let contact = state.contacts[peer], contact.trusted(in: id) else { throw Failure.invalidSelection }
                 generations[peer] = contact.suspensionGeneration
             }
             return (account, generations)
@@ -71,7 +71,7 @@ struct GroupService: Sendable {
             var members = [expected?.member(me.id) ?? GroupMember(card: me, period: UUID())]
             var pins: [UUID: Data] = [:]
             for peer in peers {
-                guard let contact = state.contacts[peer], contact.card.id == peer, contact.canSend,
+                guard let contact = state.contacts[peer], contact.card.id == peer, contact.trusted(in: id),
                       contact.suspensionGeneration == generations[peer] else { throw Pairing.Failure.identityChanged }
                 pins[peer] = contact.card.identityKey
                 if let old = expected?.member(peer) {
@@ -138,7 +138,7 @@ struct GroupService: Sendable {
             guard try state.enrolled().card == account.card, change.owner == account.card,
                   state.pendingGroupChanges?[id]?.request.changeID == request.changeID else { throw Failure.conflict }
             return change.generations.allSatisfy { peer, generation in
-                state.contacts[peer]?.suspensionGeneration == generation && state.contacts[peer]?.canSend == true
+                state.contacts[peer]?.suspensionGeneration == generation && state.contacts[peer]?.trusted(in: id) == true
             }
         }
         guard valid else {

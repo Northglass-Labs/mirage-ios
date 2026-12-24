@@ -6,6 +6,16 @@ Mirage is a SwiftUI messenger for a small circle of friends. Tap the shutter for
 
 This repository contains the iOS client, tests and relay protocol. You can explore the app offline using the simulator. Live messaging requires a compatible relay, which is operated separately.
 
+**New in Build 8**
+
+- **Notifications.** Get one for messages, photos, videos and friend requests. It names the friend or group, never the content.
+- **Faster updates.** While Mirage is open, messages and group changes appear almost at once.
+- **Lenses.** Tap a zoom level such as 0.5×, 1× or 4×. The choices depend on the iPhone.
+- **Remove a friend.** Open **Details** in a chat. Groups you share go on.
+- **Saved videos.** A video you sent as **Save in chat** shows its first frame in the chat.
+
+Build 8 needs a relay that knows its [notification and connection routes](contract/v1.json). An older relay may refuse its messages.
+
 **New in Build 7**
 
 - **Longer videos.** There is no quality setting or fixed length. A clip can be up to 500 MB, about 8 minutes. Clips of up to 60 seconds and 100 MB stay in 4K when the camera supports it. Others become 1080p.
@@ -35,13 +45,15 @@ Hold the shutter and slide up to zoom in, slide down to zoom out, and release to
 
 ## Connect a test device
 
-Select your own team and a unique bundle identifier in **Signing & Capabilities**. In the Mirage target’s **Build Settings**, add the user-defined setting `MIRAGE_RELAY_URL` with the HTTPS base URL of your test relay. Every relay URL must omit credentials, queries and fragments. For friend links, also omit the port and path. Use a bare HTTPS origin such as `https://relay.example`. The value is embedded in the app. Keep signing settings local.
+Select your own team for Mirage and MirageNotify in **Signing & Capabilities**, and set the project’s `MIRAGE_APP_ID` build setting to a unique bundle identifier. The notification extension derives its own from it. In the Mirage target’s **Build Settings**, add the user-defined setting `MIRAGE_RELAY_URL` with the HTTPS base URL of your test relay. Every relay URL must omit credentials, queries and fragments. For friend links, also omit the port and path. Use a bare HTTPS origin such as `https://relay.example`. The value is embedded in the app. Keep signing settings local.
 
 Enable a device passcode, install the app from Xcode and tap **Get started**. Mirage creates a new device account without a code. If setup is interrupted, tap **Retry setup** on the same phone. Updating an existing account preserves its identity. To connect in person, choose **Chats → Add a friend → Add in person**, exchange cards and verify each other’s codes. A group supports up to 16 people, including the creator. Members can verify each other for the group without becoming direct contacts.
 
 To connect remotely, choose **Add a friend → Share a link** and send the single-use link privately. The other person uses **Paste link** to review the link and send a request. You can approve or decline it in **Chats**. Both the request and your approval must happen within 24 hours of link creation. Anyone with the link can request a connection, and names are self-reported. After connecting you can compare codes separately to verify identity.
 
-**Paste link** works without Universal Links. To open links directly in the app, enable Associated Domains for your app ID, copy the [entitlements template](ios/Configuration/FriendLinks.entitlements.example) to a local `.entitlements` file and point `CODE_SIGN_ENTITLEMENTS` at that copy. Set `MIRAGE_FRIEND_LINK_HOST` to the matching hostname alone (for example, `relay.example`). The host must serve an `apple-app-site-association` file for your app and the `/add` path.
+**Paste link** works without Universal Links. To open links directly in the app, enable Associated Domains for your app ID, copy the [entitlements template](ios/Configuration/Mirage.entitlements.example) to a local `.entitlements` file and point `CODE_SIGN_ENTITLEMENTS` at that copy. Set `MIRAGE_FRIEND_LINK_HOST` to the matching hostname alone (for example, `relay.example`). The host must serve an `apple-app-site-association` file for your app and the `/add` path.
+
+For notifications, add Push Notifications and App Groups to both app IDs and use local copies of the app template and the [extension template](ios/Configuration/MirageNotify.entitlements.example). The relay also needs an Apple push key. Leave out the entitlements you don’t use. Without them Mirage works, but doesn’t notify.
 
 Without a configured URL, the Debug simulator uses `http://127.0.0.1:8787`. Device and Release builds have no default service. The relay interface is documented in the [direct messaging](contract/v1.json), [group](contract/groups.json) and [video](contract/video.json) contracts. Video requires support from the relay and all recipients. Examples use synthetic data.
 
@@ -62,7 +74,7 @@ xcodebuild test -project ios/Mirage.xcodeproj -scheme Mirage \
   -parallel-testing-enabled NO
 ```
 
-To build Mirage 0.1.1 (7) for a device without signing, run this command.
+To build Mirage 0.1.1 (8) for a device without signing, run this command.
 
 ```sh
 xcodebuild build -project ios/Mirage.xcodeproj -scheme Mirage \
@@ -78,7 +90,8 @@ The offline exchange integration test skips unless a separate local test harness
 
 - [SignalKit](ios/SignalKit) connects the client to the Signal protocol library. [PhotoCodec](ios/Mirage/Photos/PhotoCodec.swift) re-encodes photos and encrypts them with a fresh key before upload. [VideoParts](ios/Mirage/Video/VideoParts.swift) encrypts each clip in parts. You can record without sound if microphone access is off.
 - The relay handles encrypted payloads and can observe routing information, group membership, sizes and timing. A recipient can capture or copy what they see, even when a message has a timer.
-- This is development software. Use test data. The client has not undergone an independent security audit. Stories and push notifications are still unavailable.
+- For notifications the relay keeps each phone’s Apple push token, app identifier and a random key. Apple sees when a phone is notified and gets a generic text with a sealed note of fixed length. The phone opens the note and adds names from a small local file that is readable after the first unlock. The relay learns whom you removed as a friend and which groups you still share, so that it notifies you only about those groups.
+- This is development software. Use test data. The client has not undergone an independent security audit. Stories are still unavailable.
 
 ## License
 

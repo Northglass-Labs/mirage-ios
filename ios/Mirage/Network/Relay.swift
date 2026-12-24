@@ -1,7 +1,7 @@
 import Foundation
 
 enum Route: String, Sendable {
-    case enroll, publish, count, claim, send, list, fetch, ack
+    case enroll, publish, count, claim, send, list, fetch, ack, mute, push
     case groupChange = "group-change"
     case groupList = "group-list"
     case groupRead = "group-read"
@@ -19,7 +19,7 @@ enum Route: String, Sendable {
     var status: Int {
         switch self {
         case .enroll: 201
-        case .publish, .send, .groupSend, .ack, .videoPart, .videoCancel: 204
+        case .publish, .send, .groupSend, .ack, .mute, .push, .videoPart, .videoCancel: 204
         default: 200
         }
     }
@@ -27,7 +27,16 @@ enum Route: String, Sendable {
 
 struct Empty: Codable, Sendable {}
 
-private final class NoRedirect: NSObject, URLSessionTaskDelegate {
+final class TaskDelegate: NSObject, URLSessionTaskDelegate {
+    private let sent: (@Sendable (Int64) -> Void)?
+
+    init(sent: (@Sendable (Int64) -> Void)?) { self.sent = sent }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didSendBodyData bytesSent: Int64,
+                    totalBytesSent: Int64, totalBytesExpectedToSend: Int64) {
+        sent?(totalBytesSent)
+    }
+
     func urlSession(_ session: URLSession, task: URLSessionTask,
                     willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest) async -> URLRequest? { nil }
@@ -35,12 +44,17 @@ private final class NoRedirect: NSObject, URLSessionTaskDelegate {
 
 struct Relay: Sendable {
     enum Failure: Error { case invalidEndpoint, unauthorized, invalidResponse, status(Int) }
+    /// Hears how much of a request body is on its way.
+    @TaskLocal private static var bytesSent: (@Sendable (Int64) -> Void)?
     typealias Transport = @Sendable (URLRequest) async throws -> (Int, Data)
+    /// Hears from an open connection until the task that reads it ends.
+    typealias Listener = @Sendable (URLRequest) -> AsyncThrowingStream<LiveEvent, Error>
     let base: URL
     private let transport: Transport
+    private let listener: Listener?
     private var account: Account?
 
-    init(base: URL, transport: Transport? = nil) throws {
+    init(base: URL, transport: Transport? = nil, listener: Listener? = nil) throws {
         var allowed = base.scheme == "https"
         #if DEBUG
         if base.scheme == "http", ["127.0.0.1", "[::1]"].contains(base.host) { allowed = true }
@@ -49,6 +63,8 @@ struct Relay: Sendable {
               base.query == nil, base.fragment == nil else { throw Failure.invalidEndpoint }
         self.base = base
         self.transport = transport ?? Self.perform
+        // Another transport has nothing to listen to unless it says so.
+        self.listener = listener ?? (transport == nil ? LiveSocket.listen : nil)
     }
 
     func authenticated(_ account: Account) -> Relay {
@@ -71,7 +87,7 @@ struct Relay: Sendable {
         configuration.httpCookieStorage = nil
         configuration.urlCredentialStorage = nil
         configuration.timeoutIntervalForResource = 90
-        let session = URLSession(configuration: configuration, delegate: NoRedirect(), delegateQueue: nil)
+        let session = URLSession(configuration: configuration, delegate: TaskDelegate(sent: bytesSent), delegateQueue: nil)
         defer { session.invalidateAndCancel() }
         let (bytes, response) = try await session.bytes(for: request)
         let maximum = limit(request)
@@ -92,12 +108,26 @@ struct Relay: Sendable {
         var http = URLRequest(url: base.appending(path: "v1").appending(path: route.rawValue))
         http.httpMethod = "POST"
         http.setValue(contentType, forHTTPHeaderField: "Content-Type")
-        if route != .enroll {
-            guard let account, !account.enrollmentPending else { throw Failure.unauthorized }
-            http.setValue(account.card.id.uuidString.lowercased(), forHTTPHeaderField: "X-Mirage-Device")
-            http.setValue("Bearer " + account.credential.base64EncodedString(), forHTTPHeaderField: "Authorization")
-        }
+        if route != .enroll { try authorize(&http) }
         return http
+    }
+
+    private func authorize(_ http: inout URLRequest) throws {
+        guard let account, !account.enrollmentPending else { throw Failure.unauthorized }
+        http.setValue(account.card.id.uuidString.lowercased(), forHTTPHeaderField: "X-Mirage-Device")
+        http.setValue("Bearer " + account.credential.base64EncodedString(), forHTTPHeaderField: "Authorization")
+    }
+
+    /// Says when to sync, for as long as someone reads it. Nil if this relay can't.
+    func live() throws -> AsyncThrowingStream<LiveEvent, Error>? {
+        guard let listener else { return nil }
+        guard var parts = URLComponents(url: base.appending(path: "v1/live"), resolvingAgainstBaseURL: false)
+        else { throw Failure.invalidEndpoint }
+        parts.scheme = parts.scheme == "https" ? "wss" : "ws"
+        guard let url = parts.url else { throw Failure.invalidEndpoint }
+        var http = URLRequest(url: url)
+        try authorize(&http)
+        return listener(http)
     }
 
     private func transmit(_ http: URLRequest, route: Route) async throws -> Data {
@@ -118,7 +148,8 @@ struct Relay: Sendable {
         return try JSONDecoder().decode(type, from: route.status == 204 ? Data("{}".utf8) : data)
     }
 
-    func uploadPart(_ bytes: Data, uploadID: UUID, index: Int) async throws {
+    func uploadPart(_ bytes: Data, uploadID: UUID, index: Int,
+                    sent: (@Sendable (Int64) -> Void)? = nil) async throws {
         guard (0..<VideoManifest.maximumParts).contains(index),
               bytes.count > VideoManifest.overhead, bytes.count <= VideoManifest.partSize
         else { throw VideoParts.Failure.invalidPart }
@@ -127,7 +158,7 @@ struct Relay: Sendable {
         http.setValue(String(bytes.count), forHTTPHeaderField: "Content-Length")
         http.setValue(uploadID.relayID, forHTTPHeaderField: "X-Mirage-Upload")
         http.setValue(String(index), forHTTPHeaderField: "X-Mirage-Part")
-        _ = try await transmit(http, route: .videoPart)
+        _ = try await Self.$bytesSent.withValue(sent) { try await transmit(http, route: .videoPart) }
     }
 
     func readPart(deliveryID: UUID, index: Int) async throws -> Data {

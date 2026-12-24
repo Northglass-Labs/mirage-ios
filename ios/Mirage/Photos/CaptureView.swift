@@ -155,7 +155,7 @@ struct CaptureView: View {
             }
         }
         .background {
-            if locked { ZoomSurface(zoom: camera.zoom) { camera.zoomVideo(travel: $0) } }
+            if locked { ZoomSurface(zoom: camera.zoom, lens: camera.lens) { camera.zoomVideo(travel: $0) } }
         }
     }
 
@@ -198,6 +198,8 @@ struct CaptureView: View {
                 VideoElapsed(started: started, zoom: camera.zoom, secondsRemaining: remaining)
                     .allowsHitTesting(false)
             }
+            // A held shutter leaves no finger for it, but a locked recording does.
+            if !camera.lenses.isEmpty, !busy || state.phase == .locked { LensPicker(camera: camera) }
             ZStack {
                 captureButton
                 if recording { RecordingLock(locked: state.phase == .locked, progress: travel.lock) }

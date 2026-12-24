@@ -101,7 +101,7 @@ extension LocalState {
         case .group(let id):
             guard let proof = try? groupProof(for: contact.card, in: id),
                   let group = groups[id] else { return false }
-            return contact.canSend || (group.proofs.contains(proof) && group.proofs.contains(proof.reversed))
+            return contact.trusted(in: id) || (group.proofs.contains(proof) && group.proofs.contains(proof.reversed))
         }
     }
 

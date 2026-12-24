@@ -432,6 +432,38 @@ final class VideoViewerTests: XCTestCase {
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: vault.videoFiles.scratch.path), [])
     }
 
+    // What you have sent or seen shows its first frame in the chat. Nothing else may.
+    func testASavedVideoShowsItsFirstFrameOnceItWasOpened() async throws {
+        let vault = try Vault(namespace: namespace)
+        let clip = try await Self.movie(vault.videoFiles)
+        for group in [false, true] {
+            let thread = group ? ConversationID.group(author.id) : .direct(author.id)
+            let saved = try await seed(vault, .saved, group: group, clip: clip)
+            let once = try await seed(vault, .once, group: group, clip: clip)
+            let viewer = try await viewer(vault, group: group)
+            for id in [saved, once] {
+                let early = try? await viewer.frame(of: id, in: thread)
+                XCTAssertNil(early, "It still waits to be opened")
+            }
+            try await viewer.openVideo(saved, now: now)
+            viewer.dismiss()
+            let scratch = try await vault.videoFiles.scratch.path
+            let before = try FileManager.default.contentsOfDirectory(atPath: scratch)
+            let frame = try await viewer.frame(of: saved, in: thread)
+            XCTAssertGreaterThan(frame.height, frame.width, "Upright, as it was held")
+            XCTAssertLessThanOrEqual(frame.height, 768)
+            let state = try await vault.inspect { state, _ in state }
+            XCTAssertNotNil(state.videos[saved], "Looking doesn't use it up")
+            let other = try? await viewer.frame(of: saved, in: group ? .direct(author.id) : .group(author.id))
+            XCTAssertNil(other)
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: scratch), before, "Never written out")
+            now += 301
+            let expired = try? await viewer.frame(of: saved, in: thread)
+            XCTAssertNil(expired)
+            now -= 301
+        }
+    }
+
     func testSavedTimerStopsLoopBeyondDeliveryDeadline() async throws {
         let vault = try Vault(namespace: namespace)
         let clip = try await Self.movie(vault.videoFiles)

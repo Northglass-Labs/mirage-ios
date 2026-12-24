@@ -117,7 +117,7 @@ struct ReviewView: View {
                         .accessibilityHint("Return to the camera")
                         .coversPicture()
                     Button { Task { await session.saveReview(caption: session.captionDraft.caption) } } label: {
-                        cornerIcon("square.and.arrow.down")
+                        cornerIcon(SaveIcon(saved: session.saves.confirms(nil)))
                     }
                     .accessibilityLabel("Save to camera roll")
                     .disabled(!session.canSaveReview)
@@ -221,8 +221,10 @@ struct ReviewView: View {
         }
     }
 
-    private func cornerIcon(_ name: String) -> some View {
-        Image(systemName: name)
+    private func cornerIcon(_ name: String) -> some View { cornerIcon(Image(systemName: name)) }
+
+    private func cornerIcon(_ icon: some View) -> some View {
+        icon
             .font(.system(size: 25, weight: .medium))
             .frame(width: 48, height: 48)
             .shadow(color: .black.opacity(0.55), radius: 3, y: 1)

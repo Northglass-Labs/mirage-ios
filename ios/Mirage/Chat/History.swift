@@ -46,7 +46,7 @@ struct GroupMessageContext: Codable, Equatable, Sendable {
     func verified(by contact: Contact, proofs: Set<GroupProof>) -> Bool {
         guard !contact.changed, contact.card == sender.card else { return false }
         let proof = GroupProof(groupID: groupID, sender: sender, recipient: owner)
-        return contact.canSend || (proofs.contains(proof) && proofs.contains(proof.reversed))
+        return contact.trusted(in: groupID) || (proofs.contains(proof) && proofs.contains(proof.reversed))
     }
 }
 

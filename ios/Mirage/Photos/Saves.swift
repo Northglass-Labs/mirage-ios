@@ -39,6 +39,8 @@ final class Saves {
     fileprivate(set) var waiting = false
     /// Briefly after each save.
     fileprivate(set) var saved: UUID?
+    /// What that save was of. Nil for the shot in review.
+    private var savedItem: UUID?
     fileprivate var task: Task<Void, Never>?
     /// Which save all of this is about. One that was let go of must not touch it.
     @ObservationIgnored fileprivate var current: UUID?
@@ -94,6 +96,14 @@ final class Saves {
     }
 
     func showedSaved(_ id: UUID) { if saved == id { saved = nil } }
+
+    fileprivate func finished(_ request: Request) {
+        if case .item(let id) = request { savedItem = id } else { savedItem = nil }
+        saved = UUID()
+    }
+
+    /// Whether the save button for this shows its checkmark. Nil is the shot in review.
+    func confirms(_ item: UUID?) -> Bool { saved != nil && savedItem == item }
 }
 
 private enum SaveSource: Sendable {
@@ -194,7 +204,7 @@ extension Session {
                 return
             }
             try await copy(request)
-            if active { saves.saved = UUID() } else { alert = "Saved to camera roll." }
+            if active { saves.finished(request) } else { alert = "Saved to camera roll." }
         } catch {
             guard saves.current == id else { return }
             // Nothing is said if the user stopped it, or left before anything started.
@@ -347,6 +357,26 @@ private final class BackgroundTime {
     }
 }
 
+/// The save button’s picture. It turns into a checkmark that lands with a bounce.
+struct SaveIcon: View {
+    @Environment(\.accessibilityReduceMotion) private var still
+    let saved: Bool
+
+    var body: some View {
+        Image(systemName: saved ? "checkmark" : "square.and.arrow.down")
+            .fontWeight(saved ? .bold : nil)
+            .foregroundStyle(saved ? AnyShapeStyle(Color.ink) : AnyShapeStyle(.foreground))
+            .contentTransition(.symbolEffect(.replace.downUp))
+            .background {
+                Circle().fill(Color.glow).frame(width: 40, height: 40)
+                    .scaleEffect(saved ? 1 : 0.2).opacity(saved ? 1 : 0)
+            }
+            .scaleEffect(saved && !still ? 1.08 : 1)
+            .animation(still ? .easeOut(duration: 0.15) : .spring(duration: 0.4, bounce: 0.5), value: saved)
+            .sensoryFeedback(.success, trigger: saved) { $1 }
+    }
+}
+
 /// In front of everything else. The questions aren't alerts, because what follows one can be another,
 /// and iOS drops an alert that comes while the last one is still leaving.
 struct SaveStatus: View {
@@ -368,7 +398,8 @@ struct SaveStatus: View {
                 .accessibilityAction(.escape) { saves.cancel() }
                 .onAppear { AccessibilityNotification.ScreenChanged().post() }
             }
-            if let saved = saves.saved {
+            // The button that started it shows a checkmark. A save from a message’s menu has no button left.
+            if saves.saved != nil, !saves.confirms(nil), !saves.confirms(session.viewer.savedItem) {
                 VStack {
                     Label("Saved to camera roll", systemImage: "checkmark.circle.fill")
                         .font(.subheadline.weight(.semibold)).foregroundStyle(.white)
@@ -380,12 +411,13 @@ struct SaveStatus: View {
                 }
                 .allowsHitTesting(false)
                 .transition(.opacity)
-                .task(id: saved) {
-                    AccessibilityNotification.Announcement("Saved to camera roll").post()
-                    try? await Task.sleep(for: .seconds(2))
-                    saves.showedSaved(saved)
-                }
             }
+        }
+        .task(id: saves.saved) {
+            guard let saved = saves.saved else { return }
+            AccessibilityNotification.Announcement("Saved to camera roll").post()
+            try? await Task.sleep(for: .seconds(2))
+            saves.showedSaved(saved)
         }
         .animation(.easeOut(duration: 0.2), value: saves.saved)
     }

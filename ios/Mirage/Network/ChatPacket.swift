@@ -117,7 +117,8 @@ extension LocalState {
         if ChatEvent.hasPrefix(bytes) {
             guard let relayExpiry, !confirmationsOnly else { return false }
             // This build will never read one it can't decode, so that is finished with too.
-            if let event = try? ChatEvent.decode(bytes) {
+            if let event = try? ChatEvent.decode(bytes),
+               event.thread != .direct(peer) || !discardsDirect(from: peer, now: now) {
                 guard try acceptEvent(event, from: peer, delivery: deliveryID,
                                       expiry: relayExpiry, now: now, ready: readyGroups) else { return false }
             }
@@ -126,7 +127,12 @@ extension LocalState {
             return true
         }
         // A group-only session grants no authority to chat or verify directly.
-        guard contact.isFriend, confirmationsOnly || contact.canSend || contact.canConfirm else { return false }
+        guard contact.isFriend, confirmationsOnly || contact.canSend || contact.canConfirm else {
+            guard let relayExpiry, discardsDirect(from: peer, now: now) else { return false }
+            records = try engine.records()
+            receipts[.delivery(sender: peer, id: deliveryID)] = relayExpiry
+            return true
+        }
         let chat = try JSONDecoder().decode(ChatPacket.self, from: bytes)
         let event = try chat.event(from: contact.card, to: me, delivery: deliveryID,
                                    relayExpiry: relayExpiry ?? chat.expiresAt, now: now)

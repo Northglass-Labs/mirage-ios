@@ -48,6 +48,7 @@ final class AppLaunch {
 
 @main
 struct MirageApp: App {
+    @UIApplicationDelegateAdaptor private var delegate: AppDelegate
     @Environment(\.scenePhase) private var phase
     @State private var privacy = PrivacyCover()
     @State private var launch = AppLaunch()
@@ -187,10 +188,10 @@ struct SnapView: View {
             VStack {
                 HStack {
                     if let item = session.viewer.savedItem {
-                        Button("Save to camera roll", systemImage: "square.and.arrow.down") {
-                            Task { await session.saveItem(item) }
+                        Button { Task { await session.saveItem(item) } } label: {
+                            SaveIcon(saved: session.saves.confirms(item))
                         }
-                        .labelStyle(.iconOnly).buttonStyle(CircleControl())
+                        .accessibilityLabel("Save to camera roll").buttonStyle(CircleControl())
                         .disabled(session.saves.busy)
                     }
                     Spacer()

@@ -326,7 +326,7 @@ extension LocalState {
     }
 
     private mutating func connect(_ pin: Contact, request: UUID) {
-        contacts[pin.card.id]?.isFriend = true
+        befriend(pin.card.id)
         contacts[pin.card.id]?.linkConsent = request
     }
 }

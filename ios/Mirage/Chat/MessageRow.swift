@@ -35,6 +35,7 @@ struct MessageRow: View {
     }
 
     var body: some View {
+        @Bindable var controls = controls
         HStack(spacing: 0) {
             if item.outgoing || item.isNotice { Spacer(minLength: 32) }
             VStack(alignment: alignment, spacing: 4) {
@@ -42,6 +43,7 @@ struct MessageRow: View {
                     Text(author).font(.subheadline.bold()).foregroundStyle(Color.glow)
                 }
                 content
+                    .confirmDeletion(of: item.id, $controls.deletion)
                     .anchorPreference(key: ItemMenuAnchor.self, value: .bounds) { controls.menu?.id == item.id ? $0 : nil }
                     .task(id: readable) {
                         guard readable, !Task.isCancelled else { return }
@@ -54,12 +56,12 @@ struct MessageRow: View {
                     }
                     .font(.footnote).frame(minHeight: 44)
                 }
-                if item.inline, let reactions {
+                if item.inline || item.showsFrame, let reactions {
                     ViewThatFits(in: .horizontal) {
                         HStack(spacing: 6) { counts(reactions); metadata }
                         VStack(alignment: alignment, spacing: 6) { counts(reactions); metadata }
                     }
-                } else if item.inline {
+                } else if item.inline || item.showsFrame {
                     metadata
                 } else {
                     if let reactions { counts(reactions) }
@@ -90,6 +92,8 @@ struct MessageRow: View {
         .onDisappear {
             preview = nil
             visible = false
+            // The lazy list can drop the row. A question that nobody sees must not block the conversation.
+            if controls.deletion == item.id { controls.deletion = nil }
         }
     }
 
@@ -158,6 +162,8 @@ struct MessageRow: View {
             .onLongPressGesture { menu?() }
             .accessibilityActions { spokenActions }
             .accessibilityHidden(!revealed)
+        case let .video(_, playback, durationMS) where item.showsFrame:
+            inlineVideo(playback, seconds: Int(ceil(Double(durationMS) / 1000)))
         case let .video(retention, playback, durationMS):
             mediaRow(retention, seconds: Int(ceil(Double(durationMS) / 1000)), playback: playback)
         case .photo(.saved, nil):
@@ -292,7 +298,7 @@ struct MessageRow: View {
         }
         if case .text = item.content, let duration = priorDuration {
             Label(duration.label, systemImage: "timer")
-        } else if savedImage, let savedLifetime {
+        } else if savedImage || item.showsFrame, let savedLifetime {
             savedLifetime
         }
     }
@@ -348,11 +354,51 @@ struct MessageRow: View {
         .contentShape(bubble)
     }
 
+    private func inlineVideo(_ playback: VideoPlayback, seconds: Int) -> some View {
+        let status = item.status.map(delivery)
+        let value = [status, playback == .loop ? "Loop" : "Play once", viewingTime(seconds)].compactMap { $0 }
+        return ZStack {
+            Color.lagoon
+            if let preview {
+                Image(decorative: preview, scale: 1).resizable().scaledToFill().frame(width: 168, height: 218)
+            }
+            if preview != nil || failed {
+                Image(systemName: "play.fill").font(.title2).foregroundStyle(.white)
+                    .frame(width: 54, height: 54).background(.black.opacity(0.55), in: Circle())
+            } else {
+                ProgressView()
+            }
+        }
+        .frame(width: 168, height: 218)
+        .overlay(alignment: .bottomTrailing) {
+            HStack(spacing: 4) {
+                if playback == .loop { Image(systemName: "repeat") }
+                Text(VideoElapsed.text(seconds)).monospacedDigit()
+            }
+            .font(.caption.bold())
+            .padding(.horizontal, 9).padding(.vertical, 4)
+            .background(.black.opacity(0.66), in: Capsule()).padding(10)
+        }
+        .clipShape(bubble)
+        .overlay { bubble.stroke(.white.opacity(0.15)) }
+        .contentShape(bubble)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Open saved video")
+        .accessibilityValue(value.joined(separator: ", "))
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction { openSnap() }
+        .trackVisibility($visible)
+        .mediaGestures(open: openSnap, menu: menu)
+        .accessibilityActions { spokenActions }
+        .task(id: session.viewer.generation) { await loadPreview() }
+    }
+
     private func loadPreview() async {
         failed = false
         preview = nil
         do {
-            let image = try await session.viewer.preview(item.id, in: item.conversation)
+            let image = item.showsFrame ? try await session.viewer.frame(of: item.id, in: item.conversation)
+                : try await session.viewer.preview(item.id, in: item.conversation)
             guard !Task.isCancelled, session.isViewing(item.conversation) else { return }
             preview = image
         } catch {

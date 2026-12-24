@@ -12,6 +12,8 @@ struct Envelope: Codable, Sendable {
     let sender: String?
     var group: GroupReceipt?
     var videoManifest: VideoManifest?
+    /// Asks the relay to notify the recipient. A photo or video does that by itself.
+    var alert: Bool?
 }
 
 private struct Entry: Decodable, Sendable {
@@ -149,6 +151,8 @@ actor Exchange {
         }
         do { try await Pairing(vault: vault, relay: relay).replenish() }
         catch { failure = failure ?? error }
+
+        await syncMutes(client: client)
 
         let groups = GroupService(vault: vault, relay: relay)
         var refreshed = Set<UUID>()
@@ -333,9 +337,10 @@ actor Exchange {
         let peer = entry.sender
         let receipt = Receipt.delivery(sender: peer, id: entry.deliveryID)
         let request = ["deliveryID": entry.deliveryID.uuidString.lowercased()]
-        let (plan, pin) = try await vault.inspect { state, _ in
+        let (plan, pin, removed) = try await vault.inspect { state, _ in
             guard state.isCurrentAccount(account) else { throw Pairing.Failure.identityChanged }
-            return (state.inboxAction(entry, ready: groupsReady, now: clock.milliseconds), state.contacts[peer])
+            return (state.inboxAction(entry, ready: groupsReady, now: clock.milliseconds), state.contacts[peer],
+                    state.removedFriends?.contains(peer) == true)
         }
         var action = plan
         if inspectCandidate {
@@ -356,6 +361,22 @@ actor Exchange {
                   envelope.expiresAt == entry.expiresAt, (2...3).contains(envelope.kind),
                   (1...65_536).contains(envelope.packet.count) else {
                 throw Relay.Failure.invalidResponse
+            }
+            let direct = envelope.group == nil, media = envelope.attachmentID != nil
+            let settled = !removed ? nil : try await vault.transaction { state -> Action? in
+                let now = clock.milliseconds
+                guard state.isCurrentAccount(account), state.discardsDirect(from: peer, now: now) else { return nil }
+                if direct { return media ? .acknowledge : nil }
+                guard !state.hasGroupPeer(peer, in: groupsReady, now: now) else { return nil }
+                // A group this phone can't place yet. Don't download it again on every sync.
+                var rejection = state.videoRejections[receipt] ?? RejectedVideo(deadline: entry.expiresAt)
+                rejection.retry.wait(now: now, minimum: 60_000)
+                state.videoRejections[receipt] = rejection
+                return .skip
+            }
+            if let settled {
+                if settled == .acknowledge { _ = try await client.post(.ack, request, as: Empty.self) }
+                return settled
             }
             if let manifest = envelope.videoManifest {
                 guard envelope.attachmentID == manifest.attachmentID.relayID, envelope.ciphertext == nil
@@ -425,6 +446,9 @@ actor Exchange {
                     }
                     guard let contact = state.contacts[peer], contact.canConfirm || contact.canSend ||
                             state.hasGroupPeer(peer, in: groupsReady, now: now) else {
+                        if state.discardsDirect(from: peer, now: now), !state.sharesGroup(with: peer, now: now) {
+                            return .acknowledge
+                        }
                         return state.expectsFriendControl(from: peer, now: now) ? .deferContent : .skip
                     }
                     return try state.receiveChat(packet, from: peer, deliveryID: entry.deliveryID,
@@ -453,7 +477,7 @@ private extension LocalState {
         if let rejection = videoRejections[receipt], rejection.retry.after > now { return .skip }
         if videoInbox.values.contains(where: { $0.receipt == receipt }) { return .skip }
         guard let contact = contacts[peer] else {
-            return entry.hasAttachment == false && hasOpenFriendInvite(now: now) ? .candidate : .skip
+            return unknownAction(entry, now: now)
         }
         guard !contact.changed else { return .skip }
         if contact.canSend || contact.canConfirm || hasGroupPeer(peer, in: ready, now: now) { return .fetch }
@@ -464,22 +488,29 @@ private extension LocalState {
             return entry.hasAttachment == true ? .skip : .fetch
         }
         // A retained pin protects identity without granting unlimited fetches.
-        return entry.hasAttachment == false && hasOpenFriendInvite(now: now) ? .candidate : .skip
+        return unknownAction(entry, now: now)
+    }
+
+    private func unknownAction(_ entry: Entry, now: Int64) -> Exchange.Action {
+        if entry.hasAttachment == false && hasOpenFriendInvite(now: now) { return .candidate }
+        // Only its envelope says whether it was sent to a group.
+        return discardsDirect(from: entry.sender, now: now) ? .fetch : .skip
     }
 }
 
 private extension Vault {
     // Recheck the live queue and read its asset without yielding to another transaction.
     func prepare(_ item: Outgoing, peer: UUID, clock: SyncTime) throws -> Envelope? {
-        let ready = try transaction { state in
-            guard let contact = state.contacts[peer], contact.outbox.contains(item) else { return false }
+        let (ready, alert) = try transaction { state -> (Bool, Bool) in
+            guard let contact = state.contacts[peer], contact.outbox.contains(item) else { return (false, false) }
             guard item.expiresAt > clock.milliseconds else {
                 state.finish(item, peer: peer, status: .failed)
-                return false
+                return (false, false)
             }
-            guard !state.awaitsFriendConfirmation(peer) else { return false }
-            if item.isConfirmation { return item.attachmentID == nil && contact.canConfirm }
-            return contact.canSend
+            guard !state.awaitsFriendConfirmation(peer) else { return (false, false) }
+            if item.isConfirmation { return (item.attachmentID == nil && contact.canConfirm, false) }
+            // A new timer shows in the chat, but nobody needs to look at once.
+            return (contact.canSend, state.history[item.attachmentID ?? item.deliveryID]?.content != .setting)
         }
         guard ready else { return nil }
         var bytes: Data?
@@ -487,6 +518,7 @@ private extension Vault {
         return Envelope(deliveryID: item.deliveryID.uuidString.lowercased(),
                         recipient: peer.uuidString.lowercased(), expiresAt: item.expiresAt,
                         kind: item.packet.kind, packet: item.packet.bytes,
-                        attachmentID: item.attachmentID?.uuidString.lowercased(), ciphertext: bytes, sender: nil)
+                        attachmentID: item.attachmentID?.uuidString.lowercased(), ciphertext: bytes, sender: nil,
+                        alert: alert ? true : nil)
     }
 }

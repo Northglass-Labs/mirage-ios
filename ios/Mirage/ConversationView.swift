@@ -173,6 +173,7 @@ private struct ThreadView: View {
             if let id = controls.menu?.id, !ids.contains(id) { controls.menu = nil }
             if let id = controls.picking, !ids.contains(id) { controls.picking = nil }
             if let id = controls.reactors, !ids.contains(id) { controls.reactors = nil }
+            if let id = controls.deletion, !ids.contains(id) { controls.deletion = nil }
         }
         .environment(controls)
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
@@ -241,7 +242,6 @@ private struct ThreadView: View {
         .sheet(isPresented: Binding(get: { controls.reactors != nil }, set: { if !$0 { controls.reactors = nil } })) {
             if let item = items.first(where: { $0.id == controls.reactors }) { ReactorList(item: item) }
         }
-        .confirmDeletion($controls.deletion)
         .onChange(of: controls.covered || session.viewer.isOpening || session.viewer.isPresenting) {
             typing = false
         }
@@ -492,17 +492,20 @@ struct BlockedCopies: View {
                         Spacer()
                         Button("Delete", systemImage: "trash") { deletion = copy.id }
                             .frame(minWidth: 44, minHeight: 44)
+                            .confirmDeletion(of: copy.id, $deletion)
                     }
                 }
             }
-            .confirmDeletion($deletion)
         }
     }
 }
 
-private extension View {
-    func confirmDeletion(_ id: Binding<UUID?>) -> some View {
-        modifier(DeleteCopy(id: id))
+extension View {
+    /// Attach it to the item itself. iOS 26 points the question at the view that asks it.
+    func confirmDeletion(of item: UUID, _ chosen: Binding<UUID?>) -> some View {
+        modifier(DeleteCopy(id: Binding(get: { chosen.wrappedValue == item ? item : nil }, set: {
+            if $0 == nil, chosen.wrappedValue == item { chosen.wrappedValue = nil }
+        })))
     }
 }
 

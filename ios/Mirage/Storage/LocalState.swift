@@ -64,6 +64,10 @@ struct LocalState: Codable, Sendable {
     // By message ID, for media whose own copy here is gone.
     var sentRecords: [UUID: SentMedia]?
     var statuses: [UUID: SendRecord] = [:]
+    // People removed as friends, until something connects them again.
+    var removedFriends: Set<UUID>?
+    // What the relay was last told about them: the groups in which they still notify.
+    var silenced: [UUID: Set<UUID>]?
     // Accounts known to accept capability version 2. A send still asks the relay.
     var build7Peers: Set<UUID>?
     var receipts: [Receipt: Int64] = [:]
@@ -166,6 +170,8 @@ struct Contact: Codable, Sendable {
     // Only the completed exchange sets this request ID. Neither direction of
     // the legacy manual comparison implies approval of an outstanding link.
     var linkConsent: UUID?
+    // Set when they are removed as a friend. A direct friendship that can send takes precedence.
+    var keptGroups: Set<UUID>?
     var connectedByLink: Bool { isFriend && !changed && linkConsent != nil }
     var comparedLocally: Bool { isFriend && !changed && localVerified }
     var canConfirm: Bool { comparedLocally }
@@ -181,6 +187,7 @@ extension Contact {
         localVerified = try values.decode(Bool.self, forKey: .localVerified)
         remoteVerified = try values.decode(Bool.self, forKey: .remoteVerified)
         linkConsent = try values.decodeIfPresent(UUID.self, forKey: .linkConsent)
+        keptGroups = try values.decodeIfPresent(Set<UUID>.self, forKey: .keptGroups)
         policy = try values.decode(ChatPolicy.self, forKey: .policy)
         outbox = try values.decode([Outgoing].self, forKey: .outbox)
         // Preserve verified friends and access to blocked copies in DM-only vaults.

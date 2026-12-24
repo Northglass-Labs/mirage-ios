@@ -66,7 +66,7 @@ final class VideoPlayer {
         let asset = loader.makeAsset()
         self.asset = asset
         do {
-            let picture = try await validate(asset)
+            let picture = try await Self.validate(asset, metadata: metadata, bytes: Int(loader.total))
             try Task.checkCancellation()
             guard self.asset === asset, authorized(), !Self.usesAirPlay else { throw CancellationError() }
             let item = AVPlayerItem(asset: asset)
@@ -89,9 +89,9 @@ final class VideoPlayer {
     }
 
     /// Returns the size of the picture as it was held.
-    private func validate(_ asset: AVURLAsset) async throws -> CGSize {
+    static func validate(_ asset: AVURLAsset, metadata: VideoMetadata, bytes: Int) async throws -> CGSize {
         let (playable, protected, length, tracks) = try await asset.load(.isPlayable, .hasProtectedContent, .duration, .tracks)
-        try VideoDraft.checkBounds(bytes: Int(loader.total), duration: length, quality: metadata.quality)
+        try VideoDraft.checkBounds(bytes: bytes, duration: length, quality: metadata.quality)
         guard playable, !protected, Int((length.seconds * 1000).rounded()) == metadata.durationMS,
               tracks.count == (metadata.hasAudio ? 2 : 1),
               let video = tracks.first(where: { $0.mediaType == .video }) else { throw Viewer.Failure.unavailable }

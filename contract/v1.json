@@ -86,7 +86,7 @@
         "ciphertext": "AQID"
       },
       "status": 204,
-      "notes": "Generate a random deliveryID. expiresAt must be in the future and no more than 24 hours plus five minutes of clock skew from admission. Signal kind is 2 for SignalMessage or 3 for PreKeySignalMessage. Omit attachmentID and ciphertext together for packet-only sends. Open receipts, reactions and save notices are packet-only sends described in encryptedPayloads. No sender field. Retries must reuse all fields unchanged. Maximum 8388608 JSON bytes, 65536 decoded packet bytes, 5242908 decoded ciphertext bytes, 100 pending entries per inbox and 600 distinct send reservations per device per rolling hour. A full inbox does not consume sender quota. Identical retries of admitted deliveries do not consume additional quota."
+      "notes": "Generate a random deliveryID. expiresAt must be in the future and no more than 24 hours plus five minutes of clock skew from admission. Signal kind is 2 for SignalMessage or 3 for PreKeySignalMessage. Omit attachmentID and ciphertext together for packet-only sends. Open receipts, reactions and save notices are packet-only sends described in encryptedPayloads. No sender field. Retries must reuse all fields unchanged. Maximum 8388608 JSON bytes, 65536 decoded packet bytes, 5242908 decoded ciphertext bytes, 100 pending entries per inbox and 600 distinct send reservations per device per rolling hour. A full inbox does not consume sender quota. Identical retries of admitted deliveries do not consume additional quota. An optional alert: true asks the relay to notify the recipient. Set it on texts, photos and friend requests, never on opened marks, reactions, save notices or confirmations. A delivery with an attachment always notifies. alert isn't part of what a retry has to match, and the recipient never sees it. The delivery inside /v1/group-send takes it too."
     },
     "/v1/list": {
       "request": {},
@@ -126,6 +126,29 @@
       },
       "status": 204,
       "notes": "Acknowledge after durable local commit. Repeated acknowledgments succeed."
+    },
+    "/v1/push": {
+      "request": {
+        "token": "abababababababababababababababababababababababababababababababab",
+        "environment": "production",
+        "topic": "org.example.Mirage",
+        "key": "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI="
+      },
+      "status": 204,
+      "notes": "Register this phone for notifications, replacing any earlier registration. token is Apple's device token in lowercase hex, environment is sandbox or production, topic is an app ID the operator allows, and key is a random 32-byte key made on the phone. Send {} to remove it. Apple gets a generic text and m, a Base64 AES-256-GCM box (12-byte nonce, ciphertext, 16-byte tag) sealed with key. It holds JSON with sender, group for a group delivery, and media, padded with spaces to 160 bytes so that every note has the same length. The relay forgets a token that Apple reports as gone."
+    },
+    "/v1/mute": {
+      "request": {
+        "id": "22222222-2222-4222-8222-222222222222",
+        "muted": true,
+        "groups": ["33333333-3333-4333-8333-333333333333"]
+      },
+      "status": 204,
+      "notes": "Stop notifications for one person, except in the listed groups (at most 100). Everything still arrives. A new request replaces the list. Send only id and muted false to resume. At most 1,000 people."
+    },
+    "/v1/live": {
+      "status": 101,
+      "notes": "GET with Upgrade: websocket and the usual headers. The relay sends the text sync whenever a delivery is ready or a group you are or were in changes its members or timer, and nothing about it. Then call /v1/list and /v1/group-list. Send ping to get pong. Any other message closes the connection. An account keeps its 4 newest connections. Keep checking now and then, because a connection can miss one."
     }
   },
   "encryptedPayloads": {
@@ -157,7 +180,10 @@
               "author": "11111111-1111-4111-8111-111111111111",
               "message": "66666666-6666-4666-8666-666666666666"
             },
-            "_1": { "emoji": "👍", "revision": 1 }
+            "_1": {
+              "emoji": "👍",
+              "revision": 1
+            }
           }
         },
         "notes": "emoji is one fully spelled emoji of at most 64 UTF-8 bytes. Omit it to remove the reaction. Each person has one reaction per item. revision starts at 1 and increases with every change by that person, removals included. The highest revision wins. Acknowledge and ignore an emoji this device doesn't know."
@@ -177,7 +203,11 @@
       },
       "savedConfirmed": {
         "example": {
-          "savedConfirmed": { "notices": ["77777777-7777-4777-8777-777777777777"] }
+          "savedConfirmed": {
+            "notices": [
+              "77777777-7777-4777-8777-777777777777"
+            ]
+          }
         },
         "notes": "The author's answer. It lists every notice from one person in one conversation since the last answer, at most 100. Send at most one an hour to each person, because answers share the author's 600 deliveries an hour. Only the author of the saved item can confirm it."
       }
@@ -191,11 +221,12 @@
     "400": "Malformed request",
     "401": "Invalid credentials or revoked device",
     "404": "Unknown route, version or unavailable delivery",
-    "405": "Expected POST",
+    "405": "Expected POST, or GET for /v1/live",
     "409": "Enrollment conflict, invalid replenishment, unavailable keys or delivery conflict or expiry",
     "429": "Enrollment, claim, send or pending inbox limit reached",
     "413": "Request or payload too large",
     "500": "Internal failure",
-    "503": "Cleanup pending, retry later"
+    "503": "Cleanup pending, retry later",
+    "426": "Expected a WebSocket upgrade"
   }
 }

@@ -37,6 +37,8 @@ struct Inbox: Sendable {
     let requests: FriendRequests
     let friends: [Friend]
     let groups: [GroupSummary]
+    /// People in active groups, for notifications.
+    let memberNames: [UUID: String]
     let groupCapacity: Int?
     let creatingGroups: [String]
 
@@ -74,6 +76,8 @@ struct Inbox: Sendable {
             $0.request.operation == .create ? $0.introduction?.title : nil
         }.sorted()
         let groupNames = state.groupDisplayNames()
+        let members = Set(state.groups.values.filter(\.active).flatMap { $0.roster.members.map(\.id) })
+        memberNames = groupNames.filter { members.contains($0.key) }
         let directNames = state.groupDisplayNames(friendsOnly: true)
         friends = state.contacts.values.filter(\.isFriend).map {
             Friend(card: $0.card, name: directNames[$0.card.id] ?? "Friend",
@@ -267,10 +271,17 @@ final class Session {
         return captioned
     }
 
-    private var uploads: [UUID: String] = [:]
+    private var uploads: [UUID: UploadState] = [:]
+    private var uploaded: [UUID: Double] = [:]
+    func noteUpload(_ id: UUID, _ fraction: Double) {
+        // Redraw only for a new number.
+        let old = uploaded[id] ?? 0
+        if Int(fraction * 100) > Int(old * 100) { uploaded[id] = fraction }
+    }
+
     func videoProgress(for item: ChatItem) -> String? {
         guard isViewing(item.conversation), item.outgoing, case .video = item.content else { return nil }
-        return uploads[item.id]
+        return uploads[item.id]?.text(live: uploaded[item.id])
     }
     var inbox = Inbox(LocalState())
     private var destinations: [UUID: GroupDestination] = [:]
@@ -305,6 +316,11 @@ final class Session {
     /// Becomes that alert if the photo in review goes before the return.
     @ObservationIgnored private var alertIfLost: String?
     private var poll: Task<Void, Never>?
+    private var listening: Task<Void, Never>?
+    /// The relay says when something is waiting, so asking can wait longer.
+    private(set) var live = false
+    /// Only the real app notifies.
+    @ObservationIgnored var alerts: Alerts?
     private(set) var syncing: Task<Void, Never>?
     private var needsSync = false
     @ObservationIgnored private var reactionSync: Task<Void, Never>?
@@ -439,10 +455,24 @@ final class Session {
                 throw Relay.Failure.invalidEndpoint
             }
         }
-        return try Session(vault: Vault(), relay: relay, camera: Camera())
+        let session = try Session(vault: Vault(), relay: relay, camera: Camera())
+        session.alerts = .shared
+        return session
     }
 
     func friend(_ id: UUID) -> Friend? { inbox.friends.first { $0.id == id } }
+
+    func removeFriend(_ card: Card) {
+        guard active, friend(card.id)?.card == card else { return }
+        // Leaving first closes anything open from the chat.
+        path = []
+        Task {
+            do { try await pairing.removeFriend(card) }
+            catch { alert = "Couldn’t remove this friend. Try again." }
+            await refresh()
+            sync()
+        }
+    }
 
     func details(for id: UUID) -> GroupDetails? {
         guard path.last?.groupID == id else { return nil }
@@ -1235,18 +1265,50 @@ final class Session {
             self.missedAlert = nil
         }
         viewer.setActive(true)
+        alerts?.opened()
         if let kept {
             photoReview = kept.target
             settle(kept)
         }
         if let video = videoReview { settle(video) }
         poll = Task {
+            var asked = ContinuousClock.now - .seconds(60)
             while !Task.isCancelled {
                 await refresh()
-                sync()
+                // What failed is tried again as often as without a connection.
+                if !live || offline || .now - asked >= .seconds(60) {
+                    asked = .now
+                    sync()
+                }
                 do { try await Task.sleep(for: .seconds(15)) } catch { break }
             }
         }
+        listening = Task { await listen() }
+    }
+
+    private func listen() async {
+        var failures = 0
+        while !Task.isCancelled {
+            do {
+                guard let events = try await exchange.live() else { return }
+                for try await event in events {
+                    let connected = !live
+                    live = true
+                    failures = 0
+                    // Something can have arrived while nothing listened.
+                    if connected || event == .changed { sync() }
+                }
+            } catch {}
+            guard !Task.isCancelled else { return }
+            live = false
+            failures += 1
+            do { try await Task.sleep(for: retryDelay(failures)) } catch { return }
+        }
+    }
+
+    /// Up to a minute, and never in step with every other phone that lost the same relay.
+    @ObservationIgnored var retryDelay: (Int) -> Duration = { failures in
+        .seconds(Double(min(60, 1 << min(failures, 6))) * .random(in: 0.5...1))
     }
 
     /// The app is in the background or the phone is locking. iOS makes the app inactive first, so this
@@ -1286,6 +1348,8 @@ final class Session {
             videoReview?.suspend()
         }
         poll?.cancel()
+        listening?.cancel()
+        live = false
         reactionSync?.cancel()
         syncing?.cancel()
         syncing = nil
@@ -1314,17 +1378,11 @@ final class Session {
                         targets[id] = GroupDestination(id, state: state, vault: vault)
                     }
                 }
-                var progress: [UUID: String] = [:]
+                var progress: [UUID: UploadState] = [:]
                 for item in thread?.items ?? [] {
-                    guard let transfer = state.videoOutbox[item.id], let parts = state.videoAssets[item.id]?.parts
+                    guard let transfer = state.videoOutbox[item.id], let manifest = state.videoAssets[item.id]
                     else { continue }
-                    if transfer.retry.after > 0 {
-                        progress[item.id] = "Upload paused. Mirage will retry automatically."
-                    } else if transfer.submitted || transfer.lastPart == parts.indices.last {
-                        progress[item.id] = "Finishing upload…"
-                    } else {
-                        progress[item.id] = "Uploading · \((transfer.lastPart ?? -1) + 1) of \(parts.count) parts"
-                    }
+                    progress[item.id] = UploadState(transfer, manifest)
                 }
                 let grant = reply.flatMap { state.canTransferVideo(to: $0) ? vault.viewingAccess(for: $0) : nil }
                 return (Inbox(state), thread, targets, deadline, progress, grant)
@@ -1362,6 +1420,7 @@ final class Session {
             }
             if !loaded { alert = nil }
             loaded = true
+            alerts?.update(self)
         } catch {
             guard generation == viewer.generation else { return }
             threadAccess = nil
@@ -1385,7 +1444,9 @@ final class Session {
             repeat {
                 needsSync = false
                 do {
-                    let result = try await exchange.syncAll(now: Date())
+                    let result = try await VideoTransfer.$progress.withValue({ [weak self] id, fraction in
+                        Task { @MainActor in self?.noteUpload(id, fraction) }
+                    }) { try await exchange.syncAll(now: Date()) }
                     guard !Task.isCancelled else { return }
                     offline = result.failure != nil
                     // Something else may fail for hours. Video goes on without waiting for the next poll.

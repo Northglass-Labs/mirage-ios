@@ -80,7 +80,7 @@ struct GroupDetails: Sendable {
         canAddMembers = group.active && group.creator == me.id && request == nil && group.pendingPolicy == nil &&
             group.roster.members.allSatisfy { person in
                 person.id == me.id || (state.contacts[person.id]?.card == person.card &&
-                    state.contacts[person.id]?.canSend == true)
+                    state.contacts[person.id]?.trusted(in: id) == true)
             }
 
         var ids = Set(roster.members.map(\.id))

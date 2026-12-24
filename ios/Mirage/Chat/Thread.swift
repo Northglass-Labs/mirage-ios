@@ -148,6 +148,12 @@ extension ChatItem {
         }
     }
 
+    /// A saved video with nothing left to discover shows its first frame, like a saved photo.
+    var showsFrame: Bool {
+        guard case .video(.saved, _, _) = content else { return false }
+        return outgoing || seenAt != nil
+    }
+
     var inline: Bool {
         switch content {
         case .text, .setting, .savedNotice, .photo(.saved, nil): true

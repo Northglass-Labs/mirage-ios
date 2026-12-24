@@ -151,7 +151,7 @@ struct Pairing: Sendable {
     func addFriend(_ card: Card, name: String) async throws {
         try await vault.transaction { state in
             _ = try state.fingerprint(for: card)
-            state.contacts[card.id]?.isFriend = true
+            state.befriend(card.id)
             if state.friendNames == nil { state.friendNames = [:] }
             state.friendNames?[card.id] = name
         }
@@ -201,9 +201,9 @@ struct Pairing: Sendable {
                 state.contacts[card.id] = contact
                 try state.queueGroupConfirmation(scope, using: engine)
             } else {
-                contact.isFriend = true
                 contact.localVerified = true
                 state.contacts[card.id] = contact
+                state.befriend(card.id)
                 try state.queueConfirmation(to: card, using: engine)
             }
             return true

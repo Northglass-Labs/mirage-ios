@@ -140,6 +140,7 @@ private struct VerificationForm: View {
     @State private var resent = false
     @State private var naming = false
     @State private var localName = ""
+    @State private var removing = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
@@ -182,7 +183,18 @@ private struct VerificationForm: View {
                     .disabled(resent)
                 }
             }
-            if friend.review == nil { BlockedCopies(peer: friend.card.id) }
+            if friend.review == nil {
+                BlockedCopies(peer: friend.card.id)
+                Divider()
+                Button("Remove friend", systemImage: "person.badge.minus", role: .destructive) { removing = true }
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .confirmationDialog("Remove \(friend.name)?", isPresented: $removing, titleVisibility: .visible) {
+                        Button("Remove friend", role: .destructive) { session.removeFriend(friend.card) }
+                        Button("Cancel", role: .cancel) {}
+                    } message: {
+                        Text("This deletes your chat and its photos and videos from this iPhone, and stops anything still sending. They aren’t told. Groups you share stay.")
+                    }
+            }
         }
         .disabled(sending).padding(24)
         .alert("Name on this iPhone", isPresented: $naming) {

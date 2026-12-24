@@ -14,6 +14,8 @@ private actor FriendInbox {
     private(set) var fetched: [String] = []
     private(set) var acknowledged: [String] = []
     private(set) var uploads: [Data] = []
+    /// The groups that still notify, or nil once everything does.
+    private(set) var mutes: [[String]?] = []
 
     func add(_ envelope: Envelope, legacy: Bool = false) {
         messages.append(envelope)
@@ -68,6 +70,10 @@ private actor FriendInbox {
             acknowledged.append(try XCTUnwrap(id))
             if failures.remove("ack") != nil { throw URLError(.timedOut) }
             messages.removeAll { $0.deliveryID == id && $0.recipient == device }
+        case "mute":
+            let muted = try XCTUnwrap(body["muted"] as? Bool)
+            XCTAssertEqual(Set(body.keys), muted ? ["id", "muted", "groups"] : ["id", "muted"])
+            mutes.append(muted ? try XCTUnwrap(body["groups"] as? [String]) : nil)
         default: throw URLError(.badURL)
         }
         return (204, Data())
@@ -267,7 +273,8 @@ final class FriendExchangeTests: XCTestCase {
         XCTAssertEqual(uploads.count, 2)
         XCTAssertEqual(uploads.first, uploads.last)
         let body = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(uploads.first)) as? [String: Any])
-        XCTAssertEqual(Set(body.keys), ["deliveryID", "recipient", "expiresAt", "kind", "packet"])
+        XCTAssertEqual(Set(body.keys), ["deliveryID", "recipient", "expiresAt", "kind", "packet", "alert"])
+        XCTAssertEqual(body["alert"] as? Bool, true)
         XCTAssertEqual(body["packet"] as? String, add.packet.bytes.base64EncodedString())
 
         await inbox.fail("ack")
@@ -667,5 +674,177 @@ final class FriendExchangeTests: XCTestCase {
         XCTAssertEqual(state.contacts[requester.id]?.isFriend, false)
         XCTAssertEqual(state.history.count, 2)
         XCTAssertTrue(state.history.values.allSatisfy { $0.conversation == .group(id) && state.canView($0) })
+    }
+
+    private func texts(_ state: LocalState) -> [String] {
+        state.history.values.compactMap { if case .text(let text) = $0.content { text } else { nil } }.sorted()
+    }
+
+    func testOnlyWhatPeopleSendAsksForANotification() async throws {
+        let (_, issuer, requester, _) = try await GroupMailbox().phones(namespaces)
+        func alerts() async throws -> [Bool] {
+            try await inbox.uploads.map {
+                let body = try XCTUnwrap(JSONSerialization.jsonObject(with: $0) as? [String: Any])
+                XCTAssertNotEqual(body["alert"] as? Bool, false, "The relay takes true or nothing")
+                return body["alert"] as? Bool == true
+            }
+        }
+        // The request does. Its approval and the confirmations after it don't.
+        try await reconnect(issuer, requester)
+        let connecting = try await alerts()
+        XCTAssertGreaterThan(connecting.count, 1)
+        XCTAssertEqual(connecting, [true] + Array(repeating: false, count: connecting.count - 1))
+
+        let photo = try PhotoCodec.prepare(SyntheticScenario.jpeg(), framing: CGSize(width: 1, height: 1))
+        _ = try await requester.exchange.sendText("Hello", to: issuer.id, expectedPolicy: .initial)
+        try await sync(requester)
+        _ = try await requester.exchange.send(photo, to: issuer.id, seconds: nil, retention: .saved, expectedPolicy: .initial)
+        try await sync(requester)
+        _ = try await requester.exchange.setDuration(.oneDay, for: issuer.id)
+        try await sync(requester)
+        let sent = try await alerts().dropFirst(connecting.count)
+        XCTAssertEqual(Array(sent), [true, true, false])
+    }
+
+    func testRemovedFriendIsDeletedAndHeardAgainOnlyAfterANewLink() async throws {
+        let (_, issuer, requester, _) = try await GroupMailbox().phones(namespaces)
+        try await reconnect(issuer, requester)
+        let photo = try PhotoCodec.prepare(SyntheticScenario.jpeg(), framing: CGSize(width: 1, height: 1))
+        _ = try await requester.exchange.sendText("Hello", to: issuer.id, expectedPolicy: .initial)
+        _ = try await requester.exchange.send(photo, to: issuer.id, seconds: nil, retention: .saved, expectedPolicy: .initial)
+        try await sync(requester)
+        try await sync(issuer)
+        _ = try await issuer.exchange.send(photo, to: requester.id, seconds: nil, retention: .saved, expectedPolicy: .initial)
+        let before = try await issuer.state()
+        XCTAssertEqual(before.history.count, 3)
+        XCTAssertEqual(before.attachmentIDs.count, 2)
+
+        try await pairing(issuer).removeFriend(requester.card)
+        var state = try await issuer.state()
+        XCTAssertTrue(state.history.isEmpty && state.inbox.isEmpty && state.statuses.isEmpty && state.attachmentIDs.isEmpty)
+        XCTAssertEqual(state.contacts[requester.id]?.card, requester.card)
+        XCTAssertEqual(state.contacts[requester.id]?.isFriend, false)
+        XCTAssertEqual(state.contacts[requester.id]?.outbox.isEmpty, true)
+        XCTAssertNil(state.friendNames?[requester.id])
+        XCTAssertTrue(Inbox(state).friends.allSatisfy { $0.id != requester.id })
+        do { try await pairing(issuer).removeFriend(requester.card); XCTFail("Removed twice") } catch {}
+
+        // They aren't told, and nothing they send now is kept or left to fill the inbox.
+        let text = try await requester.exchange.sendText("Still there?", to: issuer.id, expectedPolicy: .initial)
+        let media = try await requester.exchange.send(photo, to: issuer.id, seconds: nil, retention: .saved, expectedPolicy: .initial)
+        try await sync(requester)
+        try await sync(issuer)
+        state = try await issuer.state()
+        XCTAssertTrue(state.history.isEmpty && state.attachmentIDs.isEmpty)
+        XCTAssertEqual(state.silenced, [requester.id: []])
+        let sent = try await requester.state()
+        XCTAssertEqual(sent.statuses[text]?.status, .sent)
+        let finished = await inbox.acknowledged
+        for id in [text, media] { XCTAssertTrue(finished.contains(id.relayID)) }
+
+        // A new link connects them again, whoever offers it.
+        for (offering, asking) in [(issuer, requester), (requester, issuer)] {
+            if offering.id == requester.id { try await pairing(issuer).removeFriend(requester.card) }
+            try await reconnect(offering, asking)
+            _ = try await requester.exchange.sendText("Back", to: issuer.id, expectedPolicy: .initial)
+            _ = try await issuer.exchange.sendText("Hi", to: requester.id, expectedPolicy: .initial)
+            for phone in [requester, issuer, requester] { try await sync(phone) }
+            state = try await issuer.state()
+            XCTAssertEqual(texts(state), ["Back", "Hi"])
+            XCTAssertEqual(state.removedFriends?.isEmpty, true)
+        }
+        let mutes = await inbox.mutes
+        XCTAssertEqual(mutes, [[], nil, [], nil])
+    }
+
+    func testMessagesSentWhileANewRequestIsDecidedArriveOnceItIsApproved() async throws {
+        let (_, issuer, requester, _) = try await GroupMailbox().phones(namespaces)
+        try await reconnect(issuer, requester)
+        try await pairing(issuer).removeFriend(requester.card)
+        let add = try await request(issuer, requester)
+        try await sync(requester)
+        try await sync(issuer)
+        _ = try await requester.exchange.sendText("Hello again", to: issuer.id, expectedPolicy: .initial)
+        try await sync(requester)
+        try await sync(issuer)
+        let review = try await issuer.state().pendingFriendRequests?[add.requestID]?.reviewID
+        try await pairing(issuer).decide(XCTUnwrap(review), approve: true)
+        let approved = try await PushNames().naming(Inbox(issuer.state()))
+        XCTAssertEqual(approved.approved, [requester.id], "They can write before this phone hears back")
+        for phone in [issuer, requester, issuer, issuer] { try await sync(phone) }
+        let state = try await issuer.state()
+        let names = PushNames().naming(Inbox(state))
+        XCTAssertEqual(names.approved, [])
+        XCTAssertNotNil(names.friends[requester.id])
+        XCTAssertEqual(state.history.values.map(\.content), [.text("Hello again")])
+    }
+
+    func testSharedGroupsGoOnAfterAFriendIsRemoved() async throws {
+        let (owner, issuer, requester, _) = try await GroupMailbox().phones(namespaces)
+        let id = try await owner.service.create(title: "Club", peers: [issuer.id, requester.id])
+        for phone in [issuer, requester] { try await phone.service.refresh() }
+        try await issuer.verify(requester, in: id)
+        try await requester.verify(issuer, in: id)
+        for phone in [issuer, requester, issuer] { try await phone.sync() }
+        try await owner.vault.transaction { $0.friendNames = [issuer.id: "Avery"] }
+        try await Pairing(vault: owner.vault, relay: owner.relay).removeFriend(issuer.card)
+        var state = try await owner.state()
+        XCTAssertFalse(state.canMessage(issuer.id, in: .direct(issuer.id)))
+        XCTAssertTrue(state.canMessage(issuer.id, in: .group(id)))
+        XCTAssertFalse(try XCTUnwrap(state.contacts[issuer.id]).trusted(in: UUID()), "Only groups they already shared")
+        XCTAssertEqual(state.friendNames?[issuer.id], "Avery", "Its members still need names")
+
+        _ = try await owner.exchange.sendGroup(.text("From the owner"), expected: state.audience(for: id))
+        let member = try await issuer.state()
+        _ = try await issuer.exchange.sendGroup(.text("From a member"), expected: member.audience(for: id))
+        let direct = try await issuer.exchange.sendText("Direct", to: owner.id, expectedPolicy: .initial)
+        for phone in [owner, issuer, owner] { try? await phone.sync() }
+        state = try await owner.state()
+        XCTAssertEqual(texts(state), ["From a member", "From the owner"])
+        XCTAssertTrue(state.history.values.allSatisfy { $0.conversation == .group(id) && state.canView($0) })
+        XCTAssertNotNil(state.receipts[.delivery(sender: issuer.id, id: direct)])
+        let received = try await issuer.state()
+        XCTAssertTrue(received.history.values.contains { $0.content == .text("From the owner") })
+
+        // Adding them back in person can stop before the comparison. The group goes on, also after another removal.
+        XCTAssertEqual(state.silencedPeople, [issuer.id: [id]])
+        try await Pairing(vault: owner.vault, relay: owner.relay).addFriend(issuer.card, name: "Avery")
+        state = try await owner.state()
+        XCTAssertEqual(state.contacts[issuer.id]?.canSend, false)
+        XCTAssertTrue(state.canMessage(issuer.id, in: .group(id)))
+        XCTAssertEqual(state.silencedPeople, [:])
+        try await Pairing(vault: owner.vault, relay: owner.relay).removeFriend(issuer.card)
+        state = try await owner.state()
+        XCTAssertTrue(state.canMessage(issuer.id, in: .group(id)))
+
+        // Its creator can still change the group.
+        let details = try state.roster(for: id)
+        try await owner.service.remove(requester.id, from: details)
+        let changed = try await owner.state()
+        XCTAssertEqual(changed.groups[id]?.roster.members.map(\.id).contains(issuer.id), true)
+    }
+
+    func testAGroupMadeByARemovedFriendIsFetchedLessAndLess() async throws {
+        let (owner, member, other, _) = try await GroupMailbox().phones(namespaces)
+        try await Pairing(vault: member.vault, relay: member.relay).removeFriend(owner.card)
+        let id = try await owner.service.create(title: "Again", peers: [member.id, other.id])
+        let photo = try PhotoCodec.prepare(SyntheticScenario.jpeg(), framing: CGSize(width: 1, height: 1))
+        _ = try await owner.exchange.sendGroup(.photo(photo, seconds: nil, retention: .saved),
+                                               expected: owner.state().audience(for: id))
+        try await owner.sync()
+        var waits: [Int64] = []
+        var date = Date()
+        for _ in 0..<4 {
+            try? await member.sync(now: date)
+            let state = try await member.state()
+            XCTAssertTrue(state.history.isEmpty && state.groups.isEmpty)
+            XCTAssertEqual(state.silencedPeople, [owner.id: []])
+            let rejection = try XCTUnwrap(state.videoRejections.values.first)
+            waits.append(rejection.retry.after - Int64(date.timeIntervalSince1970 * 1000))
+            date.addTimeInterval(301)
+        }
+        for (wait, expected) in zip(waits, [60_000, 120_000, 240_000, 300_000] as [Int64]) {
+            XCTAssertEqual(Double(wait), Double(expected), accuracy: 10_000)
+        }
     }
 }

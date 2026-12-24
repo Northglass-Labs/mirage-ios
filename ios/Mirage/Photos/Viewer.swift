@@ -60,8 +60,7 @@ private final class VideoGrant: Sendable {
         self.audioGeneration = audioGeneration
         self.item = item
         video = SealedVideo(manifest: descriptor.manifest, key: descriptor.key, assetID: item.id)
-        metadata = VideoMetadata(quality: descriptor.quality, durationMS: descriptor.durationMS, hasAudio: descriptor.hasAudio,
-                                 caption: descriptor.caption)
+        metadata = VideoMetadata(descriptor)
         playback = descriptor.playback
         if descriptor.retention == .saved {
             root = files.committed
@@ -90,6 +89,13 @@ private final class VideoGrant: Sendable {
 
     deinit {
         if let temporary { try? FileManager.default.removeItem(at: temporary) }
+    }
+}
+
+private extension VideoMetadata {
+    init(_ descriptor: VideoDescriptor) {
+        self.init(quality: descriptor.quality, durationMS: descriptor.durationMS, hasAudio: descriptor.hasAudio,
+                  caption: descriptor.caption)
     }
 }
 
@@ -123,6 +129,18 @@ private extension Vault {
                   snap.retention == .saved, snap.seconds == nil else { throw Viewer.Failure.unavailable }
             let sealed = SealedPhoto(ciphertext: try vault.read(id), digest: snap.digest, key: snap.key)
             return (sealed, item.deadline)
+        }
+    }
+
+    func framedVideo(_ id: UUID, in thread: ConversationID, access: ViewingAccess, now: Date) throws
+        -> (video: SealedVideo, metadata: VideoMetadata, root: URL, deadline: Date?) {
+        try inspect { state, vault in
+            try Task.checkCancellation()
+            guard access.isValid, vault.viewingAccess(for: thread) === access, let item = state.history[id],
+                  item.showsFrame, let descriptor = state.video(for: id, in: thread, now: now), descriptor.retention == .saved
+            else { throw Viewer.Failure.unavailable }
+            return (SealedVideo(manifest: descriptor.manifest, key: descriptor.key, assetID: id),
+                    VideoMetadata(descriptor), try vault.videoFiles.committed, item.deadline)
         }
     }
 
@@ -403,6 +421,29 @@ final class Viewer: NSObject {
         let image = try await decode(sealed)
         try Task.checkCancellation()
         guard request == generation, access.isValid, deadline.map({ wall() < $0 }) ?? true,
+              self.thread(for: thread).contains(where: { $0.id == id }) else { throw Failure.unavailable }
+        return image
+    }
+
+    /// The first frame of a saved video you sent or have opened. It is decrypted and decoded in memory only.
+    func frame(of id: UUID, in thread: ConversationID) async throws -> CGImage {
+        guard let access = conversation?.access,
+              self.thread(for: thread).contains(where: { $0.id == id && $0.showsFrame }) else { throw Failure.unavailable }
+        let request = generation
+        let source = try await vault.framedVideo(id, in: thread, access: access, now: wall())
+        func current() -> Bool { request == generation && access.isValid }
+        guard current() else { throw Failure.unavailable }
+        let loader = try VideoResourceLoader(video: source.video, root: source.root, read: readVideo,
+                                             authorized: { [weak self] in self?.generation == request && access.isValid })
+        defer { loader.cancel() }
+        let asset = loader.makeAsset()
+        _ = try await VideoPlayer.validate(asset, metadata: source.metadata, bytes: Int(loader.total))
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: 768, height: 768)
+        let image = try await generator.image(at: .zero).image
+        try Task.checkCancellation()
+        guard current(), source.deadline.map({ wall() < $0 }) ?? true,
               self.thread(for: thread).contains(where: { $0.id == id }) else { throw Failure.unavailable }
         return image
     }

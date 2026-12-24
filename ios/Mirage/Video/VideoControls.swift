@@ -95,6 +95,8 @@ struct CameraShutter: UIViewRepresentable {
 /// away and lose the clip.
 struct ZoomSurface: UIViewRepresentable {
     let zoom: CGFloat
+    /// A drag starts over from a newly chosen lens.
+    let lens: CGFloat
     var change: (CGFloat) -> Void
 
     final class Control: UIControl {
@@ -102,6 +104,13 @@ struct ZoomSurface: UIViewRepresentable {
         // Each drag continues from the last one.
         private var travel: CGFloat = 0
         private var lastY: CGFloat = 0
+        private var lens: CGFloat = 1
+
+        /// Choosing a lens starts over, also the one already chosen after a drag has moved away from it.
+        func show(zoom: CGFloat, lens: CGFloat) {
+            if lens != self.lens || (zoom == lens && !isTracking) { travel = 0 }
+            self.lens = lens
+        }
 
         private func move(_ distance: CGFloat) {
             travel = min(max(0, travel + distance), RecordingZoom.travel)
@@ -139,7 +148,37 @@ struct ZoomSurface: UIViewRepresentable {
 
     func updateUIView(_ view: Control, context: Context) {
         view.zoom = change
+        view.show(zoom: zoom, lens: lens)
         view.accessibilityValue = VideoElapsed.text(zoom: zoom)
+    }
+}
+
+/// One button for each lens. The chosen one shows the zoom while a slide changes it.
+struct LensPicker: View {
+    let camera: Camera
+
+    var body: some View {
+        HStack(spacing: 4) {
+            ForEach(camera.lenses, id: \.self) { lens in
+                let chosen = lens == camera.lens
+                Button { camera.choose(lens: lens) } label: {
+                    Text(chosen ? LensZoom.text(camera.zoom) : LensZoom.text(lens))
+                        .font(.footnote.bold().monospacedDigit())
+                        .foregroundStyle(chosen ? Color.glow : .white)
+                        .lineLimit(1).minimumScaleFactor(0.7)
+                        .frame(width: chosen ? 40 : 34, height: chosen ? 40 : 34)
+                        .background(.black.opacity(chosen ? 0.72 : 0.5), in: Circle())
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("\(LensZoom.text(lens)) lens")
+                .accessibilityAddTraits(chosen ? .isSelected : [])
+            }
+        }
+        .dynamicTypeSize(...DynamicTypeSize.xxLarge)
+        .animation(.snappy(duration: 0.2), value: camera.lens)
+        .sensoryFeedback(.selection, trigger: camera.lens)
     }
 }
 

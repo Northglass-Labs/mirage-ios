@@ -105,13 +105,16 @@ extension Exchange {
         for item in queue {
             try Task.checkCancellation()
             do {
-                guard try await vault.inspect({ state, _ in
-                    state.isCurrentAccount(account) && state.canUploadFriend(item, now: clock.milliseconds)
-                        && (state.isFriendAcknowledgement(item) || !state.awaitsFriendConfirmation(item.peer.id))
-                }) else { continue }
+                let (ready, asks) = try await vault.inspect { state, _ in
+                    (state.isCurrentAccount(account) && state.canUploadFriend(item, now: clock.milliseconds)
+                        && (state.isFriendAcknowledgement(item) || !state.awaitsFriendConfirmation(item.peer.id)),
+                     state.pendingFriendRequests?[item.requestID]?.requester == account.card)
+                }
+                guard ready else { continue }
                 let envelope = Envelope(deliveryID: item.deliveryID.relayID, recipient: item.peer.id.relayID,
                                         expiresAt: item.expiresAt, kind: item.packet.kind, packet: item.packet.bytes,
-                                        attachmentID: nil, ciphertext: nil, sender: nil)
+                                        attachmentID: nil, ciphertext: nil, sender: nil,
+                                        alert: asks ? true : nil)
                 let rejected: Bool
                 do {
                     _ = try await client.post(.send, envelope, as: Empty.self)

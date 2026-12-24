@@ -408,7 +408,8 @@ final class ExchangeTests: XCTestCase {
         XCTAssertEqual(uploads.last, uploads.dropLast().last)
         XCTAssertFalse(uploads.contains { $0.range(of: Data(body.utf8)) != nil })
         let upload = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(uploads.last)) as? [String: Any])
-        XCTAssertEqual(Set(upload.keys), ["deliveryID", "recipient", "expiresAt", "kind", "packet"])
+        XCTAssertEqual(Set(upload.keys), ["deliveryID", "recipient", "expiresAt", "kind", "packet", "alert"])
+        XCTAssertEqual(upload["alert"] as? Bool, true)
 
         await mail.showNewestOnly(true)
         let before = await mail.acks
