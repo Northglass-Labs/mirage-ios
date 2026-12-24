@@ -88,6 +88,7 @@ extension LocalState {
         group.reconcile(audience)
         group.introduction = introduction
         group.introductionPacketID = packetID
+        group.icon = GroupEmoji.newer(introduction.icon, than: group.icon, now: Int64(Date().timeIntervalSince1970 * 1000))
         do {
             try applyTimer(snapshot, to: &group, previousPolicy: previousPolicy, me: me)
         } catch let warning as GroupIdentityWarning {

@@ -6,6 +6,19 @@ Mirage is a SwiftUI messenger for a small circle of friends. Tap the shutter for
 
 This repository contains the iOS client, tests and relay protocol. You can explore the app offline using the simulator. Live messaging requires a compatible relay, which is operated separately.
 
+**New in Build 9**
+
+- **Receipts for texts.** The time, timer and checks are inside each message. Only the sender sees who read it.
+- **Details.** Drag your own message left to see when it was read, by whom, and who reacted.
+- **Replies.** Drag any message right to answer it.
+- **Snaps in groups.** Hold one to see who opened it.
+- **Groups.** Give a group an emoji as its icon. Its timer is at the top now, as in a direct chat.
+- **Invites.** Put your friend’s name in the link. They start with it and can change it. The name on a request now stays with the friend after you approve it.
+- **Safety numbers.** The check says what it proves and what to do, step by step. It ends with a clear **Verified** on both phones.
+- **Tab bar.** It is the system’s own.
+
+Receipts for texts, replies, group icons and names in links need Build 9 on both phones.
+
 **New in Build 8**
 
 - **Notifications.** Get one for messages, photos, videos and friend requests. It names the friend or group, never the content.
@@ -28,9 +41,27 @@ Build 8 needs a relay that knows its [notification and connection routes](contra
 
 Reactions, saving a friend’s item, 1080p clips and videos with text need Build 7 on every recipient’s phone. After opening Build 7, don’t go back to an earlier build on that phone. Build 6 may be unable to read the stored data.
 
-**Open receipts.** The first time a new photo or video appears on your screen, including a saved photo shown inline, Mirage queues an encrypted receipt for its sender. No receipts go to other group members. Texts, downloads and replays don’t generate receipts. Both people need Build 6 or later for this feature. The relay still sees routing, timing and size.
+**Receipts**
 
-**Chats.** A filled arrow means sent. A hollow arrow on a photo or video means opened. Groups show the number of recipients who opened it. The time beside the status is the age of the message. Older receipts update the original item without moving it above newer messages.
+The marks inside a text, saved photo or saved video show when it was sent, how much of its timer is left and how far it got:
+
+| Mark | Meaning |
+| --- | --- |
+| Dashed circle | Waiting to send |
+| One check | Sent |
+| Two outlined checks | Delivered: Mirage on their phone has it |
+| Two filled checks | Read or opened, in a group by at least one person |
+
+Mirage collects messages while it is open, so **Delivered** comes when they next open it. Receipts are encrypted, always on and never notify. Only the sender learns who read a text or an item saved in chat. For a view-once or replay snap in a group, everyone can see who opened it: hold the snap. Text receipts and delivery marks need Build 9 on both phones. Open receipts for photos and videos need Build 6.
+
+**Details and replies**
+
+- **Details.** Drag your own message, photo or video to the left. You see when it was sent, when it disappears, who has read it and when, who only has it, and who reacted.
+- **Reply.** Drag any message, photo, video or opened snap to the right. Your text then shows what it answers. Tap the quote to go there. A quote holds no copy, so it disappears with the original. Friends on earlier builds see the text without the quote.
+
+With VoiceOver, use the actions **Reply** and **Message details**.
+
+**Chats.** A filled arrow means sent, and a hollow arrow means read or opened. Groups show the number of recipients who opened it. The time beside the status is the age of the message. Older receipts update the original item without moving it above newer messages.
 
 ## Try the app offline
 
@@ -49,9 +80,9 @@ Select your own team for Mirage and MirageNotify in **Signing & Capabilities**, 
 
 Enable a device passcode, install the app from Xcode and tap **Get started**. Mirage creates a new device account without a code. If setup is interrupted, tap **Retry setup** on the same phone. Updating an existing account preserves its identity. To connect in person, choose **Chats → Add a friend → Add in person**, exchange cards and verify each other’s codes. A group supports up to 16 people, including the creator. Members can verify each other for the group without becoming direct contacts.
 
-To connect remotely, choose **Add a friend → Share a link** and send the single-use link privately. The other person uses **Paste link** to review the link and send a request. You can approve or decline it in **Chats**. Both the request and your approval must happen within 24 hours of link creation. Anyone with the link can request a connection, and names are self-reported. After connecting you can compare codes separately to verify identity.
+To connect remotely, choose **Add a friend**, enter your friend’s name if you like, then tap **Share link** and send the single-use link privately. Anyone who has the link can read that name. The other person uses **Paste link** to review the link and send a request. You can approve or decline it in **Chats**. Both the request and your approval must happen within 24 hours of link creation. Anyone with the link can request a connection, and names are self-reported. After connecting you can compare codes separately to verify identity.
 
-**Paste link** works without Universal Links. To open links directly in the app, enable Associated Domains for your app ID, copy the [entitlements template](ios/Configuration/Mirage.entitlements.example) to a local `.entitlements` file and point `CODE_SIGN_ENTITLEMENTS` at that copy. Set `MIRAGE_FRIEND_LINK_HOST` to the matching hostname alone (for example, `relay.example`). The host must serve an `apple-app-site-association` file for your app and the `/add` path.
+**Paste link** works without Universal Links. To open links directly in the app, enable Associated Domains for your app ID, copy the [entitlements template](ios/Configuration/Mirage.entitlements.example) to a local `.entitlements` file and point `CODE_SIGN_ENTITLEMENTS` at that copy. Set `MIRAGE_FRIEND_LINK_HOST` to the matching hostname alone (for example, `relay.example`). The host must serve an `apple-app-site-association` file for your app and the `/add` path. After moving a relay to a new address, keep the old one working, set it as `MIRAGE_FORMER_RELAY_URL` and list both hosts in the entitlements.
 
 For notifications, add Push Notifications and App Groups to both app IDs and use local copies of the app template and the [extension template](ios/Configuration/MirageNotify.entitlements.example). The relay also needs an Apple push key. Leave out the entitlements you don’t use. Without them Mirage works, but doesn’t notify.
 
@@ -74,7 +105,7 @@ xcodebuild test -project ios/Mirage.xcodeproj -scheme Mirage \
   -parallel-testing-enabled NO
 ```
 
-To build Mirage 0.1.1 (8) for a device without signing, run this command.
+To build Mirage 0.1.1 (9) for a device without signing, run this command.
 
 ```sh
 xcodebuild build -project ios/Mirage.xcodeproj -scheme Mirage \

@@ -29,16 +29,10 @@ struct HomeView: View {
                     StoriesView().background(Color.ink).tag(HomePage.stories)
                 }
                 .tabViewStyle(.page(indexDisplayMode: .never))
-                HStack(spacing: 6) {
-                    ForEach(HomePage.allCases, id: \.self) { page in
-                        control(page)
-                    }
-                }
-                .padding(6)
-                .background(.white.opacity(0.055), in: Capsule())
-                .background(Color.ink.opacity(0.78), in: Capsule())
-                .overlay(Capsule().stroke(.white.opacity(0.14)))
-                .padding(.horizontal, 22).padding(.vertical, 8)
+                TabBar(page: $session.page, unread: unread, camera: cameraState)
+                    // Inside the frame, so that the bar itself reaches the bottom of the screen.
+                    .ignoresSafeArea(.container, edges: .bottom)
+                    .frame(height: TabBar.height)
                 // They keep their place, so the shutter stays under the finger.
                 .opacity(session.recordingLocked ? 0 : 1)
                 .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: session.recordingLocked)
@@ -56,46 +50,64 @@ struct HomeView: View {
         return session.inbox.groupActivity.values.reduce(direct) { $0 + $1.unread }
     }
 
-    private func control(_ page: HomePage) -> some View {
-        let selected = session.page == page
-        let count = page == .chats ? unread : 0
-        return Button {
-            withAnimation(reduceMotion ? nil : .snappy) { session.page = page }
-        } label: {
-            VStack(spacing: 4) {
-                Image(systemName: page.icon)
-                    .font(.title3.weight(.semibold))
-                    .symbolVariant(selected ? .fill : .none)
-                    .overlay(alignment: .topTrailing) {
-                        if count > 0 {
-                            Text(count > 99 ? "99+" : "\(count)")
-                                .font(.caption2.bold()).monospacedDigit()
-                                .padding(.horizontal, 5).frame(minWidth: 17, minHeight: 17)
-                                .background(Color.glow, in: Capsule()).foregroundStyle(Color.ink)
-                                .offset(x: 17, y: -4)
-                        }
-                    }
-                Text(page.rawValue).font(.caption.weight(.semibold))
-                    .lineLimit(1).minimumScaleFactor(0.6)
-            }
-            .frame(maxWidth: .infinity, minHeight: 48)
-            .padding(.vertical, 4)
-            .foregroundStyle(selected ? Color.glow : .muted)
-            .background(selected ? Color.lagoon : .clear, in: Capsule())
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(page.rawValue)
-        .accessibilityValue(page == .camera ? cameraState : count > 0 ? "\(count) unread" : "")
-        .accessibilityAddTraits(selected ? .isSelected : [])
-    }
-
     private var cameraState: String {
         switch session.camera.state {
         case .ready: "Ready"
         case .denied: "Access denied"
         case .unavailable: "Unavailable"
         case .starting: session.page == .camera ? "Starting" : "Off"
+        }
+    }
+}
+
+/// The system's tab bar. SwiftUI has it only for pages that can't be swiped.
+private struct TabBar: UIViewRepresentable {
+    /// Above the safe area, which the bar fills by itself.
+    static let height: CGFloat = 49
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Binding var page: HomePage
+    let unread: Int
+    let camera: String
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> UITabBar {
+        let bar = UITabBar()
+        bar.items = HomePage.allCases.map { page in
+            let item = UITabBarItem(title: page.rawValue, image: UIImage(systemName: page.icon),
+                                    selectedImage: UIImage(systemName: page.icon + ".fill"))
+            item.badgeColor = UIColor(Color.glow)
+            item.setBadgeTextAttributes([.foregroundColor: UIColor(Color.ink)], for: .normal)
+            return item
+        }
+        bar.tintColor = UIColor(Color.glow)
+        bar.delegate = context.coordinator
+        return bar
+    }
+
+    /// The bar asks for its height without the safe area, which would leave a gap below it.
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: UITabBar, context: Context) -> CGSize? {
+        proposal.replacingUnspecifiedDimensions(by: CGSize(width: 320, height: Self.height))
+    }
+
+    func updateUIView(_ bar: UITabBar, context: Context) {
+        context.coordinator.choose = { page in
+            withAnimation(reduceMotion ? nil : .snappy) { self.page = page }
+        }
+        for (item, page) in zip(bar.items ?? [], HomePage.allCases) {
+            if page == self.page, bar.selectedItem !== item { bar.selectedItem = item }
+            if page == .chats { item.badgeValue = unread == 0 ? nil : unread > 99 ? "99+" : "\(unread)" }
+            if page == .camera { item.accessibilityValue = camera }
+        }
+    }
+
+    final class Coordinator: NSObject, UITabBarDelegate {
+        var choose: (HomePage) -> Void = { _ in }
+
+        func tabBar(_ bar: UITabBar, didSelect item: UITabBarItem) {
+            guard let index = bar.items?.firstIndex(of: item) else { return }
+            choose(HomePage.allCases[index])
         }
     }
 }

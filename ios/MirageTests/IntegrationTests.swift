@@ -221,6 +221,8 @@ final class IntegrationTests: XCTestCase {
         let issuer = try await drew.state().enrolled().card
         let claimant = try await casey.state().enrolled().card
         let other = try await bob.state().enrolled().card
+        // Alice stays away, so the mark for the text sent over the live connection waits all along.
+        let away = try await Client(aliceNamespace, endpoint).state().enrolled().card.id
         // Only link creation and preview use the HTTPS origin. Fail closed if either tries I/O.
         let local = try Relay(base: fixture.linkOrigin) { _ in throw Relay.Failure.invalidEndpoint }
         let source = Pairing(vault: drew.vault, relay: local)
@@ -242,7 +244,7 @@ final class IntegrationTests: XCTestCase {
             XCTFail("A request alone granted chat access")
         } catch Pairing.Failure.notReady {}
         try await casey.sync()
-        evidence += try await inspect(endpoint, packets: [add.deliveryID])
+        evidence += try await inspect(endpoint, packets: [add.deliveryID], marks: [away: 1])
         try await drew.sync()
         let claimed = try await drew.state()
         let request = try XCTUnwrap(claimed.pendingFriendRequests?[add.requestID])
@@ -265,7 +267,7 @@ final class IntegrationTests: XCTestCase {
         let rejected = Array(try await bob.state().friendOutbox.keys)
         XCTAssertEqual(rejected.count, 2)
         try await bob.sync()
-        evidence += try await inspect(endpoint, packets: rejected)
+        evidence += try await inspect(endpoint, packets: rejected, marks: [away: 1])
         try await drew.sync()
         let reviewed = try await drew.state()
         XCTAssertEqual(reviewed.pendingFriendRequests?.count, 1)
@@ -280,14 +282,14 @@ final class IntegrationTests: XCTestCase {
         let acceptance = try XCTUnwrap(approving.friendOutbox.values.first)
         XCTAssertEqual(approving.contacts[claimant.id]?.canSend, false)
         try await drew.sync()
-        evidence += try await inspect(endpoint, packets: rejected + [acceptance.deliveryID])
+        evidence += try await inspect(endpoint, packets: rejected + [acceptance.deliveryID], marks: [away: 1])
         try await casey.sync()
         // Sync uploads the automatic confirmation before returning.
         let client = drew.pairing.relay.authenticated(try approving.enrolled())
         let list = try await client.post(.list, Empty(), as: Listing.self)
         let ack = try XCTUnwrap(list.entries.first { $0.sender == claimant.id })
         XCTAssertFalse(ack.hasAttachment)
-        evidence += try await inspect(endpoint, packets: rejected + [ack.deliveryID])
+        evidence += try await inspect(endpoint, packets: rejected + [ack.deliveryID], marks: [away: 1])
         try await drew.sync()
         try await bob.sync()
         let loser = try await bob.state()
@@ -300,7 +302,9 @@ final class IntegrationTests: XCTestCase {
             let body = "Link text \(UUID())"
             let text = try await from.exchange.sendText(body, to: peer, expectedPolicy: .initial)
             try await from.sync()
-            evidence += try await inspect(endpoint, packets: rejected + [text])
+            // Casey's phone has already told Drew's that the first text arrived.
+            evidence += try await inspect(endpoint, packets: rejected + [text],
+                                          marks: peer == claimant.id ? [away: 1] : [away: 1, peer: 1])
             try await to.sync()
             let received = try await to.state()
             XCTAssertTrue(received.history.values.contains {
@@ -308,8 +312,8 @@ final class IntegrationTests: XCTestCase {
             })
             sensitive.append(Data(body.utf8))
         }
-        evidence += try await inspect(endpoint, packets: rejected)
-        try await checkLinkVideo(endpoint, casey: casey, drew: drew, bob: bob, rejected: rejected)
+        evidence += try await inspect(endpoint, packets: rejected, marks: [away: 1, claimant.id: 1])
+        try await checkLinkVideo(endpoint, casey: casey, drew: drew, bob: bob, rejected: rejected, away: away)
         sensitive += [link.challenge, cancelled.challenge, spare.challenge, Data(name.utf8),
                       Data(secondName.utf8), Data(label.utf8)]
         for shared in [url, revoked, spareURL] {
@@ -318,7 +322,7 @@ final class IntegrationTests: XCTestCase {
     }
 
     private func checkLinkVideo(_ endpoint: URL, casey: Client, drew: Client, bob: Client,
-                                rejected: [UUID]) async throws {
+                                rejected: [UUID], away: UUID) async throws {
         let sender = try await casey.state()
         let author = try sender.enrolled().card.id
         let recipient = try await drew.state().enrolled()
@@ -343,11 +347,12 @@ final class IntegrationTests: XCTestCase {
         XCTAssertTrue(sent.videoOutbox.isEmpty)
         let list = try await drew.pairing.relay.authenticated(recipient).post(.list, Empty(), as: Listing.self)
         XCTAssertTrue(list.entries.contains { $0.sender == author && $0.deliveryID == delivery && $0.hasAttachment })
-        evidence += try await inspect(endpoint, packets: rejected, recipients: [peer], video: send, parts: clip.manifest.parts)
+        evidence += try await inspect(endpoint, packets: rejected, recipients: [peer], video: send, parts: clip.manifest.parts,
+                                      marks: [away: 1])
         try await bob.expectVideoDenied(delivery)
         for _ in clip.manifest.parts { try await drew.sync() }
         try await drew.expectVideoDenied(delivery)
-        evidence += try await inspect(endpoint, packets: rejected, video: send)
+        evidence += try await inspect(endpoint, packets: rejected, video: send, marks: [away: 1, author: 1])
 
         let received = try await drew.state()
         let friend = try XCTUnwrap(received.contacts[author])
@@ -426,11 +431,13 @@ final class IntegrationTests: XCTestCase {
             let receipt = try XCTUnwrap(displayed.pendingOpens?[single]?.deliveryID)
             viewer.dismiss()
             try await restartedBob.sync()
-            evidence += try await inspect(endpoint, packets: [receipt])
+            evidence += try await inspect(endpoint, packets: [receipt], marks: [a.id: 1])
             try await restartedAlice.sync()
             let acknowledged = try await restartedAlice.state()
             let sent = try XCTUnwrap(acknowledged.history.values.first { $0.outgoing && $0.temporaryExpiry != nil })
             XCTAssertEqual(sent.openedBy, [b.id])
+            let unread = try XCTUnwrap(acknowledged.history.values.first { $0.content == .text(testText) })
+            XCTAssertTrue(unread.stage == .delivered && unread.receivers.map(\.id) == [b.id])
             do {
                 _ = try await restartedBob.pairing.relay.authenticated(receiver).post(
                     .fetch, ["deliveryID": delivery.uuidString.lowercased()], as: Empty.self)
@@ -480,7 +487,7 @@ final class IntegrationTests: XCTestCase {
         } catch Viewer.Failure.unavailable {}
         let reopened = try await Viewer(vault: Vault(namespace: aliceNamespace)).open(remote, now: Date())
         XCTAssertEqual(CGSize(width: reopened.width, height: reopened.height), CGSize(width: 32, height: 40))
-        evidence += try await inspect(endpoint)
+        evidence += try await inspect(endpoint, marks: [b.id: 1])
         sensitive += [Data(testText.utf8), sender.credential, receiver.credential]
         photos += [first, reply]
     }
@@ -560,6 +567,10 @@ final class IntegrationTests: XCTestCase {
             let before = try await bob.state()
             XCTAssertTrue(before.history.values.contains { $0.peer == id && $0.author == caseyID && $0.content == .text(reply) })
             XCTAssertEqual(before.policy(for: creator).duration, .thirtyDays)
+            for message in [text, replay] {
+                let read = try await bob.item(message)
+                XCTAssertTrue(read.stage == .read && read.readers.map(\.id) == [caseyID])
+            }
 
             // Queue locally and stop Bob before any upload.
             staleMessage = try await bob.exchange.sendGroup(.photo(stale, seconds: 10, retention: .once), expected: roster)
@@ -570,7 +581,10 @@ final class IntegrationTests: XCTestCase {
         let beforeRemoval = try await casey.state().history.values.compactMap { $0.group?.messageID }
         let alice = try Client(aliceNamespace, endpoint)
         try await alice.sync()
-        try await checkViews(alice, in: id, text: text, body: body, policy: policy, replay: replay, size: size)
+        // Everyone may know who opened a snap, but only its author who read a text.
+        let opened = try await alice.item(replay), unread = try await alice.item(text)
+        XCTAssertTrue(opened.readers.map(\.id) == [caseyID] && unread.readers.isEmpty)
+        let receipt = try await checkViews(alice, in: id, text: text, body: body, policy: policy, replay: replay, size: size)
         let current = try await alice.state().audience(for: id)
         XCTAssertEqual(current.policy, policy)
         try await alice.groups.remove(caseyID, from: current)
@@ -586,7 +600,8 @@ final class IntegrationTests: XCTestCase {
         XCTAssertNil(stopped.groupOutbox[staleMessage])
         XCTAssertFalse(stopped.attachmentIDs.contains(failed.id))
         XCTAssertThrowsError(try stopped.audience(for: id))
-        evidence += try await inspect(endpoint)
+        // Bob and Alice each told Casey that the reply arrived, before the removal.
+        evidence += try await inspect(endpoint, marks: [caseyID: 2])
 
         try await drew.sync()
         let joined = try await drew.state()
@@ -598,7 +613,8 @@ final class IntegrationTests: XCTestCase {
         XCTAssertEqual(Set(revised.members.map(\.id)), [creator, sender, drewID])
         let freshMessage = try await bob.exchange.sendGroup(.text(fresh), expected: revised)
         try await bob.sync()
-        evidence += try await inspect(endpoint, packets: [freshMessage], group: id, recipients: [creator, drewID])
+        evidence += try await inspect(endpoint, packets: [freshMessage], group: id, recipients: [creator, drewID],
+                                      marks: [caseyID: 2])
         for phone in [alice, drew, casey] { try await phone.sync() }
         let archived = try await casey.state()
         XCTAssertEqual(archived.groups[id]?.active, false)
@@ -614,7 +630,8 @@ final class IntegrationTests: XCTestCase {
                 $0.group?.messageID == freshMessage && $0.author == sender && $0.content == .text(fresh) && $0.policy == policy
             })
         }
-        try await exerciseVideoExchange(endpoint, bob: &bob, alice: alice, drew: drew, casey: casey, roster: revised)
+        try await exerciseVideoExchange(endpoint, bob: &bob, alice: alice, drew: drew, casey: casey, roster: revised,
+                                        receipt: receipt)
 
         try await checkGroupReaction(endpoint, to: freshMessage, by: drew, others: [alice, bob], excluding: casey)
 
@@ -632,7 +649,7 @@ final class IntegrationTests: XCTestCase {
         XCTAssertTrue(received.history.values.contains {
             $0.group?.messageID == lastMessage && $0.content == .text(last) && $0.policy == policy
         })
-        evidence += try await inspect(endpoint)
+        evidence += try await inspect(endpoint, marks: [sender: 1])
         XCTAssertTrue(evidence.allSatisfy { $0.range(of: groupTitleBytes) == nil })
         sensitive += [groupTitleBytes, Data(body.utf8), Data(reply.utf8), Data(fresh.utf8), Data(last.utf8)]
         photos += [shared, stale]
@@ -670,7 +687,8 @@ final class IntegrationTests: XCTestCase {
         }
         let timer = try await alice.exchange.setDuration(.oneHour, for: b)
         try await alice.sync()
-        evidence += try await inspect(endpoint, packets: [timer])
+        // Bob still has to hear that the last group text arrived.
+        evidence += try await inspect(endpoint, packets: [timer], marks: [b: 1])
         try await bob.sync()
         let policy = try await bob.state().policy(for: a)
         XCTAssertEqual(policy.duration, .oneHour)
@@ -689,7 +707,7 @@ final class IntegrationTests: XCTestCase {
         try await checkReaction(endpoint, to: message, by: bob, seenBy: alice)
         try await checkSaveNotice(endpoint, of: message, by: bob, author: alice)
         try await checkLongVideo(endpoint, from: alice, to: bob, policy: policy)
-        evidence += try await inspect(endpoint)
+        evidence += try await inspect(endpoint, marks: [a: 1])
         photos.append(photo)
     }
 
@@ -725,11 +743,13 @@ final class IntegrationTests: XCTestCase {
 
     private func checkReaction(_ endpoint: URL, to message: UUID, by reactor: Client, seenBy author: Client) async throws {
         let person = try await reactor.state().enrolled().card.id
+        let a = try await author.state().enrolled().card.id
         for choice in [directEmoji, nil] {
             let deliveries = try await reactor.react(choice, to: message)
             XCTAssertEqual(deliveries.count, 1)
             try await reactor.sync()
-            evidence += try await inspect(endpoint, packets: deliveries)
+            // The first time, the author hasn't heard that the item arrived. A reaction gets no mark.
+            evidence += try await inspect(endpoint, packets: deliveries, marks: choice == nil ? [:] : [a: 1])
             try await author.sync()
             evidence += try await inspect(endpoint)
             let item = try await author.item(message)
@@ -824,16 +844,17 @@ final class IntegrationTests: XCTestCase {
             let next = try await queued()
             XCTAssertGreaterThan(try XCTUnwrap(next?.lastPart), last)
         }
-        evidence += try await inspect(endpoint, reserved: send, parts: parts)
+        // The last round's text arrived at the sender.
+        evidence += try await inspect(endpoint, reserved: send, parts: parts, marks: [b: 1])
         try await sender.sync()
         let sent = try await sender.state()
         XCTAssertTrue(sent.videoOutbox.isEmpty && sent.history[clip.assetID]?.status == .sent)
-        evidence += try await inspect(endpoint, recipients: [b], video: send, parts: parts)
+        evidence += try await inspect(endpoint, recipients: [b], video: send, parts: parts, marks: [b: 1])
 
         let phone = try Client(bobNamespace, endpoint)
         for _ in parts { try await phone.sync() }
         try await phone.expectVideoDenied(delivery)
-        evidence += try await inspect(endpoint, video: send)
+        evidence += try await inspect(endpoint, video: send, marks: [a: 1])
         let received = try await phone.state()
         let id = try XCTUnwrap(received.videos.first { $0.value.deliveryID == delivery }?.key)
         let copy = try XCTUnwrap(received.video(for: id, in: .direct(a), now: Date()))
@@ -887,15 +908,17 @@ final class IntegrationTests: XCTestCase {
     }
 
     private func exerciseVideoExchange(_ endpoint: URL, bob: inout Client, alice: Client, drew: Client,
-                                       casey: Client, roster: GroupAudience) async throws {
+                                       casey: Client, roster: GroupAudience, receipt: UUID) async throws {
         let first = try await alice.state().enrolled().card.id
         let later = try await drew.state().enrolled().card.id
+        let author = try await bob.state().enrolled().card.id
         let (clip, metadata, _) = try await video(bob.vault.videoFiles)
         let parts = clip.manifest.parts
         let message = try await bob.exchange.sendVideo(clip, draft: metadata, to: .group(roster.id),
                                                         playback: .loop, retention: .saved,
                                                         expectedPolicy: roster.policy, audience: roster)
-        evidence += try await inspect(endpoint, parts: [])
+        // Alice and Drew each have Bob's text, and Alice opened his snap.
+        evidence += try await inspect(endpoint, packets: [receipt], parts: [], marks: [author: 2])
         try await bob.sync()
         let interrupted = try await bob.state()
         let send = try XCTUnwrap(interrupted.videoOutbox[clip.assetID])
@@ -947,7 +970,8 @@ final class IntegrationTests: XCTestCase {
         try await alice.sync()
         try await alice.expectVideoDenied(a)
         try await alice.expectVideoDenied(d)
-        evidence += try await inspect(endpoint, group: roster.id, recipients: [later], video: send, parts: parts)
+        evidence += try await inspect(endpoint, group: roster.id, recipients: [later], video: send, parts: parts,
+                                      marks: [author: 1])
         try await checkSavedVideo(alice, delivery: a, send: send, clip: clip, roster: roster)
 
         // Drew was offline for Alice's entire receipt. Later text must decrypt
@@ -1013,8 +1037,10 @@ final class IntegrationTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: path.path))
     }
 
+    /// Returns the delivery that will tell the author who opened the snap.
+    @discardableResult
     private func checkViews(_ client: Client, in id: UUID, text: UUID, body: String, policy: ChatPolicy,
-                            replay: UUID, size: CGSize) async throws {
+                            replay: UUID, size: CGSize) async throws -> UUID {
         let thread = try await client.vault.inspect { state, vault in
             VerifiedThread(for: .group(id), state: state, vault: vault)
         }
@@ -1032,11 +1058,18 @@ final class IntegrationTests: XCTestCase {
         XCTAssertEqual(opened?.deadline, try XCTUnwrap(opened?.seenAt) + 3600)
         let image = try await viewer.open(item.id, now: Date())
         XCTAssertEqual(CGSize(width: image.width, height: image.height), size)
+        // Only a snap that appeared on the screen was opened.
+        let hidden = try await client.state()
+        XCTAssertNil(hidden.pendingOpens?[item.id])
+        viewer.didDisplay()
+        try await client.vault.waitForOpenReceipt(item.id)
+        let shown = try await client.state()
         viewer.dismiss()
         let second = try viewer.replay()
         XCTAssertEqual(CGSize(width: second.width, height: second.height), size)
         viewer.dismiss()
         XCTAssertThrowsError(try viewer.replay())
+        return try XCTUnwrap(shown.pendingOpens?[item.id]?.deliveryID)
     }
 
     private func photo(_ color: UIColor, size: CGSize) throws -> SealedPhoto {
@@ -1051,10 +1084,12 @@ final class IntegrationTests: XCTestCase {
 
     // Video bytes stay in R2. The disposable probe reports their lengths and
     // hashes alongside the routing tables, packets and photo ciphertext.
+    // `marks` is how many packets of delivery and read marks wait for each person.
     private func inspect(_ endpoint: URL, packets: [UUID] = [], photos: [UUID: SealedPhoto] = [:],
                          group: UUID? = nil, recipients: Set<UUID> = [], members: Int = 3,
                          verificationPeer: UUID? = nil, timer: UUID? = nil, video: VideoSend? = nil,
-                         reserved: VideoSend? = nil, parts: [VideoManifest.Part]? = nil) async throws -> [Data] {
+                         reserved: VideoSend? = nil, parts: [VideoManifest.Part]? = nil, marks: [UUID: Int] = [:],
+                         line: UInt = #line) async throws -> [Data] {
         let session = URLSession(configuration: .ephemeral)
         defer { session.invalidateAndCancel() }
         let (bytes, _) = try await session.data(from: endpoint.appending(path: "inspection"))
@@ -1067,7 +1102,8 @@ final class IntegrationTests: XCTestCase {
         let routing = String(decoding: bytes, as: UTF8.self).replacingOccurrences(of: "\\", with: "")
         for field in ["quality", "hasAudio", "durationMS", "playback", "retention", "mediaType", "codec",
                       "dynamicRange", "width", "height", "fps", "bitRate", "audioCodec", "audioBitRate",
-                      "caption", "takesSaveNotices", "reaction", "emoji", "notice", "notices", "savedConfirmed"] {
+                      "caption", "takesSaveNotices", "reaction", "emoji", "notice", "notices", "savedConfirmed",
+                      "marks", "stage", "seen", "delivered"] {
             XCTAssertFalse(routing.contains("\"\(field)\""), "Plaintext media field in relay storage")
         }
         if let send = reserved ?? video {
@@ -1118,12 +1154,26 @@ final class IntegrationTests: XCTestCase {
         let videoID = video?.batch == nil ? video?.copies.first?.deliveryID : video?.messageID
         if let videoID, !recipients.isEmpty { messages.append(videoID) }
         let copies = group == nil ? 1 : recipients.count
-        XCTAssertEqual(objects.count, (messages.count + photos.count) * copies)
+        XCTAssertEqual(objects.count, (messages.count + photos.count) * copies + marks.values.reduce(0, +), line: line)
         var seen: [UUID: Set<String>] = [:]
+        var unnamed: [String: Int] = [:]
         var sealed = Set<Data>()
         for (recipient, rows) in queues {
             for row in rows where row["state"] as? String == "ready" {
                 let delivery = try XCTUnwrap((row["id"] as? String).flatMap(UUID.init(uuidString:)))
+                // Only the phone that sent marks knows their delivery ID. The relay sees one more sealed
+                // packet between two people, without a group or an attachment.
+                if group == nil ? !messages.contains(delivery) : row["receipt"] is NSNull {
+                    XCTAssertTrue(row["receipt"] is NSNull && row["attachmentID"] is NSNull && row["videoUploadID"] is NSNull,
+                                  line: line)
+                    let prefix = try XCTUnwrap(row["prefix"] as? String)
+                    let packet = try XCTUnwrap(decoded[prefix + "/packet"])
+                    XCTAssertFalse(packet.isEmpty)
+                    XCTAssertTrue(sealed.insert(packet).inserted)
+                    XCTAssertNil(decoded[prefix + "/attachment"])
+                    unnamed[recipient, default: 0] += 1
+                    continue
+                }
                 let message: UUID
                 if let group {
                     let value = try XCTUnwrap(row["receipt"] as? String)
@@ -1153,6 +1203,7 @@ final class IntegrationTests: XCTestCase {
                 XCTAssertTrue(decoded[prefix + "/attachment"] == photos[message]?.ciphertext)
             }
         }
+        XCTAssertEqual(unnamed, Dictionary(uniqueKeysWithValues: marks.map { ($0.key.relayID, $0.value) }), line: line)
         for message in messages {
             XCTAssertEqual(seen[message]?.count, copies)
             if group != nil { XCTAssertTrue(seen[message] == Set(recipients.map(\.relayID))) }

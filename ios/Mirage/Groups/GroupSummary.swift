@@ -3,6 +3,7 @@ import Foundation
 struct GroupSummary: Identifiable, Sendable {
     let id: UUID
     let title: String
+    let emoji: String?
     let activity: ChatActivity?
     let memberCount: Int
     let active: Bool
@@ -16,6 +17,7 @@ struct GroupSummary: Identifiable, Sendable {
         guard let me = try? state.enrolled().card, roster.member(me.id)?.card == me else { return nil }
         id = roster.id
         title = group.title
+        emoji = group.emoji
         self.activity = activity
         memberCount = roster.members.count
         active = group.active
@@ -41,6 +43,7 @@ struct GroupDetails: Sendable {
         let canSend: Bool
         let compared: Bool
         let waiting: Bool
+        let comparedByThem: Bool
         let changed: Bool
 
         var status: String {
@@ -97,6 +100,8 @@ struct GroupDetails: Sendable {
                           isMe: peer == me.id, creator: peer == group.creator, friend: contact?.isFriend == true,
                           review: review, canSend: peer == me.id || state.canMessage(peer, in: .group(id)),
                           compared: contact?.comparedLocally == true || localProof, waiting: localProof,
+                          comparedByThem: contact?.remoteVerified == true
+                            || review.map { group.proofs.contains($0.proof.reversed) } == true,
                           changed: peer != me.id && (contact?.changed == true || contact?.card != member.card))
         }
         // Only the last committed transition in this period, never a pending

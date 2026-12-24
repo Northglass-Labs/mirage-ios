@@ -87,6 +87,10 @@ struct ChatItem: Identifiable, Codable, Sendable, Equatable {
     var reactions: [UUID: Reaction]?
     // Its author is told once, however often it's saved.
     var saveNotice: UUID?
+    // Per person, by their own clock. Only the author has any, except for snaps in a group.
+    var marks: [UUID: ItemTimes]?
+    // What a text answers. The original keeps its own timer, so nothing of it is copied here.
+    var reply: ItemReference?
     var openedCount: Int { openedBy?.count ?? 0 }
 
     var conversation: ConversationID { group.map { .group($0.groupID) } ?? .direct(peer) }

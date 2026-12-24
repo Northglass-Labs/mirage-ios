@@ -10,13 +10,14 @@ struct GroupService: Sendable {
         (1...128).contains(title.utf8.count) && title == title.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    func create(title: String, peers: [UUID]) async throws -> UUID {
+    func create(title: String, icon: String? = nil, peers: [UUID]) async throws -> UUID {
         let title = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard Self.validTitle(title) else { throw Failure.invalidTitle }
         let (account, retry) = try await vault.inspect { state, _ in
             let account = try state.enrolled()
             let retry = state.pendingGroupChanges?.values.first {
                 $0.owner == account.card && $0.request.operation == .create && $0.introduction?.title == title
+                    && $0.introduction?.icon?.emoji == icon
                     && $0.generations.count == peers.count && Set($0.generations.keys) == Set(peers)
             }
             return (account, retry)
@@ -26,7 +27,7 @@ struct GroupService: Sendable {
             return retry.request.groupID
         }
         let id = UUID()
-        try await introduce(id, title: title, expected: nil, peers: peers)
+        try await introduce(id, title: title, icon: icon, expected: nil, peers: peers)
         return id
     }
 
@@ -45,7 +46,7 @@ struct GroupService: Sendable {
         try await depart(expected.id, operation: .remove, expected: expected, target: GroupParticipant(member))
     }
 
-    private func introduce(_ id: UUID, title: String?, expected: GroupAudience?, peers: [UUID]) async throws {
+    private func introduce(_ id: UUID, title: String?, icon emoji: String? = nil, expected: GroupAudience?, peers: [UUID]) async throws {
         let (account, generations) = try await vault.inspect { state, _ in
             let account = try state.enrolled()
             guard Set(peers).count == peers.count, !peers.contains(account.card.id),
@@ -67,6 +68,8 @@ struct GroupService: Sendable {
                       state.groups[id]?.pendingPolicy == nil else { throw Failure.conflict }
             }
             guard let name = title ?? state.groups[id]?.title else { throw Failure.conflict }
+            let chosen = emoji.map { GroupEmoji(emoji: $0, at: Int64(Date().timeIntervalSince1970 * 1000)) }
+            let icon = chosen ?? state.groups[id]?.icon
             let revision = (expected?.revision ?? 0) + 1
             var members = [expected?.member(me.id) ?? GroupMember(card: me, period: UUID())]
             var pins: [UUID: Data] = [:]
@@ -84,7 +87,7 @@ struct GroupService: Sendable {
             let roster = GroupAudience(id: id, revision: revision, members: members, policy: expected?.policy ?? .initial)
             let engine = SignalEngine(id: me.id, records: state.records, pins: pins)
             func introduction(_ target: UUID) -> GroupIntroduction {
-                GroupIntroduction(creator: me.id, recipient: target, title: name, roster: roster)
+                GroupIntroduction(creator: me.id, recipient: target, title: name, roster: roster, icon: icon)
             }
             var copies: [String: ControlPacket] = [:]
             for peer in peers {

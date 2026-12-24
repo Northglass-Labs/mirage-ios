@@ -414,7 +414,8 @@ final class SnapCaptionTests: XCTestCase {
         session.draft = try await Draft.prepare(SyntheticScenario.jpeg(), framing: portrait)
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let window = UIWindow(windowScene: scene)
-        window.frame = CGRect(x: 0, y: 0, width: 375, height: 520)
+        // Too short for the footer, which only scrolls when it doesn't fit.
+        window.frame = CGRect(x: 0, y: 0, width: 375, height: 420)
         window.rootViewController = UIHostingController(rootView: CaptureView(thread: thread).environment(session)
             .dynamicTypeSize(.accessibility5))
         window.isHidden = false

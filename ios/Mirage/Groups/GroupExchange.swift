@@ -143,7 +143,7 @@ private extension LocalState {
             timer = ChatPolicy(duration: duration, revision: stamp.revision + 1, author: me.id)
             event = .setting
             localPhoto = nil
-        case let .text(body):
+        case let .text(body, _):
             guard ChatPacket.isValidText(body) else { throw ChatPacket.Failure.invalidText }
             guard try audience(for: id) == expected else { throw GroupService.Failure.conflict }
             base = PolicyStamp(expected.policy)
@@ -180,8 +180,11 @@ private extension LocalState {
                 bytes = try JSONEncoder().encode(update)
             } else {
                 let payload: GroupPacket.Payload
+                var reply: ItemReference?
                 switch content {
-                case let .text(body): payload = .text(body, expected.policy)
+                case let .text(body, answered):
+                    payload = .text(body, expected.policy)
+                    reply = answered
                 case let .photo(image, seconds, retention):
                     guard let generation = generations[peer] else { throw Pairing.Failure.identityChanged }
                     let token = UUID()
@@ -191,7 +194,8 @@ private extension LocalState {
                 }
                 bytes = try JSONEncoder().encode(GroupPacket(version: 1, context: context(for: target),
                                                              deliveryID: delivery, issuedAt: issuedAt,
-                                                             expiresAt: expiry, payload: payload))
+                                                             expiresAt: expiry, payload: payload, reply: reply,
+                                                             icon: groups[id]?.icon))
             }
             let copy = try ControlPacket(engine.seal(bytes, to: peer))
             guard (1...65_536).contains(copy.packet.count) else { throw Relay.Failure.status(413) }
@@ -220,5 +224,6 @@ private extension LocalState {
         recordGroup(event, context: context(for: sender), id: localID, issuedAt: issuedAt,
                     policy: timer ?? (base == nil ? nil : expected.policy), photo: localPhoto, progress: progress)
         if !targets.isEmpty { history[localID]?.openTargets = targets }
+        if case .text(_, let reply) = content { history[localID]?.reply = reply }
     }
 }

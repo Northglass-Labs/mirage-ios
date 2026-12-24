@@ -11,7 +11,7 @@ enum SyntheticScenario: String {
     case friendSelf, friendUnenrolled, friendViewer, friendWhileAdding, friendVideo
     case friendReplacement, friendInvalidReplacement, friendRetry, friendReconnect
 
-    case reactions, groupReactions, saved
+    case reactions, groupReactions, receipts, groupReceipts, saved
     case libraryEmpty, library, libraryFailed
     case groupLake, groupChanging, groupMedia, groupFail, groupLong
     case videoDenied, videoLens, videoLimit, videoSoundLost, videoLegacy, videoRetry, videoPhotoOnly
@@ -24,7 +24,7 @@ enum SyntheticScenario: String {
     private var title: String {
         switch self {
         case .groupLong: "The long weekend at the lake with friends and family"
-        case .groupLake, .groupChanging, .groupMedia, .groupFail, .groupReactions: "Lake trip"
+        case .groupLake, .groupChanging, .groupMedia, .groupFail, .groupReactions, .groupReceipts: "Lake trip"
         default: "Moonrise"
         }
     }
@@ -165,6 +165,7 @@ enum SyntheticScenario: String {
                     let roster = GroupAudience(id: id, revision: 1, members: members, policy: .initial)
                     let intro = GroupIntroduction(creator: creator, recipient: me, title: self.title, roster: roster)
                     state.groups[id] = GroupState(title: intro.title, creator: creator, roster: roster, introduction: intro)
+                    if self == .groupReceipts { state.groups[id]?.icon = GroupEmoji(emoji: "⛵️", at: now) }
                     state.record(.text("Private test message"), id: UUID(), peer: peers[0], issuedAt: now - 60_000,
                                  outgoing: false, policy: .initial)
                     let message = GroupMessageContext(groupID: id, revision: 1, messageID: UUID(),
@@ -221,8 +222,11 @@ enum SyntheticScenario: String {
                                        outgoing: false, seconds: 10, retention: .replay, group: group.roster)
                 }
             }
-            if self == .reactions || self == .groupReactions {
+            if [.reactions, .groupReactions, .receipts, .groupReceipts].contains(self) {
                 try await addReactions(vault, me: me, peers: peers, now: now)
+            }
+            if self == .receipts || self == .groupReceipts {
+                try await addReceipts(vault, me: me, peers: peers, now: now)
             }
             if self == .received || self == .blocked || self == .chats || self == .friendViewer {
                 try await addPhoto(vault, from: peers[0], to: me, time: now - 420_000, outgoing: false)
@@ -290,9 +294,12 @@ enum SyntheticScenario: String {
             session.page = .chats
             session.path = [.conversation(try await vault.inspect { state, _ in state.contacts.keys.first! })]
             fillLibrary(session)
-        case .saved:
+        case .saved, .receipts:
             session.page = .chats
             session.path = [.conversation(try await vault.inspect { state, _ in state.contacts.keys.first! })]
+        case .groupReceipts:
+            session.page = .chats
+            session.path = [.conversation(.group(try await vault.inspect { state, _ in state.groups.keys.first! }))]
         default: break
         }
         return session
@@ -420,6 +427,62 @@ enum SyntheticScenario: String {
                 default: continue
                 }
                 state.markSeen(item.id, at: Date())
+            }
+        }
+    }
+
+    /// What you sent, at every stage, and replies to a text and to a photo.
+    @MainActor private func addReceipts(_ vault: Vault, me: UUID, peers: [UUID], now: Int64) async throws {
+        let roster = try await vault.inspect { state, _ in state.groups.values.first?.roster }
+        let friend = peers[0]
+        // Your own copy of something in a group is addressed to you.
+        try await addPhoto(vault, from: me, to: roster == nil ? friend : me, time: now - 420_000, outgoing: true, group: roster)
+        if roster != nil {
+            try await addPhoto(vault, from: me, to: me, time: now - 400_000, outgoing: true, seconds: 5,
+                               retention: .once, group: roster)
+        }
+        try await vault.transaction { state in
+            let thread = roster.map { ConversationID.group($0.id) } ?? .direct(friend)
+            let others = roster?.members.map(\.id).filter { $0 != me } ?? [friend]
+            func find(_ matches: (ChatItem) -> Bool) -> ItemReference? {
+                state.history.values.first { $0.conversation == thread && matches($0) }?.reference
+            }
+            let question = find { if case .text(let text) = $0.content { text.hasPrefix("Who") } else { false } }
+            let picture = find { $0.outgoing && $0.content == .photo(retention: .saved, seconds: nil) }
+            let texts: [(String, Int64, Bool, ItemReference?)] = [
+                ("Count me in", 300, true, question), ("Love this one! Is that the north shore?", 240, false, picture),
+                ("It is. We should leave early on Friday so that we’re there before dark", 180, true, nil),
+                ("OK", 50, true, nil), ("Bring a jacket", 10, true, nil)
+            ]
+            for (text, seconds, outgoing, reply) in texts {
+                let id = UUID(), time = now - seconds * 1000
+                if let roster, let author = roster.member(outgoing ? me : friend), let owner = roster.member(me) {
+                    let context = GroupMessageContext(groupID: roster.id, revision: roster.revision, messageID: UUID(),
+                                                      sender: author, owner: owner)
+                    state.recordGroup(.text(text), context: context, id: id, issuedAt: time, policy: .initial)
+                    state.history[id]?.reply = reply
+                } else {
+                    state.record(.text(text), id: id, peer: friend, issuedAt: time, outgoing: outgoing,
+                                 policy: .initial, message: UUID(), reply: reply)
+                }
+                if !outgoing { state.markSeen(id, at: Date()) }
+            }
+            for item in state.history.values where item.conversation == thread && item.outgoing {
+                let last = item.content == .text("Bring a jacket"), arrived = item.content == .text("OK")
+                state.history[item.id]?.status = last ? .queued : .sent
+                if roster != nil {
+                    state.history[item.id]?.progress = GroupProgress(recipients: Dictionary(
+                        uniqueKeysWithValues: others.map { ($0, last ? .queued : .sent) }))
+                }
+                guard !last else { continue }
+                state.history[item.id]?.marks = Dictionary(uniqueKeysWithValues: others.enumerated().map { index, person in
+                    (person, ItemTimes(delivered: item.issuedAt + 2_000,
+                                       seen: arrived || index > 0 ? nil : item.issuedAt + 60_000))
+                })
+                if case .photo = item.content { state.history[item.id]?.openedBy = [friend] }
+                if item.reference == picture {
+                    state.history[item.id]?.reactions = [friend: Reaction(emoji: "😍", revision: 1)]
+                }
             }
         }
     }

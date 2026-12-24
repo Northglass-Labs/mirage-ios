@@ -37,7 +37,7 @@ struct RecipientPicker: View {
                 LazyVStack(alignment: .leading, spacing: 8) {
                     if showSections { section("Groups") }
                     ForEach(groups) { group in
-                        row(.group(group.id), title: group.title, count: group.count) { chooseGroup(group) }
+                        row(.group(group.id), title: group.title, group: group) { chooseGroup(group) }
                     }
                     if showSections { section("Friends") }
                     ForEach(friends) { friend in
@@ -61,7 +61,7 @@ struct RecipientPicker: View {
             .accessibilityAddTraits(.isHeader)
     }
 
-    private func row(_ id: ConversationID, title: String, count: String? = nil,
+    private func row(_ id: ConversationID, title: String, group: GroupDestination? = nil,
                      choose: @escaping () -> Void) -> some View {
         let selected = id == selection
         let shape = RoundedRectangle(cornerRadius: 20)
@@ -70,18 +70,14 @@ struct RecipientPicker: View {
             dismiss()
         } label: {
             HStack(spacing: 10) {
-                if count != nil {
-                    Image(systemName: "person.2.fill").font(.title3)
-                        .foregroundStyle(Color.glow)
-                        .frame(width: 46, height: 46)
-                        .background(Color.glow.opacity(0.14), in: Circle())
-                        .padding(4)
+                if let group {
+                    GroupIcon(emoji: group.emoji)
                 } else {
                     Initials(name: title)
                 }
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title).font(.headline)
-                    if let count { Text(count).font(.subheadline).foregroundStyle(Color.muted) }
+                    if let group { Text(group.count).font(.subheadline).foregroundStyle(Color.muted) }
                 }
                 .multilineTextAlignment(.leading)
                 Spacer(minLength: 0)
@@ -95,7 +91,7 @@ struct RecipientPicker: View {
             .contentShape(shape)
         }
         .accessibilityLabel(title)
-        .accessibilityValue(count ?? "")
+        .accessibilityValue(group?.count ?? "")
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }

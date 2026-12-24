@@ -15,11 +15,14 @@ struct FriendRequests: Sendable {
     let outgoing: [PendingFriendRequest]
     let confirming: [FriendWait]
     let suggestedName: String
+    /// People who aren't friends yet have a name here once their request is approved.
+    let names: [UUID: String]
 
     var isEmpty: Bool { incoming.isEmpty && outgoing.isEmpty && confirming.isEmpty }
 
     init(_ state: LocalState) {
         suggestedName = state.friendRequestName ?? ""
+        names = state.friendNames ?? [:]
         invites = (state.friendInvites ?? [:]).values.sorted { $0.issuedAt > $1.issuedAt }
         let requests = (state.pendingFriendRequests ?? [:]).values.sorted { $0.issuedAt > $1.issuedAt }
         incoming = requests.compactMap { request in
@@ -34,6 +37,11 @@ struct FriendRequests: Sendable {
         outgoing = requests.filter { $0.reviewID == nil }
         confirming = (state.friendWaits ?? [:]).values.filter { $0.acceptanceID != nil }
             .sorted { $0.expiresAt < $1.expiresAt }
+    }
+
+    /// The name this person used before comes first. Otherwise it is what their friend calls them.
+    func startingName(for link: FriendLink?) -> String {
+        suggestedName.isEmpty ? link?.name ?? "" : suggestedName
     }
 
     func awaitingApproval(_ link: FriendLink) -> Bool {
@@ -93,7 +101,7 @@ struct FriendRequestsView: View {
     private func waiting(_ title: String, peer: UUID) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(title).font(.headline)
-            Label(session.friend(peer)?.name ?? "Account · \(peer.uuidString.prefix(6))", systemImage: "clock")
+            Label(session.friend(peer)?.name ?? requests.names[peer] ?? "Account · \(peer.uuidString.prefix(6))", systemImage: "clock")
                 .font(.subheadline).foregroundStyle(Color.muted)
         }
     }

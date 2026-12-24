@@ -19,16 +19,10 @@ private extension PendingFriendRequest {
     }
 }
 
-private func validName(_ value: String) -> Bool {
-    value.utf8.count <= 4_096 && (1...45).contains(value.count)
-        && value.trimmingCharacters(in: .whitespacesAndNewlines) == value
-        && value.rangeOfCharacter(from: .newlines.union(.controlCharacters)) == nil
-}
-
 extension Pairing {
     func request(_ link: FriendLink, name: String) async throws {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard validName(trimmed) else { throw Failure.invalidInvite }
+        guard FriendLink.isValidName(trimmed) else { throw Failure.invalidInvite }
         let peer = link.issuer
         let (account, pin, established, repeated) = try await vault.inspect { state, _ in
             let repeated = try state.alreadyRequested(link, now: Int64(Date().timeIntervalSince1970 * 1000))
@@ -134,7 +128,12 @@ extension LocalState {
         let control = FriendControl(binding: FriendBinding(request), deliveryID: UUID(),
                                     expiresAt: now + FriendLink.lifetime, action: approve ? .accept : .decline)
         try queueFriendControl(control, to: pin, using: engine)
-        if approve { wait(for: request, acceptance: control.deliveryID, until: control.expiresAt) }
+        if approve {
+            wait(for: request, acceptance: control.deliveryID, until: control.expiresAt)
+            // The request ends here, and it holds the only copy of their name.
+            // A name this phone already gave them stays.
+            friendNames = [peer.id: request.name].merging(friendNames ?? [:]) { $1 }
+        }
         pendingFriendRequests?[request.id] = nil
         friendInvites?[reviewID] = nil
     }
@@ -277,7 +276,7 @@ extension LocalState {
         let binding = control.binding
         switch control.action {
         case let .request(challenge, name):
-            guard validName(name), challenge.count == 32, Data(SHA256.hash(data: challenge)) == binding.challengeDigest,
+            guard FriendLink.isValidName(name), challenge.count == 32, Data(SHA256.hash(data: challenge)) == binding.challengeDigest,
                   let invite = friendInvites?.values.first(where: binding.matches),
                   pendingFriendRequests?.values.contains(where: { $0.inviteID == invite.id }) != true,
                   receipts[.friendRequest(id: binding.id)] == nil,

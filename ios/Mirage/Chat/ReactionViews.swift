@@ -89,7 +89,7 @@ struct Reactor: Equatable, Identifiable {
 }
 
 /// An emoji, or a sign that this iPhone can't show it.
-private struct EmojiMark: View {
+struct EmojiMark: View {
     let emoji: String?
 
     var body: some View {
@@ -100,6 +100,8 @@ private struct EmojiMark: View {
 
 struct ReactionCounts: View {
     let summary: ReactionSummary
+    /// On the edge of a bubble, which must not shine through.
+    var solid = false
     /// Lists who reacted, in a group.
     var show: (() -> Void)?
 
@@ -132,18 +134,19 @@ struct ReactionCounts: View {
                 EmojiMark(emoji: count.emoji)
                 if count.people > 1 { Text("\(count.people)").fontWeight(.semibold).monospacedDigit() }
             }
-            .chip(mine: count.mine)
+            .chip(mine: count.mine, solid: solid)
         }
-        if summary.more > 0 { Text("+\(summary.more)").fontWeight(.semibold).chip(mine: false) }
+        if summary.more > 0 { Text("+\(summary.more)").fontWeight(.semibold).chip(mine: false, solid: solid) }
     }
 }
 
 private extension View {
-    func chip(mine: Bool) -> some View {
+    func chip(mine: Bool, solid: Bool) -> some View {
         fixedSize().foregroundStyle(.white)
             .padding(.horizontal, 8).padding(.vertical, 4)
-            .background(mine ? Color.lagoon : .white.opacity(0.1), in: Capsule())
+            .background(mine ? Color.lagoon : .white.opacity(solid ? 0.16 : 0.1), in: Capsule())
             .overlay { if mine { Capsule().strokeBorder(Color.glow, lineWidth: 1.5) } }
+            .background { if solid { Capsule().fill(Color.ink).padding(-2) } }
     }
 }
 
@@ -299,6 +302,23 @@ struct ItemMenu<Actions: View>: View {
         }
         .buttonStyle(.plain)
         .padding(5)
+    }
+}
+
+/// A line of information in the menu of a held item.
+struct MenuNote: View {
+    let text: String
+    let icon: String
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Image(systemName: icon).accessibilityHidden(true)
+            Text(verbatim: text).fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+        }
+        .font(.subheadline).foregroundStyle(Color.muted)
+        .padding(.horizontal, 16).padding(.vertical, 12)
+        .frame(width: 270)
     }
 }
 

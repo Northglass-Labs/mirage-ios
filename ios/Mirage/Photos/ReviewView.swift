@@ -261,16 +261,13 @@ struct ReviewView: View {
             VStack(alignment: .leading, spacing: 8) {
                 if let group {
                     if let change {
-                        Label("\(change). Check recipients before sending.", systemImage: "exclamationmark.circle")
-                            .notice()
+                        Button { inspecting = session.photoReview } label: {
+                            Label("\(change). Tap to review before sending.", systemImage: "exclamationmark.circle")
+                        }
+                        .noticeStyle().coversPicture()
                     } else if !group.canSend {
                         Text("Sending paused. Check group details.").notice()
                     }
-                    RecipientCount(target: group) { inspecting = session.photoReview }
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 14)
-                        .background(.black.opacity(0.58), in: Capsule())
-                        .coversPicture()
                 }
                 if let video, video.soundLost {
                     Text("Recording stopped because the microphone was interrupted.").notice()
@@ -371,7 +368,7 @@ struct ReviewView: View {
     }
 
     private var recipient: some View {
-        RecipientLabel(text: pickerLabel, chosen: title != nil, isGroup: group != nil, choosable: replyTo == nil)
+        RecipientLabel(text: pickerLabel, chosen: title != nil, isGroup: group != nil, emoji: group?.emoji, choosable: replyTo == nil)
     }
 
     private var timerMenu: some View {
@@ -533,12 +530,15 @@ struct RecipientLabel: View {
     let text: String
     let chosen: Bool
     let isGroup: Bool
+    var emoji: String?
     let choosable: Bool
 
     var body: some View {
         HStack(spacing: 9) {
             Group {
-                if isGroup {
+                if let emoji {
+                    Text(verbatim: emoji).font(.system(size: 17))
+                } else if isGroup {
                     Image(systemName: "person.2.fill")
                 } else if chosen {
                     Text(String(text.prefix(1)).uppercased())

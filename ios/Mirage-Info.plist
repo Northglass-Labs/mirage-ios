@@ -4,6 +4,8 @@
 <dict>
     <key>MirageRelayURL</key>
     <string>$(MIRAGE_RELAY_URL)</string>
+    <key>MirageFormerRelayURL</key>
+    <string>$(MIRAGE_FORMER_RELAY_URL)</string>
     <key>MirageAppGroup</key>
     <string>$(MIRAGE_APP_GROUP)</string>
     <key>NSMicrophoneUsageDescription</key>

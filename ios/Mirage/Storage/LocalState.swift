@@ -16,6 +16,8 @@ struct LocalState: Codable, Sendable {
                 pendingOpens = nil
                 pendingEvents = nil
                 heldEvents = nil
+                pendingMarks = nil
+                heldMarks = nil
                 sentRecords = nil
                 for id in videoInbox.keys { revokeDownload(id) }
                 for (id, send) in videoOutbox {
@@ -61,6 +63,9 @@ struct LocalState: Codable, Sendable {
     var pendingOpens: [UUID: PendingOpen]?
     var pendingEvents: [String: PendingEvent]?
     var heldEvents: [String: HeldEvent]?
+    // Apart from the events, so that an earlier build can still open this vault.
+    var pendingMarks: [String: PendingMarks]?
+    var heldMarks: [HeldMark]?
     // By message ID, for media whose own copy here is gone.
     var sentRecords: [UUID: SentMedia]?
     var statuses: [UUID: SendRecord] = [:]
@@ -166,6 +171,13 @@ struct Contact: Codable, Sendable {
     var remoteVerified = false
     var policy = ChatPolicy.initial
     var outbox: [Outgoing] = []
+    /// How many packets went out past one that couldn't be sent. Nil once nothing is left to send.
+    /// Signal keeps the keys for only five turns of a conversation, and a turn needs a packet each way.
+    var overtaken: Int?
+    static let overtakingLimit = 3
+    mutating func countSent(overtaking: Bool) {
+        if outbox.isEmpty { overtaken = nil } else if overtaking { overtaken = (overtaken ?? 0) + 1 }
+    }
     var pendingPhotos: [Outgoing] { outbox.filter { $0.attachmentID != nil } }
     // Only the completed exchange sets this request ID. Neither direction of
     // the legacy manual comparison implies approval of an outstanding link.
@@ -190,6 +202,7 @@ extension Contact {
         keptGroups = try values.decodeIfPresent(Set<UUID>.self, forKey: .keptGroups)
         policy = try values.decode(ChatPolicy.self, forKey: .policy)
         outbox = try values.decode([Outgoing].self, forKey: .outbox)
+        overtaken = try values.decodeIfPresent(Int.self, forKey: .overtaken)
         // Preserve verified friends and access to blocked copies in DM-only vaults.
         isFriend = try values.decodeIfPresent(Bool.self, forKey: .isFriend) ?? (localVerified || changed)
     }
@@ -233,7 +246,8 @@ extension LocalState {
 
     // Record only authenticated events after checking the peer and deduplication receipts.
     mutating func record(_ content: ChatItem.Content, id: UUID, peer: UUID, issuedAt: Int64,
-                         outgoing: Bool, policy: ChatPolicy?, temporaryExpiry: Date? = nil, message: UUID? = nil) {
+                         outgoing: Bool, policy: ChatPolicy?, temporaryExpiry: Date? = nil, message: UUID? = nil,
+                         reply: ItemReference? = nil) {
         guard history[id] == nil else { return }
         if let policy {
             if !outgoing, policy.revision > 0 {
@@ -248,6 +262,7 @@ extension LocalState {
         if let message, content != .setting {
             history[id]?.directMessage = message
             history[id]?.directGeneration = contacts[peer]?.suspensionGeneration
+            history[id]?.reply = reply
         }
     }
 
@@ -339,6 +354,7 @@ extension LocalState {
     mutating func markSeen(_ id: UUID, at now: Date) {
         guard let item = history[id], item.isUnread, item.available(at: now), canView(item) else { return }
         history[id]?.seenAt = now
+        noteRead(item, now: Int64(now.timeIntervalSince1970 * 1000))
     }
 
     mutating func removePhoto(assetID: UUID) {
@@ -471,6 +487,7 @@ extension LocalState {
         }
         pruneOpens(now: milliseconds)
         pruneEvents(now: milliseconds)
+        pruneMarks(now: milliseconds)
         pruneSentMedia(now: milliseconds)
         receipts = receipts.filter { $0.value > milliseconds }
         let temporary = inbox.filter { $0.snap.retention != .saved }.map { $0.snap.expiresAt }

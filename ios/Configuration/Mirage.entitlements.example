@@ -13,6 +13,7 @@
     <array>
         <!-- Set the exact HTTPS relay hostname in the private signing configuration. -->
         <string>applinks:$(MIRAGE_FRIEND_LINK_HOST)</string>
+        <!-- After a move to a new host, add the old one in the same form. Also set MIRAGE_FORMER_RELAY_URL. -->
     </array>
 </dict>
 </plist>

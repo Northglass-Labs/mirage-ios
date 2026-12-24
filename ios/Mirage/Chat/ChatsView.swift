@@ -161,7 +161,8 @@ private struct ChatRow: View {
                 .foregroundStyle(blue)
         case .photoSent, .videoSent, .messageSent:
             let accent = kind == .videoSent ? Color.glow : MediaGlyph.photoColor
-            MediaGlyph(outgoing: true, filled: activity?.opened == nil, video: kind == .videoSent, size: iconSize)
+            MediaGlyph(outgoing: true, filled: activity?.opened == nil && (kind != .messageSent || activity?.stage != .read),
+                       video: kind == .videoSent, size: iconSize)
                 .foregroundStyle(kind == .messageSent ? blue : accent)
         case .newSnap, .newVideo, .photoReceived, .videoReceived:
             let video = kind == .newVideo || kind == .videoReceived
@@ -173,6 +174,11 @@ private struct ChatRow: View {
         case .queued, .partial: Image(systemName: "clock")
         case nil: Image(systemName: state.icon)
         }
+    }
+
+    private var emoji: String? {
+        guard case .group(let group) = chat else { return nil }
+        return group.emoji
     }
 
     private var description: String {
@@ -227,8 +233,7 @@ private struct ChatRow: View {
                     if let friend {
                         Initials(name: friend.name, highlighted: unread > 0, diameter: 56)
                     } else {
-                        GroupIcon(highlighted: unread > 0).scaleEffect(1.18)
-                            .frame(width: 64, height: 64)
+                        GroupIcon(emoji: emoji, highlighted: unread > 0, diameter: 56)
                     }
                 }
                 .padding(.vertical, 9).contentShape(Rectangle())

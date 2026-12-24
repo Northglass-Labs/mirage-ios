@@ -11,6 +11,8 @@ struct Friend: Identifiable, Sendable {
     let connectedByLink: Bool
     let verified: Bool
     let waiting: Bool
+    /// They have compared safety numbers with this phone's current card.
+    let comparedByThem: Bool
     let policy: ChatPolicy
     var id: UUID { card.id }
 
@@ -85,6 +87,7 @@ struct Inbox: Sendable {
                    changed: $0.changed, canSend: $0.canSend, connectedByLink: $0.connectedByLink,
                    verified: $0.canSend && $0.comparedLocally,
                    waiting: $0.comparedLocally && !$0.canSend,
+                   comparedByThem: !$0.changed && $0.remoteVerified,
                    policy: $0.canSend ? $0.policy : .initial)
         }.sorted {
             let left = activity[$0.id]?.sent ?? .distantPast
@@ -330,14 +333,15 @@ final class Session {
     let wall: () -> Date
     private var threadAccess: ViewingAccess?
     private var captureAccess: ViewingAccess?
-    private struct MessageDraft {
+    struct MessageDraft {
         let thread: ConversationID
         let access: ViewingAccess
         var review: GroupDestination?
         var text: String
+        var reply: ItemReference?
         var submission: UUID?
     }
-    private var messageDraft: MessageDraft?
+    private(set) var messageDraft: MessageDraft?
     /// The chat, its access and the recipients the library photos were chosen for.
     private struct LibraryOwner {
         let thread: ConversationID
@@ -434,6 +438,7 @@ final class Session {
         exchange = Exchange(vault: vault, relay: relay)
         viewer = Viewer(vault: vault, wall: wall, monotonic: { .now })
         viewer.refreshSession = { [weak self] in await self?.refresh() }
+        viewer.receiptSaved = { [weak self] in self?.syncSoon() }
         viewer.ended = { [weak self] in self?.snapEnded($0, visible: $1) }
     }
 
@@ -668,7 +673,8 @@ final class Session {
         } set: { text in
             guard self.isViewing(thread), let access, access === self.threadAccess,
                   self.messageDraft?.submission == nil else { return }
-            if text.isEmpty { self.messageDraft = nil }
+            let answers = self.messageDraft?.thread == thread && self.messageDraft?.reply != nil
+            if text.isEmpty, !answers { self.messageDraft = nil }
             else if self.messageDraft?.thread == thread {
                 self.messageDraft?.text = text
             } else {
@@ -677,6 +683,49 @@ final class Session {
                 self.messageDraft = MessageDraft(thread: thread, access: access, review: review, text: text)
             }
         }
+    }
+
+    /// The item that the next text answers, while this phone still has it.
+    func reply(in thread: ConversationID) -> ChatItem? {
+        guard isViewing(thread), let draft = messageDraft, draft.thread == thread, let reply = draft.reply,
+              draft.review != nil || draft.access === threadAccess else { return nil }
+        return original(of: reply, in: thread)
+    }
+
+    /// Nil drops the reply and keeps the text. Return false if it couldn't change now.
+    @discardableResult
+    func setReply(_ item: ChatItem?, in thread: ConversationID) -> Bool {
+        guard isViewing(thread), let access = threadAccess, messageDraft?.submission == nil, !library.sending
+        else { return false }
+        guard let item else {
+            messageDraft?.reply = nil
+            if messageDraft?.text.isEmpty == true { messageDraft = nil }
+            return true
+        }
+        guard item.conversation == thread, item.canAnswer, let reference = item.reference else { return false }
+        if messageDraft?.thread != thread {
+            var review: GroupDestination?
+            if case .group(let id) = thread {
+                review = library.hasPhotos ? libraryOwner?.review : destination(for: id)
+                guard review != nil else { return false }
+            }
+            messageDraft = MessageDraft(thread: thread, access: access, review: review, text: "")
+        }
+        messageDraft?.reply = reference
+        return true
+    }
+
+    /// Its original was deleted, or its timer ran out. Nothing is left to answer.
+    private func dropLostReply() {
+        guard let draft = messageDraft, let reply = draft.reply, draft.submission == nil, isViewing(draft.thread),
+              original(of: reply, in: draft.thread) == nil else { return }
+        messageDraft?.reply = nil
+        if draft.text.isEmpty { messageDraft = nil }
+    }
+
+    /// The item a reply is about, if this phone still has it.
+    func original(of reply: ItemReference, in thread: ConversationID) -> ChatItem? {
+        self.thread(for: thread).first { $0.reference == reply && !$0.isNotice }
     }
 
     func messageReview(for id: UUID) -> GroupDestination? {
@@ -746,14 +795,16 @@ final class Session {
         let draft = message(for: peer)
         let body = draft.wrappedValue
         guard ChatPacket.isValidText(body) else { return }
+        let answered = reply(in: .direct(peer))
         let generation = viewer.generation
         // Keep the conversation available for rollback while the composer
         // accepts the next message and the vault commits this one.
         submissions += 1
         defer { submissions -= 1 }
         draft.wrappedValue = ""
+        setReply(nil, in: .direct(peer))
         do {
-            _ = try await exchange.sendText(body, to: peer, expectedPolicy: expectedPolicy)
+            _ = try await exchange.sendText(body, to: peer, reply: answered?.reference, expectedPolicy: expectedPolicy)
             await refresh()
             sync()
         } catch {
@@ -761,6 +812,7 @@ final class Session {
             guard isViewing(peer), generation == viewer.generation else { return }
             let next = draft.wrappedValue
             draft.wrappedValue = next.isEmpty ? body : body + "\n" + next
+            if let answered, reply(in: .direct(peer)) == nil { setReply(answered, in: .direct(peer)) }
             alert = error is Exchange.Failure ? timerChangeMessage(for: peer) :
                 "Couldn’t queue this message. Check verification and storage, then try again."
         }
@@ -807,7 +859,7 @@ final class Session {
             access = current.access
         } else if audience != nil { return }
 
-        let submission = UUID()
+        let submission = UUID(), answered = reply(in: thread)?.reference
         if messageDraft?.thread == thread { messageDraft?.submission = submission }
         submissions += 1
         tray.sending = true
@@ -835,13 +887,15 @@ final class Session {
             }
             if !text.isEmpty {
                 switch thread {
-                case .direct(let peer): _ = try await exchange.sendText(text, to: peer, expectedPolicy: policy)
+                case .direct(let peer):
+                    _ = try await exchange.sendText(text, to: peer, reply: answered, expectedPolicy: policy)
                 case .group:
                     guard let audience else { return }
-                    _ = try await exchange.sendGroup(.text(text), expected: audience, access: access)
+                    _ = try await exchange.sendGroup(.text(text, reply: answered), expected: audience, access: access)
                 }
             }
-            if messageDraft?.submission == submission { messageDraft = nil }
+            // Photos alone leave the reply for the text that is still to come.
+            if messageDraft?.submission == submission, !text.isEmpty || answered == nil { messageDraft = nil }
         } catch { failure = error }
         await refresh()
         if queued > 0 { sync() }
@@ -980,8 +1034,9 @@ final class Session {
         }
         let submission = UUID()
         switch content {
-        case .text(let text):
-            guard isViewing(thread), current.canSend, messageDraft?.text == text, messageDraft?.submission == nil,
+        case .text(let text, let reply):
+            guard isViewing(thread), current.canSend, messageDraft?.text == text,
+                  self.reply(in: thread)?.reference == reply, messageDraft?.submission == nil,
                   let review = messageReview(for: expected.id), current.change(since: review) == nil else { return false }
             messageDraft?.submission = submission
         case .photo(let photo, _, _):
@@ -1035,6 +1090,32 @@ final class Session {
     private func timerChangeMessage(for peer: UUID) -> String {
         guard let friend = friend(peer), friend.canSend else { return "Check verification before sending again." }
         return "The chat timer changed to \(friend.policy.duration.label). Review it before sending again."
+    }
+
+    func authorName(of item: ChatItem) -> String {
+        if item.outgoing || item.author == inbox.card?.id { return "You" }
+        if case .group(let id) = item.conversation, let peer = item.author {
+            return details(for: id)?.name(peer) ?? "Member"
+        }
+        return friend(item.peer)?.name ?? "Your friend"
+    }
+
+    /// The names of those who opened a snap in a group, the first one first.
+    func openers(of item: ChatItem) -> String? {
+        guard item.isSnap, case .group(let id) = item.conversation, !item.readers.isEmpty else { return nil }
+        let details = details(for: id)
+        return item.readers.map { details?.name($0.id) ?? "Member" }.formatted(.list(type: .and))
+    }
+
+    /// Who opened a snap, for whoever holds it.
+    func openNote(for item: ChatItem) -> String? {
+        guard item.isSnap else { return nil }
+        if item.group != nil {
+            if let names = openers(of: item) { return "Opened by \(names)" }
+            return item.stage == .sent || item.stage == .delivered ? "Nobody has opened this yet" : nil
+        }
+        guard item.outgoing, let at = item.readers.first?.at else { return nil }
+        return "Opened \(MessageTime.full(Date(timeIntervalSince1970: Double(at) / 1000), now: wall()))"
     }
 
     func canReveal(_ item: ChatItem) -> Bool {
@@ -1195,6 +1276,7 @@ final class Session {
         guard let thread = activeThread else { return false }
         do {
             guard try await viewer.markSeen(id, in: thread) else { return false }
+            syncSoon() // Its author is waiting to hear.
             await refresh()
             return isViewing(thread)
         } catch {
@@ -1225,12 +1307,23 @@ final class Session {
             saved = true
         } catch {}
         // Even after a failure, for the earlier change whose wait this one ended.
-        syncReactionsSoon()
+        syncSoon()
         await refresh()
         if !saved, isViewing(thread) { alert = "Couldn’t change your reaction. Please try again." }
     }
 
-    private func syncReactionsSoon() {
+    /// Nil takes the icon away. Everyone in the group sees the change.
+    func setGroupIcon(_ emoji: String?, for id: UUID) async {
+        do {
+            let now = Int64(wall().timeIntervalSince1970 * 1000)
+            try await pairing.vault.transaction { try $0.setGroupIcon(emoji, for: id, now: now) }
+            await refresh()
+            syncSoon()
+        } catch { alert = "Couldn’t change the icon. Try again." }
+    }
+
+    /// A reaction or a receipt is waiting. Several in a row go together.
+    private func syncSoon() {
         reactionSync?.cancel()
         guard active else { return }
         reactionSync = Task {
@@ -1414,6 +1507,7 @@ final class Session {
                 else if !owner.access.isValid { clearLibrary() }
             }
             inbox = next
+            dropLostReply()
             if reply != nil {
                 if videoReview != nil, grant == nil || captureAccess !== grant { path.removeLast() }
                 else { captureAccess = grant }

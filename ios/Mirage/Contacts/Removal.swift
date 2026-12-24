@@ -65,6 +65,8 @@ extension LocalState {
         statuses = statuses.filter { $0.value.recipient != peer }
         pendingEvents = pendingEvents?.filter { $0.value.peer != peer || $0.value.thread != thread }
         heldEvents = heldEvents?.filter { $0.value.event.sender != peer || $0.value.event.thread != thread }
+        pendingMarks = pendingMarks?.filter { $0.value.peer != peer || $0.value.thread != thread }
+        heldMarks?.removeAll { $0.peer == peer && $0.thread == thread }
         sentRecords = sentRecords?.filter { $0.value.thread != thread }
         clearFriendControls(for: peer)
 

@@ -2,10 +2,11 @@ import SwiftUI
 
 private struct FriendField: View {
     let title: String
+    var prompt: String?
     @Binding var text: String
 
     var body: some View {
-        TextField(title, text: $text, prompt: Text(title).foregroundStyle(Color.muted))
+        TextField(title, text: $text, prompt: Text(prompt ?? title).foregroundStyle(Color.muted))
             .autocorrectionDisabled()
             .padding(.horizontal, 14).padding(.vertical, 12)
             .frame(minHeight: 54)
@@ -93,14 +94,25 @@ struct FriendLinkView: View {
 
     private var makeLink: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Label("Private link", systemImage: "link").font(.title2.bold()).foregroundStyle(Color.glow)
-            Text("Share privately with one friend. They have 24 hours to request a connection. You approve in Chats.")
+            Label("Invite a friend", systemImage: "link").font(.title2.bold()).foregroundStyle(Color.glow)
+            Text("Send a link to one friend. They have 24 hours to use it. Then you approve them in Chats.")
                 .foregroundStyle(Color.muted)
-            FriendField(title: "Label for you (optional)", text: $label)
-                .onChange(of: label) { label = String(label.prefix(45)) }
-            Button("Share a link", systemImage: "square.and.arrow.up", action: issue)
-                .buttonStyle(PrimaryAction())
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Your friend’s name").font(.headline).accessibilityHidden(true)
+                FriendField(title: "Your friend’s name", prompt: "Optional", text: $label)
+                    .textInputAutocapitalization(.words)
+                    .onChange(of: label) { label = String(label.prefix(45)) }
+                Text("They’ll see it and can change it. You’ll see which link is whose.")
+                    .font(.subheadline).foregroundStyle(Color.muted)
+            }
+            Button("Share link", systemImage: "square.and.arrow.up", action: issue)
+                .buttonStyle(PrimaryAction()).disabled(!validLabel)
         }
+    }
+
+    private var validLabel: Bool {
+        let name = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        return name.isEmpty || FriendLink.canCarry(name)
     }
 
     private func option(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
@@ -119,11 +131,11 @@ struct FriendLinkView: View {
     private func issue() {
         guard session.active, !busy, share == nil else { return }
         busy = true
-        let privateLabel = label
+        let name = label
         Task {
             defer { busy = false }
             do {
-                let url = try await session.pairing.issueLink(now: session.friendTime, label: privateLabel)
+                let url = try await session.pairing.issueLink(now: session.friendTime, label: name)
                 await session.refresh()
                 guard session.active, session.path.last == .add else { return }
                 label = ""
@@ -149,7 +161,7 @@ struct FriendLinkView: View {
 }
 
 extension FriendInvite {
-    var title: String { label ?? "Link · \(id.uuidString.prefix(6))" }
+    var title: String { label.map { "Link for \($0)" } ?? "Link · \(id.uuidString.prefix(6))" }
 }
 
 struct InviteDetails: View {
@@ -172,7 +184,7 @@ struct FriendLinkReview: View {
         // Only the edited name carries over. A replacement gets a new
         // submission state and cannot use an old button's action.
         FriendLinkForm(reviewID: session.friendReviewID, name: Binding(
-            get: { editedName ?? session.inbox.requests.suggestedName },
+            get: { editedName ?? session.inbox.requests.startingName(for: session.pendingFriendLink) },
             set: { editedName = $0 }
         ))
         .id(session.friendReviewID)
@@ -191,9 +203,7 @@ private struct FriendLinkForm: View {
     @State private var unavailable = false
 
     private var validName: Bool {
-        let value = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        return (1...45).contains(value.count) && value.utf8.count <= 4096 &&
-            value.rangeOfCharacter(from: .newlines.union(.controlCharacters)) == nil
+        FriendLink.isValidName(name.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
     var body: some View {
@@ -259,6 +269,9 @@ private struct FriendLinkForm: View {
             .foregroundStyle(Color.muted)
         FriendField(title: "Your first name", text: $name)
             .textInputAutocapitalization(.words)
+        if name == link.name, session.inbox.requests.suggestedName.isEmpty {
+            Text("Your friend filled this in. You can change it.").font(.subheadline)
+        }
         Text("Use up to 45 characters. This iPhone remembers your name for future requests.")
             .font(.subheadline).foregroundStyle(Color.muted)
         if interrupted {

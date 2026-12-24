@@ -5,6 +5,7 @@ import Foundation
 // has already been verified again by the time the next refresh arrives.
 struct GroupDestination: Identifiable, Sendable {
     let title: String
+    let emoji: String?
     let details: GroupDetails
     let access: ViewingAccess
     let timerAudience: GroupAudience?
@@ -21,6 +22,7 @@ struct GroupDestination: Identifiable, Sendable {
         guard let group = state.groups[id], let details = GroupDetails(id, state: state) else { return nil }
         self.details = details
         title = group.title
+        emoji = group.emoji
         access = vault.viewingAccess(for: .group(id))
         authorized = (try? state.audience(for: id)) == details.roster
         changingTimer = group.proposedPolicy != nil

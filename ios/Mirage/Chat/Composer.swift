@@ -33,20 +33,19 @@ struct Composer: View {
     var body: some View {
         @Bindable var controls = controls
         VStack(spacing: 6) {
-            if let group {
-                if let change {
-                    Label(change, systemImage: "exclamationmark.circle").foregroundStyle(.orange)
-                        .font(.footnote.bold())
-                    Text("Check recipients and the timer before sending.").font(.footnote).foregroundStyle(Color.muted)
+            if let change {
+                Button { controls.recipients = true } label: {
+                    VStack(spacing: 2) {
+                        Label("\(change). Tap to review.", systemImage: "exclamationmark.circle")
+                            .font(.footnote.bold()).foregroundStyle(.orange)
+                        Text("Check who’s in the group and the timer before sending.")
+                            .font(.footnote).foregroundStyle(Color.muted)
+                    }
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: .infinity, minHeight: 44).contentShape(Rectangle())
                 }
-                ViewThatFits(in: .horizontal) {
-                    HStack { options(group, inline: true) }
-                    VStack(spacing: 0) { options(group, inline: false) }
-                }
-                .sheet(isPresented: $controls.recipients) {
-                    GroupRecipients(reviewed: session.messageReview(for: group.id) ?? group,
-                                    approve: session.approveMessage)
-                }
+                .buttonStyle(.plain)
+                .disabled(group?.details.active != true)
             }
             if text.utf8.count > 4_096 {
                 Text("Message too long. Shorten it to send.")
@@ -54,6 +53,17 @@ struct Composer: View {
             }
             let photos = session.libraryItems(for: thread)
             if !photos.isEmpty { LibraryTrayView(tray: library, items: photos) }
+            if let original = session.reply(in: thread) {
+                HStack(spacing: 4) {
+                    Quote(original: original, name: session.authorName(of: original))
+                        .accessibilityLabel("Replying to \(session.authorName(of: original))")
+                    Button("Cancel reply", systemImage: "xmark.circle.fill") { session.setReply(nil, in: thread) }
+                        .labelStyle(.iconOnly).font(.title3).foregroundStyle(Color.muted)
+                        .frame(width: 44, height: 44)
+                        .disabled(sending || library.sending)
+                }
+                .transition(.opacity)
+            }
             HStack(alignment: .bottom, spacing: 8) {
                 source("Camera", icon: "camera.fill") { session.capture(for: thread) }
                     .disabled(sending || library.sending || !ready)
@@ -84,6 +94,11 @@ struct Composer: View {
             }
         }
         .padding(.horizontal, 16).padding(.vertical, 8)
+        .sheet(isPresented: $controls.recipients) {
+            if let group {
+                GroupRecipients(reviewed: session.messageReview(for: group.id) ?? group, approve: session.approveMessage)
+            }
+        }
     }
 
     private func source(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
@@ -94,20 +109,6 @@ struct Composer: View {
                 .background(Color.lagoon, in: Circle())
         }
         .accessibilityLabel(title)
-    }
-
-    @ViewBuilder private func options(_ group: GroupDestination, inline: Bool) -> some View {
-        RecipientCount(target: group) { controls.recipients = true }
-            .disabled(!group.details.active)
-        if inline { Spacer(minLength: 4) }
-        Button {
-            controls.timer = true
-        } label: {
-            Label(group.timerLabel, systemImage: "timer")
-                .font(.subheadline.weight(.semibold)).frame(minHeight: 44)
-        }
-        .accessibilityLabel("Chat timer").accessibilityValue(group.timerLabel)
-        .disabled(group.timerAudience == nil)
     }
 
     private func send() {
@@ -123,7 +124,9 @@ struct Composer: View {
             case .direct(let peer):
                 await session.sendMessage(to: peer, expectedPolicy: policy)
             case .group:
-                if let group { await session.sendGroup(.text(text), expected: group.roster) }
+                if let group {
+                    await session.sendGroup(.text(text, reply: session.reply(in: thread)?.reference), expected: group.roster)
+                }
             }
         }
     }

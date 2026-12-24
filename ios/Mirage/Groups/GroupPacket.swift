@@ -2,7 +2,7 @@ import Foundation
 import SignalKit
 
 enum GroupContent: Sendable {
-    case text(String)
+    case text(String, reply: ItemReference? = nil)
     case photo(SealedPhoto, seconds: Int?, retention: Retention)
     case timer(ChatDuration)
 
@@ -26,6 +26,10 @@ struct GroupPacket: Codable, Sendable {
     let issuedAt: Int64
     let expiresAt: Int64
     let payload: Payload
+    /// What a text answers. Earlier builds leave it out and ignore it.
+    var reply: ItemReference?
+    /// The group's icon as the sender knows it, for anyone who missed a change.
+    var icon: GroupEmoji?
 
     func validate(expected: GroupMessageContext, receipt: GroupReceipt, envelope: Envelope,
                   now: Int64) throws -> (ChatItem.Content, ChatPolicy?, Snap?) {
@@ -101,6 +105,9 @@ extension LocalState {
             recordGroup(content, context: context, id: localID, issuedAt: decoded.issuedAt, policy: policy, photo: photo,
                         verifiedSender: contact)
             if let token = photo?.openToken { rememberOpenToken(token, for: localID, from: peer) }
+            if case .text = content { history[localID]?.reply = decoded.reply }
+            noteDelivered(localID, now: now)
+            adopt(decoded.icon, for: receipt.groupID, from: peer, now: now)
         }
         records = try engine.records()
         receipts[message] = max(receipts[message] ?? 0, receipt.expiresAt)

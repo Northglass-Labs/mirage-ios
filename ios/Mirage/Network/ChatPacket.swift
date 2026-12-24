@@ -18,6 +18,8 @@ struct ChatPacket: Codable, Sendable {
     let issuedAt: Int64
     let expiresAt: Int64
     let payload: Payload
+    /// What a text answers. Earlier builds leave it out and ignore it.
+    var reply: ItemReference?
 
     static func isValidText(_ body: String) -> Bool {
         body.utf8.count <= 4_096 && !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -73,14 +75,15 @@ struct ChatPacket: Codable, Sendable {
 
 extension LocalState {
     @discardableResult
-    mutating func queueChat(_ payload: ChatPacket.Payload, to peer: UUID, using engine: SignalEngine) throws -> UUID {
+    mutating func queueChat(_ payload: ChatPacket.Payload, to peer: UUID, reply: ItemReference? = nil,
+                            using engine: SignalEngine) throws -> UUID {
         let me = try enrolled().card
         guard let contact = contacts[peer], contact.canConfirm || contact.canSend else {
             throw Pairing.Failure.notReady
         }
         let id = UUID(), now = Int64(Date().timeIntervalSince1970 * 1000)
         let chat = ChatPacket(version: 1, deliveryID: id, senderID: me.id, recipientID: peer,
-                              issuedAt: now, expiresAt: now + Snap.lifetimeMilliseconds, payload: payload)
+                              issuedAt: now, expiresAt: now + Snap.lifetimeMilliseconds, payload: payload, reply: reply)
         let event = try chat.event(from: me, to: contact.card, delivery: id, relayExpiry: chat.expiresAt, now: now)
         guard event == nil ? contact.canConfirm : contact.canSend else { throw Pairing.Failure.notReady }
         let packet = try engine.seal(JSONEncoder().encode(chat), to: peer)
@@ -88,7 +91,8 @@ extension LocalState {
         contacts[peer]?.outbox.append(Outgoing(deliveryID: id, expiresAt: chat.expiresAt, packet: packet,
                                                attachmentID: nil, isConfirmation: event == nil))
         if let event {
-            record(event.content, id: id, peer: peer, issuedAt: now, outgoing: true, policy: event.policy, message: id)
+            record(event.content, id: id, peer: peer, issuedAt: now, outgoing: true, policy: event.policy, message: id,
+                   reply: reply)
             statuses[id] = SendRecord(recipient: peer, issuedAt: now, status: .queued)
         }
         return id
@@ -139,8 +143,10 @@ extension LocalState {
         if let event {
             // Discard this engine's speculative session until a confirmation unlocks the packet.
             guard !confirmationsOnly, contact.canSend else { return false }
-            record(event.content, id: UUID(), peer: peer, issuedAt: chat.issuedAt,
-                   outgoing: false, policy: event.policy, message: chat.deliveryID)
+            let id = UUID()
+            record(event.content, id: id, peer: peer, issuedAt: chat.issuedAt,
+                   outgoing: false, policy: event.policy, message: chat.deliveryID, reply: chat.reply)
+            noteDelivered(id, now: now)
         } else {
             contacts[peer]?.remoteVerified = true
         }

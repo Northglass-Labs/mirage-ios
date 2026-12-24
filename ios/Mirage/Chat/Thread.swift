@@ -26,9 +26,12 @@ struct ChatActivity: Sendable {
     let snaps: Int
     let kind: Kind
     let opened: String?
+    /// For a text you sent.
+    let stage: ChatItem.Stage?
 
     // Keep the media type in the spoken label even when the icon supplies it visually.
     var label: String {
+        if kind == .messageSent, stage == .read || stage == .delivered { return "Message \(compactLabel.lowercased())" }
         guard let opened else { return kind.rawValue }
         switch kind {
         case .photoSent: return "Photo \(opened.lowercased())"
@@ -40,7 +43,7 @@ struct ChatActivity: Sendable {
     var compactLabel: String {
         switch kind {
         case .photoSent, .videoSent: opened ?? "Sent"
-        case .messageSent: "Sent"
+        case .messageSent: stage == .read ? "Read" : stage == .delivered ? "Delivered" : "Sent"
         case .messageReceived, .photoReceived, .videoReceived: "Received"
         default: label
         }
@@ -61,6 +64,7 @@ struct ChatActivity: Sendable {
         unread = items.count(where: \.isUnread)
         snaps = items.count(where: \.isUnopenedSnap)
         opened = latest.openedLabel
+        stage = latest.stage
         kind = switch (latest.content, latest.status) {
         case (_, .queued): .queued
         case (_, .partial): .partial

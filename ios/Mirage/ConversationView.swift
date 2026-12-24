@@ -33,8 +33,16 @@ final class ThreadControls {
     var picking: UUID?
     /// The item whose reactions are listed.
     var reactors: UUID?
+    /// Your own item whose receipts are listed.
+    var details: UUID?
+    /// The original of a quote, to scroll to.
+    var jump: UUID?
+    var highlighted: UUID?
+    /// Counts replies begun, each of which opens the keyboard.
+    var replies = 0
     var covered: Bool {
         timer || recipients || deletion != nil || menu != nil || picking != nil || reactors != nil
+            || details != nil
     }
 
     /// Only the user's own scrolling changes whether to follow.
@@ -174,11 +182,12 @@ private struct ThreadView: View {
             if let id = controls.picking, !ids.contains(id) { controls.picking = nil }
             if let id = controls.reactors, !ids.contains(id) { controls.reactors = nil }
             if let id = controls.deletion, !ids.contains(id) { controls.deletion = nil }
+            if let id = controls.details, !ids.contains(id) { controls.details = nil }
         }
         .environment(controls)
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
-            // Leave space for the back control on either side of a centered title.
-            titleWidth = max(100, width - 148)
+            // Leave space for the timer on either side of a centered title.
+            titleWidth = max(100, width - 220)
         }
         .toolbar {
             ToolbarItem(placement: .principal) {
@@ -201,7 +210,8 @@ private struct ThreadView: View {
                         session.path.append(.groupDetails(summary.id))
                     } label: {
                         HStack(spacing: 6) {
-                            Image(systemName: "person.2.fill").font(.subheadline)
+                            if let emoji = summary.emoji { Text(verbatim: emoji).font(.headline) }
+                            else { Image(systemName: "person.2.fill").font(.subheadline) }
                             Text(summary.title).font(.headline).foregroundStyle(.white).lineLimit(1)
                             Image(systemName: "chevron.right").font(.footnote.bold())
                         }.frame(maxWidth: titleWidth, minHeight: 44)
@@ -211,21 +221,20 @@ private struct ThreadView: View {
                     .accessibilityHint("Show group details")
                 }
             }
-            if case .friend = target {
-                ToolbarItem(placement: .topBarTrailing) {
-                    let duration = policy.duration
-                    Button {
-                        typing = false
-                        controls.menu = nil
-                        controls.timer = true
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "timer")
-                            Text(duration.label).lineLimit(1).minimumScaleFactor(0.7)
-                        }.font(.subheadline.weight(.semibold)).frame(minHeight: 44)
-                    }
-                    .accessibilityLabel("Chat timer").accessibilityValue(duration.label)
+            ToolbarItem(placement: .topBarTrailing) {
+                let label = destination?.timerLabel ?? policy.duration.label
+                Button {
+                    typing = false
+                    controls.menu = nil
+                    controls.timer = true
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "timer")
+                        Text(label).lineLimit(1).minimumScaleFactor(0.7)
+                    }.font(.subheadline.weight(.semibold)).frame(minHeight: 44)
                 }
+                .accessibilityLabel("Chat timer").accessibilityValue(label)
+                .disabled(destination.map { $0.timerAudience == nil } ?? false)
             }
         }
         .sheet(isPresented: $controls.timer) {
@@ -242,9 +251,18 @@ private struct ThreadView: View {
         .sheet(isPresented: Binding(get: { controls.reactors != nil }, set: { if !$0 { controls.reactors = nil } })) {
             if let item = items.first(where: { $0.id == controls.reactors }) { ReactorList(item: item) }
         }
+        .sheet(isPresented: Binding(get: { controls.details != nil }, set: { if !$0 { controls.details = nil } })) {
+            if let item = items.first(where: { $0.id == controls.details }) { MessageDetails(item: item) }
+        }
+        .onChange(of: controls.replies) { typing = true }
         .onChange(of: controls.covered || session.viewer.isOpening || session.viewer.isPresenting) {
             typing = false
         }
+    }
+
+    private var destination: GroupDestination? {
+        guard case .group(let summary, _) = target else { return nil }
+        return session.destination(for: summary.id)
     }
 
     private func react(_ emoji: String?, to item: ChatItem) {
@@ -263,6 +281,7 @@ private struct ThreadView: View {
         } close: {
             controls.menu = nil
         } actions: {
+            if let note = session.openNote(for: item) { MenuNote(text: note, icon: "checkmark.circle.fill") }
             // The bar can't show a choice that came from the full panel.
             if support == .ready, let mine, !Emoji.defaults.contains(mine) {
                 MenuAction(title: "Remove reaction", icon: "minus.circle") {
@@ -357,6 +376,15 @@ private struct ThreadView: View {
             .onScrollGeometryChange(for: CGFloat.self) { $0.containerSize.height } action: { _, _ in
                 if controls.follow() { proxy.scrollTo("latest", anchor: .bottom) }
             }
+            .task(id: controls.jump) {
+                guard let id = controls.jump else { return }
+                withAnimation(.easeInOut(duration: 0.25)) { proxy.scrollTo(id, anchor: .center) }
+                controls.highlighted = id
+                try? await Task.sleep(for: .seconds(1.1))
+                guard !Task.isCancelled else { return }
+                controls.highlighted = nil
+                controls.jump = nil
+            }
             .onChange(of: controls.menu == nil) { _, closed in
                 if closed, controls.catchUp() { proxy.scrollTo("latest", anchor: .bottom) }
             }
@@ -420,9 +448,9 @@ private struct ChatTimer: View {
                             .font(.headline).foregroundStyle(.white)
                         Text("On your phone, the countdown starts when you send. For each recipient, it starts when they first see the message or photo, or open a timed photo or video.")
                         Text("No deletion keeps each copy until it’s removed on that phone. View-once and replay snaps keep their own rules.")
-                        Label("Open receipts", systemImage: "eye")
+                        Label("Receipts", systemImage: "checkmark.circle")
                             .font(.headline).foregroundStyle(.white)
-                        Text("When a photo or video appears, Mirage sends an encrypted receipt to its sender. This includes photos shown in chat. Text messages don’t send receipts.")
+                        Text("Senders see when their messages, photos and videos reach you and when you see them. For a view-once or replay snap in a group, everyone can see who opened it. Receipts are encrypted.")
                     }
                     .font(.subheadline).foregroundStyle(Color.muted).lineSpacing(2)
                 }

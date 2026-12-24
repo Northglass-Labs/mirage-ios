@@ -9,6 +9,9 @@ struct ChatEvent: Codable, Sendable {
         case saved(notice: UUID, ItemReference, SavedKind)
         // Every notice since the last answer. Missing only in one stored before they were sent together.
         case savedConfirmed(notices: [UUID]?)
+        // Never stored in an event. Builds 7 and 8 take it from the relay and ignore it.
+        // In a group, a change of its icon goes along.
+        case marks([ItemMark], icon: GroupEmoji? = nil)
     }
 
     private static let prefix = Data("mirage-chat-event-v1\0".utf8)
@@ -140,6 +143,7 @@ extension LocalState {
             // An item can be saved before its author's version is known. The notice waits for that.
             return reaches(pending) && pending.delivered != true && (pending.renewUntil ?? 0) > now
                 && build7Peers?.contains(pending.peer) == true && pending.save.map({ $0.until <= now }) != false
+        case .marks: return false
         case .savedConfirmed:
             // A packet that may have been sent already is only sent again. It isn't another answer.
             return reaches(pending) && pending.expiresAt > now && build7Peers?.contains(pending.peer) == true
@@ -159,6 +163,7 @@ extension LocalState {
                 else if pending.expiresAt <= now { pendingEvents?[key]?.renew(now: now) }
             case .savedConfirmed(let notices):
                 if notices == nil || !reaches(pending) || pending.expiresAt <= now { pendingEvents?[key] = nil }
+            case .marks: pendingEvents?[key] = nil
             }
         }
         heldEvents = heldEvents?.filter { isCurrent($0.value, now: now) }
@@ -181,7 +186,7 @@ extension LocalState {
             packet = frozen
         } else {
             switch pending.kind {
-            case .reaction: break
+            case .reaction, .marks: break
             case .saved, .savedConfirmed:
                 // It may have waited for most of its day.
                 pending.renew(now: now)
@@ -224,9 +229,11 @@ extension LocalState {
             guard try ChatPacket.checkWindow(issuedAt: event.issuedAt, expiresAt: event.expiresAt,
                                              relayExpiry: expiry, now: now) else { return true }
         } catch {
-            // A save notice comes again in a new delivery. A reaction has only this one.
-            guard case .reaction = event.kind else { return true }
-            throw error
+            // A save notice comes again in a new delivery. The others have only this one.
+            switch event.kind {
+            case .reaction, .marks: throw error
+            case .saved, .savedConfirmed: return true
+            }
         }
         guard let contact = contacts[peer] else { return true }
         let key: String
@@ -239,6 +246,10 @@ extension LocalState {
             key = "saved/\(peer.relayID)/\(notice.relayID)"
         case let .savedConfirmed(notices):
             for notice in notices ?? [] { confirmNotice(notice, by: peer, in: event.thread) }
+            return true
+        case .marks(let marks, let icon):
+            if case .group(let id) = event.thread { adopt(icon, for: id, from: peer, now: now) }
+            acceptMarks(marks, from: peer, in: event.thread, until: expiry, now: now, ready: ready)
             return true
         }
         let held = HeldEvent(event: event, generation: contact.suspensionGeneration)
@@ -284,7 +295,7 @@ extension LocalState {
         case .reaction(let item, let choice): (reference, reaction) = (item, choice)
         case .saved(let notice, let item, let kind):
             return acceptSave(of: item, kind, notice: notice, event: event, now: now) || arriving?.contains(peer) == false
-        case .savedConfirmed: return true
+        case .savedConfirmed, .marks: return true
         }
         guard let item = item(reference, in: event.thread) else {
             let expected = arriving?.contains(reference.author) ?? true
@@ -301,9 +312,9 @@ extension LocalState {
 }
 
 extension Exchange {
-    func syncEvents(account: Account, clock: SyncTime, ready: Set<UUID>) async throws {
+    func syncEvents(account: Account, clock: SyncTime, ready: Set<UUID>, except stuck: Set<UUID> = []) async throws {
         let keys = try await vault.inspect { state, _ in
-            state.pendingEvents?.sorted { $0.value.expiresAt < $1.value.expiresAt }.map(\.key) ?? []
+            state.pendingEvents?.filter { !stuck.contains($0.value.peer) }.sorted { $0.value.expiresAt < $1.value.expiresAt }.map(\.key) ?? []
         }
         let client = relay.authenticated(account)
         var failure: Error?

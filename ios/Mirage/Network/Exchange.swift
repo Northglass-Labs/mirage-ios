@@ -57,8 +57,9 @@ actor Exchange {
         self.relay = relay
     }
 
-    func sendText(_ body: String, to peer: UUID, expectedPolicy: ChatPolicy) async throws -> UUID {
-        try await sendChat(to: peer) { policy, _ in
+    func sendText(_ body: String, to peer: UUID, reply: ItemReference? = nil,
+                  expectedPolicy: ChatPolicy) async throws -> UUID {
+        try await sendChat(to: peer, reply: reply) { policy, _ in
             guard policy == expectedPolicy else { throw Failure.policyChanged }
             return .text(body: body, policy: policy)
         }
@@ -71,13 +72,13 @@ actor Exchange {
         }
     }
 
-    private func sendChat(to peer: UUID,
+    private func sendChat(to peer: UUID, reply: ItemReference? = nil,
                           payload: @Sendable (ChatPolicy, UUID) throws -> ChatPacket.Payload) async throws -> UUID {
         try await vault.transaction { state in
             let me = try state.enrolled().card
             guard let contact = state.contacts[peer], contact.canSend else { throw Pairing.Failure.notReady }
             let engine = SignalEngine(id: me.id, records: state.records, pins: [peer: contact.card.identityKey])
-            return try state.queueChat(payload(contact.policy, me.id), to: peer, using: engine)
+            return try state.queueChat(payload(contact.policy, me.id), to: peer, reply: reply, using: engine)
         }
     }
 
@@ -135,6 +136,7 @@ actor Exchange {
             state.pruneFriendLinks(now: clock.milliseconds)
             state.pruneOpens(now: clock.milliseconds)
             state.pruneEvents(now: clock.milliseconds)
+            state.pruneMarks(now: clock.milliseconds)
             state.receipts = state.receipts.filter { $0.value > clock.milliseconds }
             _ = state.sweepVideoTransfers(at: clock.milliseconds)
             return (try state.enrolled(), state.contacts.flatMap { peer, contact in
@@ -144,10 +146,16 @@ actor Exchange {
         }
         let client = relay.authenticated(account)
         var failure: Error?
+        // People who still wait for something from an earlier attempt. What this phone sends by itself
+        // waits as well.
+        var stuck = Set<UUID>()
         for (peer, item, waiting) in queue where !waiting {
             try Task.checkCancellation()
-            do { try await upload(item, to: peer, client: client, clock: clock) }
-            catch { failure = failure ?? error }
+            do { try await upload(item, to: peer, overtaking: stuck.contains(peer), client: client, clock: clock) }
+            catch {
+                stuck.insert(peer)
+                failure = failure ?? error
+            }
         }
         do { try await Pairing(vault: vault, relay: relay).replenish() }
         catch { failure = failure ?? error }
@@ -183,8 +191,8 @@ actor Exchange {
         // Senders whose deliveries couldn't all be taken. One may be the item of a held reaction.
         var arriving = Set<UUID>()
         var listed = false, unreadable = false
-        // 100 outstanding reservations, 25 entries per page.
-        for _ in 0..<4 {
+        // Up to 150 waiting deliveries, 25 entries per page.
+        for _ in 0..<6 {
             let page: Page
             do { page = try await client.post(.list, cursor.map { ["cursor": $0] } ?? [:], as: Page.self) }
             catch { failure = failure ?? error; break }
@@ -242,28 +250,34 @@ actor Exchange {
             }
         }
         try Task.checkCancellation()
-        if try await vault.inspect({ state, _ in state.heldEvents?.isEmpty == false || state.holdsOpens }) {
+        if try await vault.inspect({ state, _ in
+            state.heldEvents?.isEmpty == false || state.heldMarks?.isEmpty == false || state.holdsOpens
+        }) {
             let (ready, unread) = (refreshed, listed ? arriving : nil)
             do {
                 try await vault.transaction { state in
                     try state.requireCurrentAccount(account)
                     state.settleEvents(now: clock.milliseconds, ready: ready, arriving: unread)
                     state.settleOpens(now: clock.milliseconds, ready: ready)
+                    state.settleMarks(now: clock.milliseconds, ready: ready, arriving: unread)
                 }
             } catch { failure = failure ?? error }
         }
         do { try await syncFriendControls(account: account, clock: clock) }
         catch { failure = failure ?? error }
-        do { try await syncOpens(account: account, clock: clock, ready: refreshed) }
+        do { try await syncOpens(account: account, clock: clock, ready: refreshed, except: stuck) }
         catch { failure = failure ?? error }
-        do { try await syncEvents(account: account, clock: clock, ready: refreshed) }
+        do { try await syncEvents(account: account, clock: clock, ready: refreshed, except: stuck) }
         catch { failure = failure ?? error }
         // The issuer may have just one free inbox slot. Its confirmation
         // must reach the relay before any chat that depends on it.
         for (peer, item, waiting) in queue where waiting {
             try Task.checkCancellation()
-            do { try await upload(item, to: peer, client: client, clock: clock) }
-            catch { failure = failure ?? error }
+            do { try await upload(item, to: peer, overtaking: stuck.contains(peer), client: client, clock: clock) }
+            catch {
+                stuck.insert(peer)
+                failure = failure ?? error
+            }
         }
         for entry in try await friendCandidates(candidates, account: account, clock: clock) {
             try Task.checkCancellation()
@@ -275,11 +289,21 @@ actor Exchange {
         // A relay without the optional video routes must still carry chat.
         try Task.checkCancellation()
         try? await syncCapabilities(account: account)
+        // Receipts go last, once it's known who can read them.
+        try Task.checkCancellation()
+        stuck = try await syncMarks(account: account, clock: clock, ready: refreshed, except: stuck)
         let transfer = VideoTransfer(vault: vault, relay: relay, ready: refreshed)
-        return SyncResult(failure: failure, moreVideo: try await transfer.step(clock: clock))
+        let more = try await transfer.step(clock: clock)
+        // A video may have just arrived.
+        try await syncMarks(account: account, clock: clock, ready: refreshed, except: stuck)
+        return SyncResult(failure: failure, moreVideo: more)
     }
 
-    private func upload(_ item: Outgoing, to peer: UUID, client: Relay, clock: SyncTime) async throws {
+    private func upload(_ item: Outgoing, to peer: UUID, overtaking: Bool, client: Relay, clock: SyncTime) async throws {
+        if overtaking {
+            let passed = try await vault.inspect { state, _ in state.contacts[peer]?.overtaken ?? 0 }
+            guard passed < Contact.overtakingLimit else { return }
+        }
         guard let request = try await vault.prepare(item, peer: peer, clock: clock) else { return }
         let status: SendStatus
         do {
@@ -291,6 +315,7 @@ actor Exchange {
         try await vault.transaction { state in
             guard state.contacts[peer]?.outbox.contains(item) == true else { return }
             state.finish(item, peer: peer, status: status)
+            state.contacts[peer]?.countSent(overtaking: overtaking)
         }
     }
 
@@ -428,6 +453,7 @@ actor Exchange {
                     let message = Receipt.message(sender: peer, id: snap.messageID)
                     if state.receipts[message] == nil {
                         state.recordPhoto(StoredPhoto(snap: snap, assetID: asset), outgoing: false)
+                        state.noteDelivered(asset, now: now)
                         state.receipts[message] = snap.expiresAt
                     }
                     state.records = try engine.records()

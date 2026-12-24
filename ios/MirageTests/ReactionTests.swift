@@ -20,6 +20,20 @@ actor ReactionRelay {
     private var faults = Set<String>()
     private var refused = Set<String>()
     private var onSend: (@Sendable () async throws -> Void)?
+    private var vaults: [String: Vault] = [:]
+
+    /// Leave receipts out of the counts, and spare them the faults meant for something else.
+    /// A real relay can't tell them apart, so this asks the phone that sends one.
+    func ignoreReceipts(of phones: [GroupPhone]) {
+        for phone in phones { vaults[phone.id.relayID] = phone.vault }
+    }
+
+    private func isReceipt(_ request: URLRequest, _ id: String?) async throws -> Bool {
+        guard let vault = vaults[request.value(forHTTPHeaderField: "X-Mirage-Device") ?? ""] else { return false }
+        return try await vault.inspect { state, _ in
+            state.pendingMarks?.values.contains { $0.sending?.id.relayID == id } == true
+        }
+    }
 
     /// The next send to this person finds their inbox or this sender's quota full.
     func refuse(_ peer: UUID) { refused.insert(peer.relayID) }
@@ -43,6 +57,8 @@ actor ReactionRelay {
         case "video-capability":
             let ids = try XCTUnwrap(body["ids"] as? [String])
             return (200, try JSONSerialization.data(withJSONObject: ["supported": ids.filter { !older.contains($0) }]))
+        case "send" where try await isReceipt(request, id):
+            arrivals.append(try XCTUnwrap(id))
         case "send":
             sends.append(try JSONDecoder().decode(Envelope.self, from: bytes))
             let action = onSend
@@ -146,6 +162,7 @@ final class ReactionTests: XCTestCase {
 
     private func phones() async throws -> [GroupPhone] {
         let (a, b, c, d) = try await mail.groups.phones(namespaces)
+        await mail.ignoreReceipts(of: [a, b, c, d])
         return try [a, b, c, d].map { phone in
             GroupPhone(namespace: phone.namespace, card: phone.card, vault: phone.vault,
                        relay: try Relay(base: phone.relay.base) { [mail] in try await mail.respond($0) })
@@ -157,7 +174,7 @@ final class ReactionTests: XCTestCase {
         let all = try await phones()
         let (a, b) = (all[0], all[1])
         let message = try await a.exchange.sendText("Hello", to: b.id, expectedPolicy: .initial)
-        for phone in [a, b] { try await phone.sync() }
+        for phone in [a, b, a] { try await phone.sync() }
         return (a, b, ItemReference(author: a.id, message: message))
     }
 
@@ -1469,7 +1486,7 @@ final class ReactionTests: XCTestCase {
         let (a, b, c) = (all[0], all[1], all[2])
         let message = try await a.exchange.sendText("For B", to: b.id, expectedPolicy: .initial)
         _ = try await a.exchange.sendText("For C", to: c.id, expectedPolicy: .initial)
-        for phone in [a, b, c] { try await phone.sync() }
+        for phone in [a, b, c, a] { try await phone.sync() }
         let before = try await a.state().history
         try await deliver(.reaction(ItemReference(author: a.id, message: message), Reaction(emoji: "👍", revision: 1)),
                           from: c, to: a)

@@ -3,6 +3,7 @@ import SwiftUI
 struct GroupPicker: View {
     @Environment(Session.self) private var session
     @State private var name = ""
+    @State private var icon: String?
     @State private var selection = Set<Card>()
     @State private var submitting = false
     @FocusState private var naming: Bool
@@ -36,7 +37,7 @@ struct GroupPicker: View {
             VStack(alignment: .leading, spacing: 22) {
                 if id == nil {
                     HStack(spacing: 12) {
-                        GroupIcon()
+                        GroupIconButton(emoji: icon) { icon = $0 }
                         TextField("Group name", text: $name, prompt: Text("Group name").foregroundStyle(Color.muted))
                             .font(.title3.bold()).focused($naming).submitLabel(.done)
                             .autocorrectionDisabled()
@@ -63,7 +64,7 @@ struct GroupPicker: View {
                     if !chosen.isEmpty || group != nil {
                         Text(people.formatted(.list(type: .and))).fixedSize(horizontal: false, vertical: true)
                     }
-                    Text(id == nil ? "Choose at least two friends. Everyone will see the group name."
+                    Text(id == nil ? "Choose at least two friends. Everyone will see the group’s name and icon."
                                     : "New members will only see future messages and photos.")
                         .font(.subheadline).foregroundStyle(Color.muted)
                 }
@@ -131,7 +132,7 @@ struct GroupPicker: View {
 
     private func submit() {
         guard ready else { return }
-        let label = title, selected = chosen.map(\.id), destination = session.path
+        let label = title, emoji = icon, selected = chosen.map(\.id), destination = session.path
         let roster = group?.roster
         submitting = true
         naming = false
@@ -148,7 +149,7 @@ struct GroupPicker: View {
                     try await session.groups.replace(roster, peers: existing + selected)
                     result = roster.id
                 } else {
-                    result = try await session.groups.create(title: label, peers: selected)
+                    result = try await session.groups.create(title: label, icon: emoji, peers: selected)
                 }
                 await session.refresh()
                 guard session.active, session.path == destination else { return }

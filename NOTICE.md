@@ -22,6 +22,8 @@ The [Mirage iOS repository](https://github.com/Northglass-Labs/mirage-ios) conta
 
 **23 December 2026 · 0.1.1 (8).** Adds notifications with an extension that names the friend or group on the phone, a live connection to the relay, a choice of camera lenses, removing a friend, first frames for saved videos and upload percentages. Signing, push and relay settings remain local.
 
+**23 December 2026 · 0.1.1 (9).** Adds encrypted receipts for texts, delivery marks, message details, replies, who opened a snap in a group, a confirmation after comparing safety numbers, an emoji as a group’s icon, a friend’s name in friend links, the system tab bar, and support for a former relay address in friend links.
+
 ## Emoji data
 
 The [emoji list](ios/Mirage/Chat/Emoji.json) is made from Unicode Emoji 17.0 and CLDR 48 data, copyright © 1991–2026 Unicode, Inc., under the [Unicode License v3](ios/Mirage/Settings.bundle/Unicode.plist). The license is also in iOS Settings under **Apps → Mirage → Unicode license**.

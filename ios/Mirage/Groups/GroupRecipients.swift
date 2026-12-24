@@ -1,25 +1,6 @@
 import SwiftUI
 
-struct RecipientCount: View {
-    let target: GroupDestination
-    let action: () -> Void
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 6) {
-                Image(systemName: "person.2.fill")
-                Text(target.count)
-                Image(systemName: "chevron.right").font(.caption.bold())
-            }
-            .font(.subheadline.weight(.semibold))
-            .frame(minHeight: 44)
-            .contentShape(Rectangle())
-        }
-        .accessibilityLabel(target.count)
-        .accessibilityHint("Show who will receive this")
-    }
-}
-
+/// Who gets what you send, and what changed since you started it.
 struct GroupRecipients: View {
     @Environment(Session.self) private var session
     @Environment(\.dismiss) private var dismiss

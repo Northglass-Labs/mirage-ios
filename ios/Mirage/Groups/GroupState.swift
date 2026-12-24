@@ -43,6 +43,7 @@ struct GroupState: Codable, Sendable {
     var pendingPolicy: PolicyStamp?
     var proposedPolicy: ChatPolicy?
     var previous: [PreviousRoster] = []
+    var icon: GroupEmoji?
 
     var stamp: PolicyStamp { pendingPolicy ?? PolicyStamp(roster.policy) }
 }
@@ -52,6 +53,8 @@ struct GroupIntroduction: Codable, Sendable {
     let recipient: UUID
     let title: String
     let roster: GroupAudience
+    /// Earlier builds leave it out and ignore it.
+    var icon: GroupEmoji?
 }
 
 struct PreviousRoster: Codable, Sendable {

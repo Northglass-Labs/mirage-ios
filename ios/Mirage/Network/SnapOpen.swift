@@ -9,6 +9,7 @@ struct OpenTarget: Codable, Equatable, Sendable {
     let period: UUID?
     // Their notice arrived before this phone could tell whether it counts.
     var opened: Bool?
+    var openedAt: Int64?
 }
 
 struct PendingOpen: Codable, Equatable, Sendable {
@@ -78,6 +79,7 @@ extension LocalState {
         if pendingOpens == nil { pendingOpens = [:] }
         pendingOpens?[id] = PendingOpen(deliveryID: UUID(), expiresAt: expiry)
         history[id]?.openNotified = true
+        tellGroup(opened: item, now: expiry - Snap.lifetimeMilliseconds)
     }
 
     mutating func pruneOpens(now: Int64) {
@@ -131,6 +133,8 @@ extension LocalState {
         guard let item = history.values.first(where: {
             $0.conversation == thread && $0.openTargets?[peer]?.token == notice.token
         }) else { return noteOpened(notice.token, by: peer, in: thread, now: now) }
+        // A notice lasts a day from the moment the photo or video appeared.
+        history[item.id]?.openTargets?[peer]?.openedAt = notice.expiresAt - Snap.lifetimeMilliseconds
         settleOpen(item.id, by: peer, now: now, ready: ready)
     }
 
@@ -151,6 +155,7 @@ extension LocalState {
         let status = openStatus(of: item, by: peer, now: now, ready: ready)
         if status == .sent {
             history[id]?.openedBy = (item.openedBy ?? []).union([peer])
+            if let at = item.openTargets?[peer]?.openedAt { keep(.seen, at: at, by: peer, on: item, now: now) }
             history[id]?.openTargets?[peer] = nil
         } else {
             history[id]?.openTargets?[peer]?.opened = status == .queued ? true : nil
@@ -172,9 +177,9 @@ extension LocalState {
 }
 
 extension Exchange {
-    func syncOpens(account: Account, clock: SyncTime, ready: Set<UUID>) async throws {
+    func syncOpens(account: Account, clock: SyncTime, ready: Set<UUID>, except stuck: Set<UUID> = []) async throws {
         let ids = try await vault.inspect { state, _ in
-            state.pendingOpens?.sorted { $0.value.expiresAt < $1.value.expiresAt }.map(\.key) ?? []
+            state.pendingOpens?.filter { state.history[$0.key]?.author.map(stuck.contains) != true }.sorted { $0.value.expiresAt < $1.value.expiresAt }.map(\.key) ?? []
         }
         let client = relay.authenticated(account)
         var failure: Error?

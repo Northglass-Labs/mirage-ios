@@ -160,6 +160,39 @@ final class FriendConsentTests: XCTestCase {
         }
     }
 
+    func testApprovedNameStaysWithTheFriend() async throws {
+        let a = try await phone(), b = try await phone()
+        let (_, reviewID) = try await start(a, b)
+        try await pairing(a).decide(reviewID, approve: true)
+        let acceptance = try await outgoing(a)
+        _ = try await receive(acceptance, from: a, at: b)
+        let ack = try await outgoing(b)
+        _ = try await receive(ack, from: b, at: a)
+        var inbox = Inbox(try await a.state())
+        XCTAssertEqual(inbox.friends.map(\.name), ["Luc"])
+        let time = now
+        try await b.vault.transaction { $0.finishFriendDelivery(ack, uploaded: true, now: time) }
+
+        // A later request can't replace the name this phone gave them.
+        try await a.vault.transaction { $0.friendNames = [b.id: "My Luc"] }
+        let link = try await issue(a)
+        try await pairing(b).request(link, name: "Other")
+        let again = try await outgoing(b)
+        _ = try await receive(again, from: b, at: a)
+        let request = try await a.state().pendingFriendRequests?[again.requestID]
+        try await pairing(a).decide(try XCTUnwrap(request?.reviewID), approve: true)
+        inbox = Inbox(try await a.state())
+        XCTAssertEqual(inbox.friends.map(\.name), ["My Luc"])
+    }
+
+    func testDeclinedNameIsNotKept() async throws {
+        let a = try await phone(), b = try await phone()
+        let (_, reviewID) = try await start(a, b)
+        try await pairing(a).decide(reviewID, approve: false)
+        let state = try await a.state()
+        XCTAssertNil(state.friendNames?[b.id])
+    }
+
     func testTimelyAcceptanceCanFinishAfterLinkExpiryWithoutExtendingReceiptWindow() async throws {
         let a = try await phone(), b = try await phone()
         let (add, reviewID) = try await start(a, b, age: 86_300_000)

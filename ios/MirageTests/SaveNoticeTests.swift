@@ -23,6 +23,7 @@ final class SaveNoticeTests: XCTestCase {
 
     private func phones() async throws -> [GroupPhone] {
         let (a, b, c, d) = try await mail.groups.phones(namespaces)
+        await mail.ignoreReceipts(of: [a, b, c, d])
         return try [a, b, c, d].map { phone in
             GroupPhone(namespace: phone.namespace, card: phone.card, vault: phone.vault,
                        relay: try Relay(base: phone.relay.base) { [mail] in try await mail.respond($0) })
@@ -45,7 +46,7 @@ final class SaveNoticeTests: XCTestCase {
         let message = try await sender.exchange.send(photo(), to: recipient.id, seconds: nil, retention: .saved,
                                                      expectedPolicy: .initial)
         if onBuild6 { try await useBuild6Format(message, on: sender) }
-        for phone in [sender, recipient] { try await phone.sync() }
+        for phone in [sender, recipient, sender] { try await phone.sync() }
         return message
     }
 

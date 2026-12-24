@@ -104,7 +104,7 @@ struct Pairing: Sendable {
 
     func previewLink(_ url: URL, now: Int64) async throws -> FriendLink {
         try await vault.inspect { state, _ in
-            let link = try FriendLink.parse(url, origin: relay.base, now: now)
+            let link = try FriendLink.parse(url, origins: [relay.base] + FriendLink.formerOrigins, now: now)
             _ = try state.alreadyRequested(link, now: now)
             return link
         }
@@ -116,12 +116,12 @@ struct Pairing: Sendable {
 
     func issueLink(now: Int64, label: String?) async throws -> URL {
         let name = label?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard name.utf8.count <= 4_096, name.count <= 45 else { throw Failure.invalidInvite }
+        guard name.isEmpty || FriendLink.canCarry(name) else { throw Failure.invalidInvite }
         return try await vault.transaction { state in
             let issuer = try state.enrolled().card
             state.pruneFriendLinks(now: now)
             guard (state.friendInvites?.count ?? 0) < 8 else { throw Failure.linkLimit }
-            let link = try FriendLink(issuer: issuer, now: now)
+            let link = try FriendLink(issuer: issuer, name: name, now: now)
             let invite = FriendInvite(id: UUID(), issuer: issuer, challengeDigest: link.challengeDigest,
                                       issuedAt: link.issuedAt, expiresAt: link.expiresAt,
                                       label: name.isEmpty ? nil : name)

@@ -228,6 +228,8 @@ final class Viewer: NSObject {
     @ObservationIgnored private var cleanup: Task<Void, Never>?
     @ObservationIgnored private var nextSweep: Date?
     @ObservationIgnored var refreshSession: (() async -> Void)?
+    /// Something appeared whose sender is told.
+    @ObservationIgnored var receiptSaved: (() -> Void)?
     /// Also tells whether the snap had been visible.
     @ObservationIgnored var ended: ((Ending, Bool) -> Void)?
     /// Differs for every snap that comes on screen.
@@ -581,11 +583,15 @@ final class Viewer: NSObject {
               item.seenAt != nil, canReveal(item), let access = conversation?.access,
               let receipt = DisplayReceipt(item, access: access) else { return }
         await receipt.record(in: vault, at: wall())
+        receiptSaved?()
     }
 
     private func recordDisplay(_ receipt: DisplayReceipt) {
         guard active, !Task.isCancelled else { return }
-        Task { [vault, now = wall()] in await receipt.record(in: vault, at: now) }
+        Task { [vault, receiptSaved, now = wall()] in
+            await receipt.record(in: vault, at: now)
+            receiptSaved?()
+        }
     }
 
     func didDisplay() {

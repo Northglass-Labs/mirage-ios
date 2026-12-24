@@ -26,13 +26,9 @@ struct MessageRow: View {
         item.isNotice ? .center : item.outgoing ? .trailing : .leading
     }
 
-    private var author: String {
-        if item.outgoing { return "You" }
-        if case .group(let id) = item.conversation, let peer = item.author {
-            return session.details(for: id)?.name(peer) ?? "Member"
-        }
-        return session.friend(item.peer)?.name ?? "Your friend"
-    }
+    private var author: String { session.authorName(of: item) }
+
+    private var idle: Bool { !controls.covered && !session.viewer.isOpening && !session.viewer.isPresenting }
 
     var body: some View {
         @Bindable var controls = controls
@@ -42,6 +38,7 @@ struct MessageRow: View {
                 if case .group = item.conversation, !item.outgoing, !item.isNotice {
                     Text(author).font(.subheadline.bold()).foregroundStyle(Color.glow)
                 }
+                ReactedBubble(trailing: item.outgoing) {
                 content
                     .confirmDeletion(of: item.id, $controls.deletion)
                     .anchorPreference(key: ItemMenuAnchor.self, value: .bounds) { controls.menu?.id == item.id ? $0 : nil }
@@ -50,20 +47,26 @@ struct MessageRow: View {
                         let committed = await session.markSeen(item.id)
                         if !committed && !Task.isCancelled { readFailed = true }
                     }
+                    if bubbled, let reactions { counts(reactions, solid: true) }
+                }
                 if readFailed && item.isUnread {
                     Button("Couldn’t update history. Retry", systemImage: "arrow.clockwise") {
                         readFailed = false
                     }
                     .font(.footnote).frame(minHeight: 44)
                 }
-                if item.inline || item.showsFrame, let reactions {
-                    ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 6) { counts(reactions); metadata }
-                        VStack(alignment: alignment, spacing: 6) { counts(reactions); metadata }
+                if bubbled {
+                    // The marks in the bubble say everything else.
+                    if item.status == .failed, let status = item.status {
+                        Text(delivery(status)).font(.caption).foregroundStyle(.orange).padding(.horizontal, 5)
                     }
-                } else if item.inline || item.showsFrame {
+                } else if item.isNotice {
                     metadata
                 } else {
+                    if let openers {
+                        Text(verbatim: openers).font(.footnote).foregroundStyle(Color.muted)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                     if let reactions { counts(reactions) }
                     if let savedLifetime {
                         savedLifetime
@@ -83,10 +86,22 @@ struct MessageRow: View {
             }
             if !item.outgoing || item.isNotice { Spacer(minLength: 32) }
         }
-        .onChange(of: item.status.map(delivery)) { _, status in
+        .modifier(MessageDragModifier(drag: drag, enabled: { idle }) { action in
+            switch action {
+            case .reply: answer()
+            case .details: controls.details = item.id
+            }
+        })
+        .background {
+            RoundedRectangle(cornerRadius: 14).fill(.white.opacity(controls.highlighted == item.id ? 0.1 : 0))
+                .padding(.horizontal, -8).padding(.vertical, -5)
+                .animation(.easeOut(duration: 0.3), value: controls.highlighted == item.id)
+        }
+        // Not for receipts, which would talk over the conversation.
+        .onChange(of: item.status) { _, status in
             if let status, session.isViewing(item.conversation),
                !controls.covered, !session.viewer.isPresenting {
-                AccessibilityNotification.Announcement(status).post()
+                AccessibilityNotification.Announcement(delivery(status)).post()
             }
         }
         .onDisappear {
@@ -101,15 +116,31 @@ struct MessageRow: View {
 
     private var reactions: ReactionSummary? { item.takesReactions ? ReactionSummary(item, me: me) : nil }
 
-    private func counts(_ reactions: ReactionSummary) -> some View {
+    private func counts(_ reactions: ReactionSummary, solid: Bool = false) -> some View {
         var show: (() -> Void)?
         if case .group = item.conversation { show = { controls.reactors = item.id } }
-        return ReactionCounts(summary: reactions, show: show)
+        return ReactionCounts(summary: reactions, solid: solid, show: show)
+    }
+
+    /// Texts, and photos and videos shown in the chat. Their marks are inside.
+    private var bubbled: Bool { !item.isNotice && (item.inline || item.showsFrame) }
+
+    private var drag: MessageDrag { MessageDrag(replies: item.canAnswer, details: item.hasDetails) }
+
+    private func answer() {
+        guard idle, session.setReply(item, in: item.conversation) else { return }
+        controls.replies += 1
+    }
+
+    /// The sender of a snap sees at once who in the group opened it. The others hold it to see.
+    private var openers: String? {
+        guard item.isSnap, item.outgoing, item.group != nil else { return nil }
+        return session.openers(of: item)
     }
 
     /// Nil if holding this row has nothing to offer.
     private var menu: (() -> Void)? {
-        guard item.takesReactions || item.canDelete else { return nil }
+        guard item.takesReactions || item.canDelete || session.openNote(for: item) != nil else { return nil }
         return { openMenu() }
     }
 
@@ -118,12 +149,15 @@ struct MessageRow: View {
         Task {
             let support = await session.reactionSupport(for: item.id)
             guard !controls.covered, !session.viewer.isOpening, !session.viewer.isPresenting,
-                  session.isViewing(item.conversation), support != .unavailable || item.canDelete else { return }
+                  session.isViewing(item.conversation), support != .unavailable || item.canDelete
+                    || session.openNote(for: item) != nil else { return }
             controls.menu = .init(id: item.id, support: support)
         }
     }
 
     @ViewBuilder private var spokenActions: some View {
+        if item.canAnswer { Button("Reply", action: answer) }
+        if item.hasDetails { Button("Message details") { if idle { controls.details = item.id } } }
         if item.takesReactions {
             let reacted = item.reaction(of: me) != nil
             Button(reacted ? "Change reaction" : "React", action: openMenu)
@@ -145,18 +179,32 @@ struct MessageRow: View {
             notice(kind.notice(from: author), icon: "square.and.arrow.down")
         case let .text(body):
             let revealed = session.canReveal(item)
-            Group {
-                if revealed {
-                    Text(verbatim: body)
-                } else {
-                    // Lazy stacks can query a prefetched label even when the
-                    // bubble is accessibility-hidden. Only use the body for layout.
-                    Text(verbatim: body).hidden().accessibilityLabel("Unread message")
+            let shared = BubbleMarks.shareLine(with: body)
+            let text = shared ? Text(verbatim: body) + BubbleMarks.room(for: item)
+                : Text(verbatim: body)
+            let layout = shared ? AnyLayout(ZStackLayout(alignment: .bottomTrailing))
+                : AnyLayout(VStackLayout(alignment: .trailing, spacing: 3))
+            QuotedText {
+                if let reply = item.reply { quote(reply).opacity(revealed ? 1 : 0) }
+                layout {
+                    Group {
+                        if revealed {
+                            text.accessibilityLabel(Text(verbatim: body)).accessibilityValue(spokenMarks)
+                        } else {
+                            // Lazy stacks can query a prefetched label even when the
+                            // bubble is accessibility-hidden. Only use the body for layout.
+                            text.hidden().accessibilityLabel("Unread message")
+                        }
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
+                    // Under a wider quote, the marks still go to the edge.
+                    .frame(maxWidth: item.reply == nil ? nil : .infinity, alignment: .leading)
+                    .trackVisibility($visible)
+                    BubbleMarks(item: item).accessibilityHidden(true)
+                        .foregroundStyle(item.outgoing ? Color.ink.opacity(0.68) : Color.muted)
                 }
             }
-            .fixedSize(horizontal: false, vertical: true)
-            .trackVisibility($visible)
-            .padding(.horizontal, 15).padding(.vertical, 10)
+            .padding(.horizontal, 15).padding(.top, 10).padding(.bottom, reactions == nil ? 10 : 15)
             .foregroundStyle(item.outgoing ? Color.ink : .white)
             .background(item.outgoing ? Color.glow : .white.opacity(0.1), in: bubble)
             .onLongPressGesture { menu?() }
@@ -211,10 +259,13 @@ struct MessageRow: View {
                 opened(marker(delivery(status), video: video))
             } else if item.isUnread {
                 let once = retention == .once
-                Button(action: openSnap) {
-                    marker("Open \(kind.lowercased())", video: video,
-                           accessory: once ? nil : "arrow.counterclockwise", seconds: seconds)
-                }
+                marker("Open \(kind.lowercased())", video: video,
+                       accessory: once ? nil : "arrow.counterclockwise", seconds: seconds)
+                .accessibilityElement(children: .ignore)
+                .accessibilityAddTraits(.isButton)
+                .accessibilityAction { openSnap() }
+                .mediaGestures(open: openSnap, menu: menu)
+                .accessibilityActions { spokenActions }
                 .accessibilityLabel(video ? (once ? "Open video, View once" : "Open video, One replay")
                                           : (once ? "Open view once" : "Open replayable snap"))
                 .accessibilityValue(video ? value : "Photo, \(value)")
@@ -239,7 +290,25 @@ struct MessageRow: View {
     @ViewBuilder private func opened(_ marker: some View) -> some View {
         if let menu {
             marker.onLongPressGesture(perform: menu).accessibilityActions { spokenActions }
-        } else { marker }
+        } else { marker.accessibilityActions { spokenActions } }
+    }
+
+    private func quote(_ reply: ItemReference) -> some View {
+        let original = session.original(of: reply, in: item.conversation)
+        return Quote(original: original, name: original.map(session.authorName), bright: item.outgoing)
+            .contentShape(Rectangle())
+            .onTapGesture { if idle, let original { controls.jump = original.id } }
+            .accessibilityHint(original == nil ? "" : "Shows the original message")
+    }
+
+    /// What the marks in the bubble mean, for VoiceOver.
+    private var spokenMarks: String {
+        var parts = [item.sent.formatted(date: .omitted, time: .shortened)]
+        if let stage = item.stage, let status = item.status {
+            parts.append(stage == .failed || item.group != nil ? delivery(status) : stage.rawValue.capitalized)
+        }
+        if let deadline = item.deadline { parts.append("Disappears in \(MessageTime.left(until: deadline, now: .now))") }
+        return parts.joined(separator: ", ")
     }
 
     private func timerNotice(_ name: String, _ duration: ChatDuration) -> String {
@@ -253,6 +322,7 @@ struct MessageRow: View {
 
     private func delivery(_ status: SendStatus) -> String {
         if status == .sent, let opened = item.openedLabel { return opened }
+        if status == .sent, item.isSnap == false, item.group == nil, let stage = item.stage { return stage.rawValue.capitalized }
         guard let progress = item.progress, !progress.recipients.isEmpty else { return status.rawValue.capitalized }
         if status == .queued { return "Queued for \(progress.queued)" }
         let sent = "Sent to \(progress.sent) of \(progress.recipients.count)"
@@ -296,11 +366,6 @@ struct MessageRow: View {
             Text(delivery(status))
                 .foregroundStyle(status == .failed ? .orange : Color.muted)
         }
-        if case .text = item.content, let duration = priorDuration {
-            Label(duration.label, systemImage: "timer")
-        } else if savedImage || item.showsFrame, let savedLifetime {
-            savedLifetime
-        }
     }
 
     private var priorDuration: ChatDuration? {
@@ -320,6 +385,15 @@ struct MessageRow: View {
         }
     }
 
+    /// Legible on any picture.
+    private var mediaMarks: some View {
+        BubbleMarks(item: item).foregroundStyle(.white)
+            .padding(.horizontal, 12).padding(.bottom, reactions == nil ? 9 : 15).padding(.top, 26)
+            .frame(maxWidth: .infinity, alignment: .trailing)
+            .background(LinearGradient(colors: [.clear, .black.opacity(0.62)], startPoint: .top, endPoint: .bottom))
+            .allowsHitTesting(false).accessibilityHidden(true)
+    }
+
     private func inlinePhoto(revealed: Bool) -> some View {
         ZStack {
             Color.lagoon
@@ -327,6 +401,7 @@ struct MessageRow: View {
                 let displayed = uncovered && item.seenAt != nil
                 Image(preview, scale: 1, label: Text("Saved photo"))
                     .resizable().scaledToFill().frame(width: 168, height: 218)
+                    .accessibilityValue(spokenMarks)
                     .accessibilityHint("Opens full screen")
                     .accessibilityAction(named: "Open photo") { openSnap() }
                     .accessibilityRemoveTraits(.isButton)
@@ -341,22 +416,14 @@ struct MessageRow: View {
             }
         }
         .frame(width: 168, height: 218)
-        .overlay(alignment: .bottomTrailing) {
-            if !item.outgoing {
-                Text("∞").font(.headline).accessibilityLabel("Unlimited viewing time")
-                    .padding(.horizontal, 9).padding(.vertical, 2)
-                    .background(.black.opacity(0.66), in: Capsule()).padding(10)
-                    .allowsHitTesting(false)
-            }
-        }
+        .overlay(alignment: .bottom) { mediaMarks }
         .clipShape(bubble)
         .overlay { bubble.stroke(.white.opacity(0.15)) }
         .contentShape(bubble)
     }
 
     private func inlineVideo(_ playback: VideoPlayback, seconds: Int) -> some View {
-        let status = item.status.map(delivery)
-        let value = [status, playback == .loop ? "Loop" : "Play once", viewingTime(seconds)].compactMap { $0 }
+        let value = [spokenMarks, playback == .loop ? "Loop" : "Play once", viewingTime(seconds)]
         return ZStack {
             Color.lagoon
             if let preview {
@@ -370,7 +437,8 @@ struct MessageRow: View {
             }
         }
         .frame(width: 168, height: 218)
-        .overlay(alignment: .bottomTrailing) {
+        .overlay(alignment: .bottom) { mediaMarks }
+        .overlay(alignment: .topTrailing) {
             HStack(spacing: 4) {
                 if playback == .loop { Image(systemName: "repeat") }
                 Text(VideoElapsed.text(seconds)).monospacedDigit()
@@ -453,6 +521,60 @@ struct MessageRow: View {
     private func openSnap() {
         guard !controls.covered, !session.viewer.isOpening, !session.viewer.isPresenting else { return }
         session.openSnap(item.id, in: item.conversation)
+    }
+}
+
+/// A bubble with reactions over its lower edge, on the side towards the middle of the screen.
+private struct ReactedBubble: Layout {
+    let trailing: Bool
+    private let overlap: CGFloat = 9, inset: CGFloat = 12
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let sizes = subviews.map { $0.sizeThatFits(ProposedViewSize(width: proposal.width, height: nil)) }
+        guard let bubble = sizes.first else { return .zero }
+        guard sizes.count == 2 else { return bubble }
+        return CGSize(width: max(bubble.width, sizes[1].width), height: bubble.height + sizes[1].height - overlap)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let room = ProposedViewSize(width: proposal.width, height: nil)
+        let sizes = subviews.map { $0.sizeThatFits(room) }
+        guard let bubble = sizes.first else { return }
+        let x = trailing ? bounds.maxX - bubble.width : bounds.minX
+        subviews[0].place(at: CGPoint(x: x, y: bounds.minY), proposal: ProposedViewSize(bubble))
+        guard sizes.count == 2 else { return }
+        let counts = sizes[1], fits = counts.width + 2 * inset <= bubble.width
+        // Counts wider than the bubble grow away from the screen's edge.
+        let start = trailing ? (fits ? x + inset : bounds.maxX - counts.width)
+            : (fits ? x + bubble.width - inset - counts.width : bounds.minX)
+        subviews[1].place(at: CGPoint(x: start, y: bounds.minY + bubble.height - overlap), proposal: ProposedViewSize(counts))
+    }
+}
+
+/// A quote as wide as the text below it, or wider if it needs to be.
+private struct QuotedText: Layout {
+    private let spacing: CGFloat = 7
+
+    private func width(_ proposal: ProposedViewSize, _ subviews: Subviews) -> CGFloat {
+        guard subviews.count == 2 else {
+            return subviews.last?.sizeThatFits(ProposedViewSize(width: proposal.width, height: nil)).width ?? 0
+        }
+        return min(proposal.width ?? .infinity, subviews.map { $0.sizeThatFits(.unspecified).width }.max() ?? 0)
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let width = width(proposal, subviews)
+        let heights = subviews.map { $0.sizeThatFits(ProposedViewSize(width: width, height: nil)).height }
+        return CGSize(width: width, height: heights.reduce(0, +) + spacing * CGFloat(max(0, heights.count - 1)))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var y = bounds.minY
+        for view in subviews {
+            let room = ProposedViewSize(width: bounds.width, height: nil)
+            view.place(at: CGPoint(x: bounds.minX, y: y), proposal: room)
+            y += view.sizeThatFits(room).height + spacing
+        }
     }
 }
 

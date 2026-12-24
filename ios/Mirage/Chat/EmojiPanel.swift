@@ -13,7 +13,9 @@ struct EmojiSearch {
 /// Every emoji this iPhone can draw, by category or search.
 struct EmojiPanel: View {
     @Environment(\.dismiss) private var dismiss
+    var title = "More emoji"
     var current: String?
+    var remove: (() -> Void)?
     let choose: (String) -> Void
     @State private var search = EmojiSearch()
     @State private var failed = false
@@ -47,11 +49,14 @@ struct EmojiPanel: View {
                 }
             }
             .background(Color.ink.ignoresSafeArea())
-            .navigationTitle("More emoji").navigationBarTitleDisplayMode(.inline)
+            .navigationTitle(title).navigationBarTitleDisplayMode(.inline)
             .searchable(text: $search.text, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search emoji")
             .autocorrectionDisabled()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                if let remove {
+                    ToolbarItem(placement: .destructiveAction) { Button("Remove", action: remove) }
+                }
             }
         }
         .task {

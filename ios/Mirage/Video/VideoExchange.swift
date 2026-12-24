@@ -395,7 +395,9 @@ extension Vault {
                 guard state.receipts[message] == nil else { throw VideoTransfer.Failure.duplicate }
                 guard let deadline = state.videoInbox[id]?.envelope.expiresAt else { throw Pairing.Failure.notReady }
                 state.acceptVideo(descriptor, message: message, id: id, deadline: deadline)
+                state.noteDelivered(id, now: clock.milliseconds)
                 state.settleEvents(now: clock.milliseconds, ready: ready)
+                state.settleMarks(now: clock.milliseconds, ready: ready)
                 return ((), SealedVideo(manifest: descriptor.manifest, key: descriptor.key, assetID: id))
             }
         } catch VideoTransfer.Failure.duplicate {

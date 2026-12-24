@@ -1,18 +1,57 @@
 import SwiftUI
 
 struct GroupIcon: View {
+    let emoji: String?
     var highlighted = false
+    var diameter: CGFloat = 46
 
     var body: some View {
-        Image(systemName: "person.3.fill")
-            .font(.system(size: 18, weight: .medium))
-            .foregroundStyle(Color.blush)
-            .frame(width: 46, height: 46)
-            .background(LinearGradient(colors: [.violet, .lagoon], startPoint: .topLeading,
-                                       endPoint: .bottomTrailing), in: Circle())
-            .padding(4)
-            .overlay { if highlighted { Circle().strokeBorder(Color.glow, lineWidth: 2) } }
-            .accessibilityHidden(true)
+        Group {
+            if let emoji {
+                Text(verbatim: emoji).font(.system(size: diameter * 0.54))
+            } else {
+                Image(systemName: "person.3.fill").font(.system(size: diameter * 0.39, weight: .medium))
+            }
+        }
+        .foregroundStyle(Color.blush)
+        .frame(width: diameter, height: diameter)
+        .background(LinearGradient(colors: [.violet, .lagoon], startPoint: .topLeading,
+                                   endPoint: .bottomTrailing), in: Circle())
+        .padding(4)
+        .overlay { if highlighted { Circle().strokeBorder(Color.glow, lineWidth: 2) } }
+        .accessibilityHidden(true)
+    }
+}
+
+/// The icon, with a way to choose another.
+struct GroupIconButton: View {
+    let emoji: String?
+    let choose: (String?) -> Void
+    @State private var choosing = false
+
+    var body: some View {
+        Button { choosing = true } label: {
+            GroupIcon(emoji: emoji)
+                .overlay(alignment: .bottomTrailing) {
+                    Image(systemName: emoji == nil ? "plus" : "pencil").font(.system(size: 12, weight: .heavy))
+                        .foregroundStyle(Color.ink)
+                        .frame(width: 23, height: 23)
+                        .background(Color.glow, in: Circle())
+                        .overlay { Circle().strokeBorder(Color.ink, lineWidth: 2) }
+                }
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Group icon").accessibilityValue(emoji ?? "No emoji")
+        .accessibilityHint("Choose an emoji")
+        .sheet(isPresented: $choosing) {
+            EmojiPanel(title: "Group icon", current: emoji, remove: emoji == nil ? nil : { pick(nil) }) { pick($0) }
+        }
+    }
+
+    private func pick(_ emoji: String?) {
+        choosing = false
+        choose(emoji)
     }
 }
 
@@ -43,7 +82,8 @@ struct GroupDetailsView: View {
         let label: String
     }
 
-    private var title: String { session.inbox.groups.first { $0.id == id }?.title ?? "Group" }
+    private var summary: GroupSummary? { session.inbox.groups.first { $0.id == id } }
+    private var title: String { summary?.title ?? "Group" }
     private var busy: Bool { submitting != nil || session.details(for: id)?.pending != nil }
 
     var body: some View {
@@ -51,7 +91,13 @@ struct GroupDetailsView: View {
             if let group = session.details(for: id) {
                 VStack(alignment: .leading, spacing: 22) {
                     HStack(spacing: 12) {
-                        GroupIcon()
+                        if group.active {
+                            GroupIconButton(emoji: summary?.emoji) { emoji in
+                                Task { await session.setGroupIcon(emoji, for: id) }
+                            }
+                        } else {
+                            GroupIcon(emoji: summary?.emoji)
+                        }
                         VStack(alignment: .leading, spacing: 3) {
                             Text(title).font(.title.bold())
                             Text(group.members.count == 1 ? "1 member" : "\(group.members.count) members")
@@ -82,8 +128,12 @@ struct GroupDetailsView: View {
                                 .foregroundStyle(Color.muted)
                         }
                         if group.needsChecks {
-                            Label("Verify everyone before sending. Group verification doesn’t add friends.",
-                                  systemImage: "checkmark.shield").foregroundStyle(Color.glow)
+                            VStack(alignment: .leading, spacing: 6) {
+                                Label("Before you can send, verify each person below once.", systemImage: "checkmark.shield")
+                                    .font(.headline).foregroundStyle(Color.glow)
+                                Text("It proves that messages really go to them, with nobody in between. Tap **Verify in group** when you’re together or on a call.")
+                                    .foregroundStyle(Color.muted)
+                            }
                         }
                     }
 

@@ -1542,6 +1542,7 @@ final class VideoExchangeTests: XCTestCase {
             try await drain(a)
             try await drain(peer)
         }
+        try await drain(a) // Both receipts, so that only the video is left to close.
         _ = try await send(b, to: a)
         try await drain(b)
         let closed = try await mail.closeOnFetch()
@@ -1643,7 +1644,8 @@ final class VideoExchangeTests: XCTestCase {
         _ = try await b.exchange.sendText("hello", to: a.id, expectedPolicy: .initial)
         try await drain(b)
         try await drain(a)
-        let before = try await b.state()
+        try await drain(b) // The receipt.
+        let before = try await b.state(), earlier = await mail.acks.count
         let clip = try seal(a)
         _ = try await a.exchange.sendVideo(clip, draft: draft, to: .direct(b.id), playback: .once,
                                            retention: .saved, expectedPolicy: .initial, audience: nil)
@@ -1675,7 +1677,7 @@ final class VideoExchangeTests: XCTestCase {
         let received = try await b.state()
         XCTAssertEqual(received.history.values.filter { !$0.outgoing }.map(\.content), [.text("after unsupported video")])
         let acks = await mail.acks
-        XCTAssertEqual(acks.count, 2)
+        XCTAssertEqual(acks.count, earlier + 1)
         XCTAssertFalse(acks.contains(future.deliveryID))
     }
 
