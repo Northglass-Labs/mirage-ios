@@ -1,0 +1,163 @@
+{
+  "version": 1,
+  "transport": "A story is a video upload from video.json with an audience instead of a batch, then one Signal message for each friend. The relay learns who gets a story and when, as for any delivery, and nothing about what it shows.",
+  "limits": {
+    "friends": 50,
+    "commitRequestBytes": 5242880,
+    "packetBytes": 65536,
+    "pendingStoriesPerInbox": 100,
+    "deliveriesPerSenderPerRollingHour": 600,
+    "previewBytes": 10240,
+    "photoBytes": 5242880,
+    "videoBytes": 100000000,
+    "messagesPerEvent": 100,
+    "lifetimeMilliseconds": 86400000
+  },
+  "reservation": {
+    "route": "/v1/video-reserve",
+    "request": {
+      "manifest": "VideoManifest from video.json",
+      "story": {
+        "expiresAt": "Unix milliseconds, 24 hours after posting",
+        "entries": "1–50 values { recipient, deliveryID } in strictly ascending order of recipient, with distinct delivery IDs"
+      }
+    },
+    "notes": "The author and every recipient must have advertised capability version 3, or it returns 409. Retry with the same bytes."
+  },
+  "commit": {
+    "route": "/v1/video-commit",
+    "request": {
+      "uploadID": "UUID from the reservation",
+      "deliveries": "VideoDelivery values in the order of the reservation"
+    },
+    "notes": "Friends of the reservation can be left out, but nobody can be added or changed. The first admitted commit fixes the list. Repeat it for the friends whose inbox was full, with the same values. Someone removed meanwhile can still be left out. A revoked recipient gets 409 in the results, and the others still get the story. A story never sends a notification, and waits in 100 inbox places of its own."
+  },
+  "packet": {
+    "encoding": "The UTF-8 bytes of mirage-story-v1 and a zero byte, then JSON. This is sealed with Signal for one friend.",
+    "fields": {
+      "manifest": "The VideoManifest of the delivery",
+      "key": "32 bytes that open every part",
+      "sender": "The author's account",
+      "recipient": "This friend's account",
+      "messageID": "The story. The same for every friend.",
+      "deliveryID": "The delivery that carries this packet",
+      "issuedAt": "When it was posted",
+      "expiresAt": "issuedAt plus 86400000",
+      "content.media": "photo, or video with quality, durationMS and hasAudio as in video.json. The parts of a photo are one JPEG.",
+      "content.preview": "A small JPEG, 1–10240 bytes",
+      "content.caption?": "Only for a video, as in video.json",
+      "content.drawing?": "Only for a video, as in video.json"
+    },
+    "receiver": "Drop it if a field doesn't match the delivery, its times or these limits, or if this friend has had the message ID before. Remove everything at expiresAt."
+  },
+  "events": {
+    "encoding": "A ChatEvent: the UTF-8 bytes of mirage-chat-event-v1 and a zero byte, then JSON, sent like any control without an alert.",
+    "storyResponses": "From a friend to the author. watchedAt is missing if the friend doesn't share views. The highest revision for each message counts. Ignore an answer from someone who wasn't sent the story.",
+    "storiesDeleted": "From the author to everyone who may have the story. Remove it, and ignore a copy that arrives later.",
+    "reply": "An ordinary text with reply set to the story's author and message, and story set to true"
+  },
+  "examples": {
+    "photo": {
+      "manifest": {
+        "attachmentID": "44444444-4444-4444-8444-444444444444",
+        "parts": [
+          {
+            "index": 0,
+            "size": 29,
+            "digest": "EeQxwhXFvTNM7L1DFIJ07fP/29bNZHn+J5V3++X1LOY="
+          }
+        ]
+      },
+      "key": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+      "sender": "11111111-1111-4111-8111-111111111111",
+      "recipient": "22222222-2222-4222-8222-222222222222",
+      "messageID": "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA",
+      "deliveryID": "77777777-7777-4777-8777-777777777777",
+      "issuedAt": 1800000000000,
+      "expiresAt": 1800086400000,
+      "content": {
+        "media": {
+          "photo": {}
+        },
+        "preview": "/9j/2Q=="
+      }
+    },
+    "video": {
+      "manifest": {
+        "attachmentID": "55555555-5555-4555-8555-555555555555",
+        "parts": [
+          {
+            "index": 0,
+            "size": 4194304,
+            "digest": "u5+N9hR00l5x+gByIxjNOHOWyhc2YF4SSIIcwN49Ovg="
+          },
+          {
+            "index": 1,
+            "size": 29,
+            "digest": "EeQxwhXFvTNM7L1DFIJ07fP/29bNZHn+J5V3++X1LOY="
+          }
+        ]
+      },
+      "key": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+      "sender": "11111111-1111-4111-8111-111111111111",
+      "recipient": "22222222-2222-4222-8222-222222222222",
+      "messageID": "BBBBBBBB-BBBB-4BBB-8BBB-BBBBBBBBBBBB",
+      "deliveryID": "88888888-8888-4888-8888-888888888888",
+      "issuedAt": 1800000000000,
+      "expiresAt": 1800086400000,
+      "content": {
+        "media": {
+          "video": {
+            "quality": "hd30",
+            "durationMS": 4000,
+            "hasAudio": true
+          }
+        },
+        "preview": "/9j/2Q==",
+        "caption": {
+          "text": "Hello",
+          "y": 0.5
+        }
+      }
+    },
+    "responses": {
+      "deliveryID": "99999999-9999-4999-8999-999999999999",
+      "issuedAt": 1800000000000,
+      "expiresAt": 1800086400000,
+      "sender": "22222222-2222-4222-8222-222222222222",
+      "recipient": "11111111-1111-4111-8111-111111111111",
+      "kind": {
+        "storyResponses": {
+          "_0": [
+            {
+              "message": "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA",
+              "watchedAt": 1800000060000,
+              "hearted": true,
+              "revision": 2
+            },
+            {
+              "message": "BBBBBBBB-BBBB-4BBB-8BBB-BBBBBBBBBBBB",
+              "watchedAt": 1800000090000,
+              "hearted": false,
+              "revision": 1
+            }
+          ]
+        }
+      }
+    },
+    "deletion": {
+      "deliveryID": "CCCCCCCC-CCCC-4CCC-8CCC-CCCCCCCCCCCC",
+      "issuedAt": 1800000000000,
+      "expiresAt": 1800086400000,
+      "sender": "11111111-1111-4111-8111-111111111111",
+      "recipient": "22222222-2222-4222-8222-222222222222",
+      "kind": {
+        "storiesDeleted": {
+          "_0": [
+            "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA"
+          ]
+        }
+      }
+    }
+  }
+}

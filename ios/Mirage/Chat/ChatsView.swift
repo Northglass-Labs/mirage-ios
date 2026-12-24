@@ -28,6 +28,7 @@ private enum Chat: Identifiable {
 
 struct ChatsView: View {
     @Environment(Session.self) private var session
+    @Namespace private var space
 
     private var chats: [Chat] {
         let inbox = session.inbox
@@ -54,7 +55,7 @@ struct ChatsView: View {
                         Label("Creating \(title)…", systemImage: "clock")
                     }
                     ForEach(rows) { chat in
-                        ChatRow(chat: chat, now: clock.date)
+                        ChatRow(chat: chat, now: clock.date, space: space)
                             .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 12))
                     }
                 }
@@ -66,6 +67,7 @@ struct ChatsView: View {
         .scrollContentBackground(.hidden)
         .background(Color.ink.ignoresSafeArea())
         .refreshable { session.sync() }
+        .playsStories(from: .chats, in: space)
         .overlay {
             if rows.isEmpty && session.inbox.creatingGroups.isEmpty && requests.isEmpty {
                 ContentUnavailableView("No Chats Yet", systemImage: "bubble.left.and.bubble.right",
@@ -81,6 +83,7 @@ private struct ChatRow: View {
     @ScaledMetric(relativeTo: .subheadline) private var iconSize = 15.0
     let chat: Chat
     let now: Date
+    let space: Namespace.ID
 
     private var friend: Friend? {
         if case .friend(let friend, _) = chat { return friend }
@@ -88,6 +91,7 @@ private struct ChatRow: View {
     }
     private var activity: ChatActivity? { chat.activity }
     private var unread: Int { activity?.unread ?? 0 }
+    private var news: StoryShelf.Reel? { friend.flatMap { session.shelf.news(from: $0.id) } }
 
     private var opensSnaps: Bool { friend?.canSend != false && (activity?.snaps ?? 0) > 0 }
 
@@ -189,19 +193,28 @@ private struct ChatRow: View {
         .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] }
     }
 
+    /// Its picture, as on the Stories page.
+    private func story(_ news: StoryShelf.Reel) -> some View {
+        StoryPicture(item: news.cover)
+            .frame(width: 56, height: 56).clipShape(Circle())
+            .matchedTransitionSource(id: news.author, in: space) { $0.clipShape(RoundedRectangle(cornerRadius: 28)) }
+            .padding(4)
+            .overlay { Circle().strokeBorder(Color.glow, lineWidth: 2.5) }
+    }
+
     var body: some View {
         HStack(spacing: 8) {
-            Button(action: enter) {
+            Button {
+                if let news { session.openStory(of: news.author, from: .chats) } else { enter() }
+            } label: {
                 Group {
-                    if let friend {
-                        Initials(name: friend.name, highlighted: unread > 0, diameter: 56)
-                    } else {
-                        GroupIcon(emoji: emoji, highlighted: unread > 0, diameter: 56)
-                    }
+                    if let news { story(news) }
+                    else if let friend { Initials(name: friend.name, diameter: 56) }
+                    else { GroupIcon(emoji: emoji, diameter: 56) }
                 }
                 .padding(.vertical, 9).contentShape(Rectangle())
             }
-            .accessibilityLabel("Open chat with \(chat.name)")
+            .accessibilityLabel(news == nil ? "Open chat with \(chat.name)" : "\(chat.name)’s new story")
             // Without verification both controls do the same.
             .accessibilityHidden(friend?.canSend == false)
             Button {
@@ -238,7 +251,6 @@ private struct ChatRow: View {
 struct Initials: View {
     @Environment(\.colorScheme) private var scheme
     let name: String
-    var highlighted = false
     var diameter: CGFloat = 46
 
     private var letters: String {
@@ -275,7 +287,6 @@ struct Initials: View {
                                startPoint: .topLeading, endPoint: .bottomTrailing),
                 in: Circle())
             .padding(4)
-            .overlay { if highlighted { Circle().strokeBorder(Color.glow, lineWidth: 2) } }
             .accessibilityHidden(true)
     }
 }

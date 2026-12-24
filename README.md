@@ -2,9 +2,18 @@
 
 # Mirage for iPhone
 
-Mirage is a SwiftUI messenger for a small circle of friends. Tap the shutter for a photo, hold it to record video, or swipe right to catch up on chats. Text and media messages use end-to-end encryption through [libsignal](https://github.com/signalapp/libsignal/tree/v0.110.0).
+Mirage is a SwiftUI messenger for a small circle of friends. Tap the shutter for a photo, hold it to record video, swipe right to catch up on chats or left for stories. Text and media messages use end-to-end encryption through [libsignal](https://github.com/signalapp/libsignal/tree/v0.110.0).
 
 This repository contains the iOS client, tests and relay protocol. You can explore the app offline using the simulator. Live messaging requires a compatible relay, which is operated separately.
+
+**New in Build 13**
+
+- **Stories.** Share a photo or video with your friends for 24 hours. **Who Can See My Story** leaves people out.
+- **Watch and answer.** Tap a tile in **Stories**, or a ringed picture in **Chats**. Give a heart or write back.
+- **My Story** counts views and hearts. Tap the numbers to see who. **Story Settings** can hide that you view stories.
+- **One button above Chats.** The **+** adds a friend or makes a group.
+
+Stories need Build 13 on both phones, and a relay that knows [them](contract/story.json). Without one, everything else works.
 
 **New in Build 12**
 
@@ -102,15 +111,15 @@ Hold the shutter and slide up to zoom in, slide down to zoom out, and release to
 
 Select your own team for Mirage and MirageNotify in **Signing & Capabilities**, and set the project’s `MIRAGE_APP_ID` build setting to a unique bundle identifier. The notification extension derives its own from it. In the Mirage target’s **Build Settings**, add the user-defined setting `MIRAGE_RELAY_URL` with the HTTPS base URL of your test relay. Every relay URL must omit credentials, queries and fragments. For friend links, also omit the port and path. Use a bare HTTPS origin such as `https://relay.example`. The value is embedded in the app. Keep signing settings local.
 
-Enable a device passcode, install the app from Xcode, choose a username and tap **Get Started**. Mirage creates a new device account without a code. If setup is interrupted, tap **Retry Setup** on the same phone. Updating an existing account preserves its identity. To connect in person, tap the add friend button in **Chats**, then **Add in Person**, exchange cards and compare safety numbers. A group supports up to 16 people, including the creator. Comparing is optional there and counts everywhere.
+Enable a device passcode, install the app from Xcode, choose a username and tap **Get Started**. Mirage creates a new device account without a code. If setup is interrupted, tap **Retry Setup** on the same phone. Updating an existing account preserves its identity. To connect in person, tap **+** in **Chats**, **Add Friend**, then **Add in Person**, exchange cards and compare safety numbers. A group supports up to 16 people, including the creator. Comparing is optional there and counts everywhere.
 
-To connect remotely, tap the add friend button, add a note for yourself if you like, then tap **Share Link** and send the single-use link privately. Anyone who has the link can read your username. The other person copies it and taps **Paste** to review the link and send a request. You can approve or decline it in **Chats**. Both the request and your approval must happen within 24 hours of link creation. Anyone with the link can request a connection, and names are self-reported. After connecting you can compare safety numbers separately to verify identity.
+To connect remotely, tap **+**, **Add Friend**, add a note for yourself if you like, then tap **Share Link** and send the single-use link privately. Anyone who has the link can read your username. The other person copies it and taps **Paste** to review the link and send a request. You can approve or decline it in **Chats**. Both the request and your approval must happen within 24 hours of link creation. Anyone with the link can request a connection, and names are self-reported. After connecting you can compare safety numbers separately to verify identity.
 
 **Paste** works without Universal Links. To open links directly in the app, enable Associated Domains for your app ID, copy the [entitlements template](ios/Configuration/Mirage.entitlements.example) to a local `.entitlements` file and point `CODE_SIGN_ENTITLEMENTS` at that copy. Set `MIRAGE_FRIEND_LINK_HOST` to the matching hostname alone (for example, `relay.example`). The host must serve an `apple-app-site-association` file for your app and the `/add` path. After moving a relay to a new address, keep the old one working, set it as `MIRAGE_FORMER_RELAY_URL` and list both hosts in the entitlements.
 
 For notifications, add Push Notifications and App Groups to both app IDs and use local copies of the app template and the [extension template](ios/Configuration/MirageNotify.entitlements.example). The relay also needs an Apple push key. Leave out the entitlements you don’t use. Without them Mirage works, but doesn’t notify.
 
-Without a configured URL, the Debug simulator uses `http://127.0.0.1:8787`. Device and Release builds have no default service. The relay interface is documented in the [direct messaging](contract/v1.json), [group](contract/groups.json) and [video](contract/video.json) contracts. Video requires support from the relay and all recipients. Examples use synthetic data.
+Without a configured URL, the Debug simulator uses `http://127.0.0.1:8787`. Device and Release builds have no default service. The relay interface is documented in the [direct messaging](contract/v1.json), [group](contract/groups.json), [video](contract/video.json) and [story](contract/story.json) contracts. Video requires support from the relay and all recipients. Examples use synthetic data.
 
 ## Build and test
 
@@ -129,7 +138,7 @@ xcodebuild test -project ios/Mirage.xcodeproj -scheme Mirage \
   -parallel-testing-enabled NO
 ```
 
-To build Mirage 0.1.1 (12) for a device without signing, run this command.
+To build Mirage 0.1.1 (13) for a device without signing, run this command.
 
 ```sh
 xcodebuild build -project ios/Mirage.xcodeproj -scheme Mirage \
@@ -145,8 +154,9 @@ The offline exchange integration test skips unless a separate local test harness
 
 - [SignalKit](ios/SignalKit) connects the client to the Signal protocol library. [PhotoCodec](ios/Mirage/Photos/PhotoCodec.swift) re-encodes photos and encrypts them with a fresh key before upload. [VideoParts](ios/Mirage/Video/VideoParts.swift) encrypts each clip in parts. You can record without sound if microphone access is off.
 - The relay handles encrypted payloads and can observe routing information, group membership, sizes and timing. A recipient can capture or copy what they see, even when a message has a timer.
+- A story is encrypted on your phone, and each friend gets its key in a Signal message of their own. Friends can’t see who else gets it. The relay sees which accounts do. It keeps the encrypted story for up to 24 hours.
 - For notifications the relay keeps each phone’s Apple push token, app identifier and a random key. Apple sees when a phone is notified and gets a generic text with a sealed note of fixed length. The phone opens the note and adds names from a small local file that is readable after the first unlock. The relay learns whom you removed as a friend and which groups you still share, so that it notifies you only about those groups.
-- This is development software. Use test data. The client has not undergone an independent security audit. Stories are still unavailable.
+- This is development software. Use test data. The client has not undergone an independent security audit.
 
 ## License
 

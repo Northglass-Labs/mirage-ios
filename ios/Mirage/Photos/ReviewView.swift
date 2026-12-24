@@ -7,6 +7,8 @@ struct ReviewView: View {
     @State private var policy = Retention.once
     @State private var seconds: Int? = 10
     @State private var selection: ConversationID?
+    /// Nil until a recipient is chosen here.
+    @State private var storyChosen: Bool?
     @State private var inspecting: GroupDestination?
     @State private var sending = false
     @State private var hint: Retention?
@@ -56,6 +58,8 @@ struct ReviewView: View {
             .filter(\.canSend).sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
     }
     private var thread: ConversationID? { replyTo ?? selection }
+    /// It goes to My Story and not into a chat.
+    private var story: Bool { replyTo == nil && (storyChosen ?? session.postsStory) }
     private var friend: Friend? {
         guard case .direct(let id) = thread else { return nil }
         return friends.first { $0.id == id }
@@ -64,9 +68,9 @@ struct ReviewView: View {
         guard case .group(let id) = thread else { return nil }
         return session.destination(for: id)
     }
-    private var title: String? { group?.title ?? friend?.groupName }
+    private var title: String? { story ? "My Story" : group?.title ?? friend?.groupName }
     private var savedTimer: ChatPolicy? {
-        guard policy == .saved else { return nil }
+        guard policy == .saved, !story else { return nil }
         if let group { return group.roster.unavailablePolicy == nil ? group.roster.policy : nil }
         return friend?.policy
     }
@@ -75,7 +79,7 @@ struct ReviewView: View {
         return group.change(since: prior)
     }
     private var ready: Bool {
-        eligible && (video == nil || (target != nil && target == checked && video?.capabilityError == nil && !timerChanged))
+        story ? session.storyObstacle == nil : eligible && (video == nil || (target != nil && target == checked && video?.capabilityError == nil && !timerChanged))
     }
     private var eligible: Bool {
         if let group { return group.canSend && session.photoReview != nil && change == nil }
@@ -191,11 +195,17 @@ struct ReviewView: View {
         .task { if SyntheticScenario.opened == "sendto" { choosingRecipient = true } }
         #endif
         .sheet(isPresented: $choosingRecipient) {
-            RecipientPicker(groups: groups, friends: friends, selection: selection) { group in
+            RecipientPicker(groups: groups, friends: friends, selection: selection, choseStory: story) {
+                selection = nil
+                storyChosen = true
+                session.photoReview = nil
+            } chooseGroup: { group in
                 selection = .group(group.id)
+                storyChosen = false
                 session.photoReview = group
             } chooseFriend: { friend in
                 selection = .direct(friend.id)
+                storyChosen = false
                 approvedTimer = friend.policy
                 session.photoReview = nil
                 retry += 1
@@ -250,11 +260,13 @@ struct ReviewView: View {
 
     private var sideControls: some View {
         VStack(alignment: .trailing, spacing: 2) {
-            ForEach(Retention.allCases, id: \.self) { item in
-                option(item)
+            if !story {
+                ForEach(Retention.allCases, id: \.self) { item in
+                    option(item)
+                }
             }
             if let video { videoOptions(video) }
-            else if policy != .saved { timerMenu }
+            else if !story, policy != .saved { timerMenu }
         }
         .shadow(color: .black.opacity(0.55), radius: 3, y: 1)
         .background(.black.opacity(0.45), in: RoundedRectangle(cornerRadius: 24))
@@ -285,6 +297,7 @@ struct ReviewView: View {
                         Text("Sending paused. Check group details.").notice()
                     }
                 }
+                if story, let obstacle = session.storyObstacle { Text(obstacle).notice() }
                 if let video, video.soundLost {
                     Text("Recording stopped because the microphone was interrupted.").notice()
                 }
@@ -349,8 +362,9 @@ struct ReviewView: View {
 
     private var sendButton: some View {
         let label = title.map { "Send to \($0)" } ?? "Send"
-        let details = [group?.count ?? title, policy.label, savedTimer?.duration.label,
-                       video.map { $0.playback == .loop ? "Loop" : "Play once" },
+        let details = [story ? "My Story, \(session.shelf.audienceLabel)" : group?.count ?? title,
+                       story ? nil : policy.label, savedTimer?.duration.label,
+                       story ? nil : video.map { $0.playback == .loop ? "Loop" : "Play once" },
                        video.map { $0.muted ? "Muted" : "Sound on" }]
             .compactMap { $0 }.joined(separator: ", ")
         return Button(action: send) {
@@ -384,7 +398,8 @@ struct ReviewView: View {
     }
 
     private var recipient: some View {
-        RecipientLabel(text: pickerLabel, chosen: title != nil, isGroup: group != nil, emoji: group?.emoji, choosable: replyTo == nil)
+        RecipientLabel(text: pickerLabel, chosen: title != nil, isGroup: group != nil, isStory: story, emoji: group?.emoji,
+                       choosable: replyTo == nil)
     }
 
     private var timerMenu: some View {
@@ -468,22 +483,8 @@ struct ReviewView: View {
     }
 
     @ViewBuilder private func videoOptions(_ video: VideoReview) -> some View {
-        let looping = video.playback == .loop
-        Button {
-            video.playback = looping ? .once : .loop
-            playbackHint = looping ? "Play once" : "Loop"
-            if !looping && !video.playing { video.replay() }
-        } label: {
-            Image(systemName: looping ? "repeat" : "play.circle")
-                .font(.system(size: 27, weight: .medium))
-                .frame(width: 48, height: 48).contentShape(Rectangle())
-        }
-        .accessibilityLabel(looping ? "Loop" : "Play once")
-        .accessibilityValue("\(Double(video.draft.durationMS) / 1_000, specifier: "%g") seconds")
-        .accessibilityHint(looping ? "Change to Play once" : "Change to Loop")
-        .overlay(alignment: .trailing) {
-            if let playbackHint { ChoiceHint(text: playbackHint, screen: screen.width) }
-        }
+        // A story always plays once, and then the next one.
+        if !story { playbackChoice(video) }
         Button { video.toggleMute() } label: {
             Image(systemName: video.muted ? "speaker.slash.fill" : "speaker.wave.2.fill")
                 .font(.system(size: 23, weight: .medium))
@@ -504,9 +505,35 @@ struct ReviewView: View {
         }
     }
 
+    private func playbackChoice(_ video: VideoReview) -> some View {
+        let looping = video.playback == .loop
+        return Button {
+            video.playback = looping ? .once : .loop
+            playbackHint = looping ? "Play once" : "Loop"
+            if !looping && !video.playing { video.replay() }
+        } label: {
+            Image(systemName: looping ? "repeat" : "play.circle")
+                .font(.system(size: 27, weight: .medium))
+                .frame(width: 48, height: 48).contentShape(Rectangle())
+        }
+        .accessibilityLabel(looping ? "Loop" : "Play once")
+        .accessibilityValue("\(Double(video.draft.durationMS) / 1_000, specifier: "%g") seconds")
+        .accessibilityHint(looping ? "Change to Play once" : "Change to Loop")
+        .overlay(alignment: .trailing) {
+            if let playbackHint { ChoiceHint(text: playbackHint, screen: screen.width) }
+        }
+    }
+
     private func send() {
         guard ready, !sending else { return }
         sending = true
+        if story {
+            Task {
+                defer { sending = false }
+                await session.postStory()
+            }
+            return
+        }
         // Saved photos use the chat timer. Keep the chosen viewing time for switching back.
         let viewingSeconds = policy == .saved ? nil : seconds
         Task { [friend, group, policy, savedTimer, video, thread] in
@@ -546,6 +573,7 @@ struct RecipientLabel: View {
     let text: String
     let chosen: Bool
     let isGroup: Bool
+    var isStory = false
     var emoji: String?
     let choosable: Bool
 
@@ -554,6 +582,8 @@ struct RecipientLabel: View {
             Group {
                 if let emoji {
                     Text(verbatim: emoji).font(.system(size: 17))
+                } else if isStory {
+                    Image(systemName: "rectangle.stack.fill")
                 } else if isGroup {
                     Image(systemName: "person.2.fill")
                 } else if chosen {

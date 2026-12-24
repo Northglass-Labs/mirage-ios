@@ -20,7 +20,24 @@ enum VideoParts {
         let size = try input.seekToEnd()
         guard size > 0, size <= UInt64(maximumClearSize) else { throw Failure.invalidSize }
         try input.seek(toOffset: 0)
-        let total = Int(size)
+        let sealed = try seal(total: Int(size), in: root, id: id) { try input.read(upToCount: $0.count) }
+        guard try input.seekToEnd() == size else {
+            try? FileManager.default.removeItem(at: root.appending(path: sealed.assetID.uuidString))
+            throw Failure.invalidSize
+        }
+        return sealed
+    }
+
+    /// The clear bytes stay in memory.
+    static func seal(_ bytes: Data, in root: URL, id: UUID) throws -> SealedVideo {
+        guard !bytes.isEmpty, bytes.count <= maximumClearSize else { throw Failure.invalidSize }
+        return try seal(total: bytes.count, in: root, id: id) {
+            bytes.dropFirst($0.lowerBound).prefix($0.count)
+        }
+    }
+
+    /// Asks for one part after the other.
+    private static func seal(total: Int, in root: URL, id: UUID, read: (Range<Int>) throws -> Data?) throws -> SealedVideo {
         let stride = VideoManifest.clearPartSize
         let count = (total + stride - 1) / stride
         let key = SymmetricKey(size: .bits256)
@@ -35,8 +52,8 @@ enum VideoParts {
         for index in 0..<count {
             try Task.checkCancellation()
             try autoreleasepool {
-                let length = min(stride, total - index * stride)
-                guard let data = try input.read(upToCount: length), data.count == length else {
+                let start = index * stride, length = min(stride, total - start)
+                guard let data = try read(start..<(start + length)), data.count == length else {
                     throw Failure.invalidSize
                 }
                 let aad = header(id, index: index, count: count, total: total)
@@ -47,7 +64,6 @@ enum VideoParts {
                 parts.append(.init(index: index, size: bytes.count, digest: Data(SHA256.hash(data: bytes))))
             }
         }
-        guard try input.seekToEnd() == size else { throw Failure.invalidSize }
         let manifest = VideoManifest(attachmentID: id, parts: parts)
         try manifest.validate()
         complete = true
@@ -74,6 +90,17 @@ enum VideoParts {
             }
         }
         return result
+    }
+
+    /// All of it at once. Only for something as small as a photo.
+    static func read(_ video: SealedVideo, in root: URL, limit: Int) throws -> Data {
+        let total = try video.manifest.validate()
+        guard total <= limit else { throw Failure.invalidSize }
+        var bytes = Data(capacity: total)
+        for start in stride(from: 0, to: total, by: VideoManifest.clearPartSize) {
+            bytes += try read(Int64(start)..<Int64(min(total, start + VideoManifest.clearPartSize)), from: video, in: root)
+        }
+        return bytes
     }
 
     /// A receiver must authenticate every part before the video joins the chat. The Signal

@@ -58,12 +58,16 @@ final class FriendLinkRoutingTests: XCTestCase {
         }
         let item = try XCTUnwrap(chats)
         let buttons = (item.leftBarButtonItems ?? []) + (item.rightBarButtonItems ?? [])
-        XCTAssertEqual(buttons.map(\.accessibilityLabel), ["Settings", "Add Friend", "New Group"])
-        for (button, screen) in zip(buttons, [Screen.settings, .add, .newGroup]) {
+        XCTAssertEqual(buttons.map(\.accessibilityLabel), ["Settings", "Add"])
+        let menu = try XCTUnwrap(buttons.last?.menu).children.compactMap { $0 as? UIAction }
+        XCTAssertEqual(menu.map(\.title), ["Add Friend", "New Group"])
+        XCTAssertNil(buttons.last?.primaryAction, "A tap has to open the menu")
+        let actions = [try XCTUnwrap(buttons.first?.primaryAction)] + menu
+        XCTAssertEqual(actions.count, 3)
+        for (action, screen) in zip(actions, [Screen.settings, .add, .newGroup]) {
             session.path = []
-            let action = try XCTUnwrap(button.primaryAction)
-            action.performWithSender(button, target: nil)
-            action.performWithSender(button, target: nil)
+            action.performWithSender(nil, target: nil)
+            action.performWithSender(nil, target: nil)
             XCTAssertEqual(session.path, [screen], "A fast second tap must not open it twice")
         }
     }

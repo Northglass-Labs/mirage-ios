@@ -312,12 +312,16 @@ struct MessageRow: View {
         } else { marker.accessibilityActions { spokenActions } }
     }
 
-    private func quote(_ reply: ItemReference) -> some View {
-        let original = session.original(of: reply, in: item.conversation)
-        return Quote(original: original, name: original.map(session.authorName), bright: item.outgoing)
-            .contentShape(Rectangle())
-            .onTapGesture { if idle, let original { controls.jump = original.id } }
-            .accessibilityHint(original == nil ? "" : "Shows the original message")
+    @ViewBuilder private func quote(_ reply: ItemReference) -> some View {
+        if item.answersStory == true {
+            Quote(original: nil, story: session.story(reply), answersStory: true, name: session.storyName(of: reply.author), bright: item.outgoing)
+        } else {
+            let original = session.original(of: reply, in: item.conversation)
+            Quote(original: original, name: original.map(session.authorName), bright: item.outgoing)
+                .contentShape(Rectangle())
+                .onTapGesture { if idle, let original { controls.jump = original.id } }
+                .accessibilityHint(original == nil ? "" : "Shows the original message")
+        }
     }
 
     /// What the marks in the bubble mean, for VoiceOver.

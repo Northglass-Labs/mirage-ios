@@ -29,6 +29,8 @@ struct VideoSend: Codable, Sendable {
         var packet: ControlPacket?
         // What to seal, with the video's key. Missing once the packet is final.
         var descriptor: VideoDescriptor?
+        /// Left out of a story after the relay had heard of it.
+        var dropped: Bool?
 
         func envelope(_ manifest: VideoManifest, expiry: Int64) -> Envelope? {
             guard var delivery = packet?.delivery(to: peer.id, id: deliveryID, expiresAt: expiry,
@@ -53,7 +55,13 @@ struct VideoSend: Codable, Sendable {
     var lastPart: Int?
     var submitted = false
     var admitted: Bool?
+    /// The audience of this story is fixed, because the relay may know it. Friends can still drop out.
+    var reserving: Bool?
     var retry = VideoRetry()
+
+    var isStory: Bool { needs == .stories }
+    /// Everyone who is part of the commit.
+    var active: [Copy] { copies.filter { $0.dropped != true } }
 
     /// Everyone still waiting for it is known to have a full inbox.
     func isRefused(by full: Set<UUID>) -> Bool {
@@ -63,16 +71,22 @@ struct VideoSend: Codable, Sendable {
     // Only a confirmed success guarantees the relay skips this copy.
     // A lost reply or a conflicting inbox may still leave a pending grant.
     private func relaySkips(_ copy: Copy) -> Bool {
-        batch != nil && admitted == true && progress.recipients[copy.peer.id] == .sent
+        (batch != nil || isStory) && admitted == true && progress.recipients[copy.peer.id] == .sent
     }
 
-    var isSealed: Bool { copies.allSatisfy { $0.packet != nil } }
+    var isSealed: Bool { active.allSatisfy { $0.packet != nil } }
 
     /// Return the sessions to save together with these packets.
-    mutating func seal(_ manifest: VideoManifest, records: SignalRecords) throws -> SignalRecords {
+    mutating func seal(_ manifest: VideoManifest, story: Story?, records: SignalRecords) throws -> SignalRecords {
         let pins = Dictionary(uniqueKeysWithValues: copies.map { ($0.peer.id, $0.peer.identityKey) })
         let engine = SignalEngine(id: sender.id, records: records, pins: pins)
-        for index in copies.indices where copies[index].packet == nil {
+        for index in copies.indices where copies[index].packet == nil && copies[index].dropped != true {
+            if isStory {
+                guard let story else { throw VideoDescriptor.Failure.invalidDescriptor }
+                let packet = StoryPacket(story, to: copies[index].peer.id, delivery: copies[index].deliveryID)
+                copies[index].packet = try packet.sealed(by: engine)
+                continue
+            }
             guard let descriptor = copies[index].descriptor else { throw VideoDescriptor.Failure.invalidDescriptor }
             copies[index].packet = try descriptor.sealed(by: engine)
             let digest = try copies[index].envelope(manifest, expiry: expiresAt)?.digest(sender: sender.id)
@@ -84,7 +98,7 @@ struct VideoSend: Codable, Sendable {
     /// The relay admitted nothing, so the next commit can use newer packets.
     mutating func unseal() {
         submitted = false
-        for index in copies.indices where copies[index].descriptor != nil {
+        for index in copies.indices where isStory || copies[index].descriptor != nil {
             copies[index].packet = nil
             batch?.entries[index].digest = nil
         }
@@ -95,11 +109,16 @@ struct VideoSend: Codable, Sendable {
     }
 
     func awaitsConfirmation(in state: LocalState) -> Bool {
-        copies.contains { !relaySkips($0) && state.awaitsFriendConfirmation($0.peer.id) }
+        !isStory && copies.contains { !relaySkips($0) && state.awaitsFriendConfirmation($0.peer.id) }
     }
 
     func authorized(in state: LocalState, manifest: VideoManifest) -> Bool {
         guard isSealed || !submitted else { return false }
+        if isStory {
+            guard state.stories.values.contains(where: { $0.message == messageID && $0.author == sender.id }) else { return false }
+            // Its other friends were dropped by now. A commit that may have arrived is repeated as it was.
+            return submitted ? uploadID != nil : !active.isEmpty
+        }
         if let batch, submitted || admitted == true {
             // Retrying must send the entire original commit, including every
             // already-delivered packet. Never rebuild a batch from today's roster.
@@ -178,6 +197,9 @@ extension LocalState {
             history[id]?.status = send.progress.status
             if send.batch != nil { history[id]?.progress = send.progress }
         }
+        for (peer, status) in send.progress.recipients where stories[id]?.recipients?[peer] != nil {
+            stories[id]?.recipients?[peer] = status
+        }
         if send.batch == nil {
             statuses[send.messageID]?.status = send.progress.status
             trimStatuses()
@@ -186,7 +208,7 @@ extension LocalState {
             videoOutbox[id] = send
         } else {
             videoOutbox[id] = nil
-            if videos[id] == nil { videoAssets[id] = nil }
+            if videos[id] == nil, stories[id] == nil { videoAssets[id] = nil }
         }
     }
 
@@ -214,6 +236,8 @@ extension LocalState {
                 guard canJudge(group, ready: ready), groups[group]?.pendingPolicy == nil,
                       pendingGroupChanges?[group] == nil else { continue }
             }
+            trimStory(id)
+            guard let send = videoOutbox[id] else { continue }
             guard let manifest = videoAssets[id], !send.authorized(in: self, manifest: manifest) else { continue }
             failVideo(id, now: now, review: true)
         }
@@ -249,11 +273,22 @@ private struct VideoReservation: Encodable {
     let recipient: String?
     let deliveryID: String?
     let expiresAt: Int64?
+    let story: Audience?
+
+    struct Audience: Encodable {
+        struct Entry: Encodable { let recipient: String; let deliveryID: String }
+        let expiresAt: Int64
+        let entries: [Entry]
+    }
 
     init(send: VideoSend, manifest: VideoManifest) {
         self.manifest = manifest
         batch = send.batch
-        let direct = batch == nil ? send.copies.first : nil
+        // The same list each time, even if someone has dropped out since.
+        story = !send.isStory ? nil : Audience(expiresAt: send.expiresAt, entries: send.copies.map {
+            Audience.Entry(recipient: $0.peer.id.relayID, deliveryID: $0.deliveryID.relayID)
+        })
+        let direct = batch == nil && story == nil ? send.copies.first : nil
         messageID = direct == nil ? nil : send.messageID.relayID
         recipient = direct?.peer.id.relayID
         deliveryID = direct?.deliveryID.relayID
@@ -323,17 +358,22 @@ struct VideoTransfer: Sendable {
             }) {
                 return .cancel(cancellation.key)
             }
-            let send = sends(submitted: false, in: state, ready: ready, now: now)
-                .min { $0.value.deadline < $1.value.deadline }
-            let receive = state.videoInbox.filter {
-                $0.value.retry.after <= now && $0.value.descriptor != nil
+            let sends = sends(submitted: false, in: state, ready: ready, now: now)
+            let receives = state.videoInbox.filter {
+                $0.value.retry.after <= now && ($0.value.descriptor != nil || state.stories[$0.key]?.loads == true)
                     && state.canJudge($0.value.groupID, ready: ready)
-            }.min { $0.value.envelope.expiresAt < $1.value.envelope.expiresAt }
-            if let (id, item) = receive, item.envelope.expiresAt <= (send?.value.deadline ?? .max) {
-                return .download(id, item)
             }
-            if let (id, item) = send, let manifest = state.videoAssets[id] {
-                return .upload(id, item, manifest)
+            // Nobody waits for a story as for a message. One that is being watched loads by itself.
+            for stories in [false, true] {
+                let send = sends.filter { $0.value.isStory == stories }.min { $0.value.deadline < $1.value.deadline }
+                let receive = receives.filter { ($0.value.story == true) == stories }
+                    .min { $0.value.envelope.expiresAt < $1.value.envelope.expiresAt }
+                if let (id, item) = receive, item.envelope.expiresAt <= (send?.value.deadline ?? .max) {
+                    return .download(id, item)
+                }
+                if let (id, item) = send, let manifest = state.videoAssets[id] {
+                    return .upload(id, item, manifest)
+                }
             }
             return nil
         }
@@ -453,12 +493,40 @@ struct VideoTransfer: Sendable {
         return nil
     }
 
+    /// Loads the next part of a story now. Returns how much of it is here.
+    func load(_ id: UUID, account: Account, clock: SyncTime) async throws -> Double {
+        guard let item = try await vault.inspect({ state, _ in state.videoInbox[id] }),
+              let manifest = item.envelope.videoManifest else { throw Viewer.Failure.unavailable }
+        var full = Set<UUID>()
+        if let error = try await run(.download(id, item), account: account, clock: clock, ready: [], full: &full) {
+            // Only the relay's answer to the acknowledgement can be missing then. The next sync repeats it.
+            guard try await vault.inspect({ state, _ in state.videoAssets[id] != nil }) else { throw error }
+            return 1
+        }
+        let directory = try vault.videoFiles.staging.appending(path: id.uuidString)
+        let missing = manifest.parts.filter {
+            !FileManager.default.fileExists(atPath: directory.appending(path: "\($0.index).part").path)
+        }
+        return missing.count == manifest.parts.count ? 1 : 1 - Double(missing.count) / Double(manifest.parts.count)
+    }
+
     /// Returns everyone whose inbox had no room.
-    private func upload(_ id: UUID, send: VideoSend, manifest: VideoManifest, account: Account,
+    private func upload(_ id: UUID, send queued: VideoSend, manifest: VideoManifest, account: Account,
                         client: Relay, clock: SyncTime) async throws -> Set<UUID> {
-        guard try await vault.transaction({ state -> Bool in
+        var send = queued
+        if send.isStory, send.uploadID == nil {
+            let supported = send.reserving == true ? [] : try await client.supporting(send.copies.map(\.peer.id), .stories)
+            guard let settled = try await vault.transaction({ state -> VideoSend? in
+                try state.requireCurrentAccount(account)
+                return state.settleStoryAudience(id, supported: supported, now: clock.milliseconds)
+            }) else { return [] }
+            send = settled
+        }
+        guard try await vault.transaction({ [send] state -> Bool in
             try state.requireCurrentAccount(account)
             guard state.videoOutbox[id]?.messageID == send.messageID else { return false }
+            state.trimStory(id)
+            guard let send = state.videoOutbox[id] else { return false }
             guard send.deadline > clock.milliseconds, send.authorized(in: state, manifest: manifest) else {
                 state.failVideo(id, now: clock.milliseconds, review: send.deadline > clock.milliseconds)
                 return false
@@ -470,7 +538,9 @@ struct VideoTransfer: Sendable {
             status = try await client.post(.videoStatus, ["uploadID": upload.relayID], as: UploadStatus.self)
         } else {
             // The relay never learns the format. It can enforce version 2 only past 64 parts.
-            if send.needs == .build7 {
+            if send.isStory {
+                // Asked above.
+            } else if send.needs == .build7 {
                 guard try await client.videoSupport(send.copies.map(\.peer.id), needs: .build7)
                 else { throw Failure.unsupported }
             } else if send.batch != nil, !send.isSealed {
@@ -488,8 +558,9 @@ struct VideoTransfer: Sendable {
               status.missing.allSatisfy(manifest.parts.indices.contains),
               !send.submitted || status.missing.isEmpty,
               send.lastPart == nil || send.lastPart != status.missing.first else { throw Relay.Failure.invalidResponse }
-        let current = try await vault.transaction { state -> VideoSend? in
+        let current = try await vault.transaction { [send] state -> VideoSend? in
             try state.requireCurrentAccount(account)
+            state.trimStory(id)
             guard var current = state.videoOutbox[id], current.messageID == send.messageID else { return nil }
             current.uploadID = status.uploadID
             current.deadline = min(current.deadline, status.deadline)
@@ -506,7 +577,7 @@ struct VideoTransfer: Sendable {
             }
             if status.missing.isEmpty {
                 // Save the packets with this mark and their sessions. A relaunch then sends the same ones.
-                guard let records = try? current.seal(manifest, records: state.records) else {
+                guard let records = try? current.seal(manifest, story: state.stories[id], records: state.records) else {
                     state.videoOutbox[id] = current
                     state.failVideo(id, now: clock.milliseconds, review: true)
                     return nil
@@ -525,7 +596,7 @@ struct VideoTransfer: Sendable {
             try await client.uploadPart(bytes, uploadID: status.uploadID, index: index) { sent in
                 report?(id, manifest.fraction(of: done + min(Int(sent), bytes.count)))
             }
-            try await vault.transaction { state in
+            try await vault.transaction { [send] state in
                 try state.requireCurrentAccount(account)
                 guard state.videoOutbox[id]?.messageID == send.messageID else { return }
                 state.videoOutbox[id]?.lastPart = index
@@ -533,19 +604,20 @@ struct VideoTransfer: Sendable {
             }
             return []
         } else {
-            let copies = current.copies.compactMap { $0.envelope(manifest, expiry: send.expiresAt) }
+            let active = current.active
+            let copies = active.compactMap { $0.envelope(manifest, expiry: send.expiresAt) }
             let request = VideoCommit(uploadID: status.uploadID.relayID, batch: current.batch, deliveries: copies)
             let reply = try await client.post(.videoCommit, request, as: VideoResults.self)
-            guard reply.results.map(\.deliveryID) == send.copies.map(\.deliveryID),
+            guard reply.results.map(\.deliveryID) == active.map(\.deliveryID),
                   reply.results.allSatisfy({ [204, 409, 429, 500, 503].contains($0.status) })
             else { throw Relay.Failure.invalidResponse }
-            let full = Set(zip(send.copies, reply.results).filter { $1.status == 429 }.map(\.0.peer.id))
-            try await vault.transaction { state in
+            let full = Set(zip(active, reply.results).filter { $1.status == 429 }.map(\.0.peer.id))
+            try await vault.transaction { [send] state in
                 try state.requireCurrentAccount(account)
                 guard var current = state.videoOutbox[id], current.messageID == send.messageID else { return }
                 current.admitted = true
                 current.forgetKey()
-                for (copy, result) in zip(send.copies, reply.results) {
+                for (copy, result) in zip(active, reply.results) {
                     switch result.status {
                     case 204: current.progress.finish(copy.peer.id, status: .sent)
                     case 409: current.progress.finish(copy.peer.id, status: .failed)
@@ -554,7 +626,8 @@ struct VideoTransfer: Sendable {
                 }
                 if current.progress.queued > 0 {
                     // Asking again costs no quota. A full inbox may take a while to drain.
-                    current.retry.hold(now: clock.milliseconds, for: full.isEmpty ? 2_000 : 10_000)
+                    // A story repeats everyone's message each time, and nobody waits for it.
+                    current.retry.hold(now: clock.milliseconds, for: full.isEmpty ? 2_000 : send.isStory ? 300_000 : 10_000)
                 }
                 state.updateVideo(id, send: current)
             }

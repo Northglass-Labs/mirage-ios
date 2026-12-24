@@ -28,6 +28,8 @@ The [Mirage iOS repository](https://github.com/Northglass-Labs/mirage-ios) conta
 
 **24 December 2026 · 0.1.1 (12).** Fixes the camera, which stayed blank after visiting another page.
 
+**24 December 2026 · 0.1.1 (13).** Adds stories: photos and videos for chosen friends for 24 hours, with views, hearts and answers. Puts adding a friend and making a group behind one button, centers the titles of Chats and Stories, and declares that the app uses only exempt encryption.
+
 ## Emoji data
 
 The [emoji list](ios/Mirage/Chat/Emoji.json) is made from Unicode Emoji 17.0 and CLDR 48 data, copyright © 1991–2026 Unicode, Inc., under the [Unicode License v3](ios/Mirage/Settings.bundle/Unicode.plist). The license is also in iOS Settings under **Apps → Mirage → Unicode license**.

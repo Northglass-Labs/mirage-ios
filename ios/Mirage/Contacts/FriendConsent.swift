@@ -244,6 +244,10 @@ extension LocalState {
             finishGroupSend(send.batch.messageID, peer: nil, status: .failed, review: true)
         }
         for (id, send) in videoOutbox where send.progress.recipients[peer] == .queued {
+            if send.isStory {
+                trimStory(id)
+                continue
+            }
             // A submitted group commit predates this pending receipt. Its
             // exact retry still checks the original cards and generations.
             if let batch = send.batch, send.submitted || canMessage(peer, in: .group(batch.groupID)) { continue }

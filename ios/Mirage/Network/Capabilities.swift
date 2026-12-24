@@ -5,6 +5,7 @@ enum Capability: Int, Codable, Sendable {
     case video = 1
     /// 1080p at 30 fps, clips past a minute or 64 parts, and new encrypted payloads.
     case build7 = 2
+    case stories = 3
 }
 
 extension VideoMetadata {
@@ -35,8 +36,8 @@ extension Relay {
             } catch Failure.status(404) {
                 return []
             } catch Failure.status(400) where level != .video {
-                // A relay from before Build 7. Friends can still send 4K if they see version 1.
-                _ = try await supporting([], .video)
+                // An older relay. Friends can still send what it knows if they see an earlier version.
+                _ = try await supporting([], level == .stories ? .build7 : .video)
                 return []
             }
         } while !rest.isEmpty
@@ -52,20 +53,30 @@ extension Exchange {
     /// Advertise this version and remember who else has it. Nobody loses a version,
     /// so ask again only about the others.
     func syncCapabilities(account: Account) async throws {
-        let unknown = try await vault.inspect { state, _ in
+        let (friends, unknown) = try await vault.inspect { state, _ in
             try state.requireCurrentAccount(account)
-            return state.peersWithoutBuild7
+            return (state.friendsWithoutStories, state.peersWithoutBuild7)
         }
-        let found = try await relay.authenticated(account).supporting(unknown, .build7)
+        let client = relay.authenticated(account)
+        let newest = try await client.supporting(friends, .stories)
+        let rest = unknown.filter { !newest.contains($0) }
+        let found = rest.isEmpty ? newest : try await client.supporting(rest, .build7).union(newest)
         guard !found.isEmpty else { return }
         try await vault.transaction { state in
             try state.requireCurrentAccount(account)
             state.build7Peers = (state.build7Peers ?? []).union(found)
+            if !newest.isEmpty { state.storyPeers = (state.storyPeers ?? []).union(newest) }
         }
     }
 }
 
 private extension LocalState {
+    // Nobody else ever gets a story.
+    var friendsWithoutStories: [UUID] {
+        contacts.values.filter { $0.isFriend && !$0.changed }.map(\.card.id).filter { storyPeers?.contains($0) != true }
+            .sorted { $0.uuidString < $1.uuidString }
+    }
+
     // Group members are not always friends.
     var peersWithoutBuild7: [UUID] {
         var peers = Set(contacts.values.filter(\.isFriend).map(\.card.id))

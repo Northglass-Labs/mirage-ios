@@ -88,6 +88,8 @@ struct ChatItem: Identifiable, Codable, Sendable, Equatable {
     var marks: [UUID: ItemTimes]?
     // What a text answers. The original keeps its own timer, so nothing of it is copied here.
     var reply: ItemReference?
+    // The reply is about a story, which `history` never has.
+    var answersStory: Bool?
     var openedCount: Int { openedBy?.count ?? 0 }
 
     var conversation: ConversationID { group.map { .group($0.groupID) } ?? .direct(peer) }

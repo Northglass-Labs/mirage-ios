@@ -14,6 +14,9 @@ struct ChatEvent: Codable, Sendable {
         case marks([ItemMark], icon: GroupEmoji? = nil, name: Username? = nil)
         // Only in a group. Builds before 10 drop it.
         case friendOffer(FriendOffer)
+        // Only between people with Stories. Never held: each names a story that is here or gone.
+        case storyResponses([StoryResponse])
+        case storiesDeleted([UUID])
     }
 
     private static let prefix = Data("mirage-chat-event-v1\0".utf8)
@@ -148,6 +151,7 @@ extension LocalState {
         case .marks: return false
         case .friendOffer(let offer):
             return pendingFriendRequests?[offer.id] != nil && reaches(pending) && pending.expiresAt > now
+        case .storyResponses, .storiesDeleted: return reaches(pending) && pending.expiresAt > now
         case .savedConfirmed:
             // A packet that may have been sent already is only sent again. It isn't another answer.
             return reaches(pending) && pending.expiresAt > now && build7Peers?.contains(pending.peer) == true
@@ -168,6 +172,8 @@ extension LocalState {
             case .savedConfirmed(let notices):
                 if notices == nil || !reaches(pending) || pending.expiresAt <= now { pendingEvents?[key] = nil }
             case .marks: pendingEvents?[key] = nil
+            case .storyResponses, .storiesDeleted:
+                if !reaches(pending) || pending.expiresAt <= now { pendingEvents?[key] = nil }
             case .friendOffer(let offer):
                 guard pendingFriendRequests?[offer.id] == nil || !reaches(pending) || pending.expiresAt <= now else { continue }
                 withdraw(offer, key: key)
@@ -199,7 +205,7 @@ extension LocalState {
             packet = frozen
         } else {
             switch pending.kind {
-            case .reaction, .marks, .friendOffer: break
+            case .reaction, .marks, .friendOffer, .storyResponses, .storiesDeleted: break
             case .saved, .savedConfirmed:
                 // It may have waited for most of its day.
                 pending.renew(now: now)
@@ -246,7 +252,7 @@ extension LocalState {
         } catch {
             // A save notice comes again in a new delivery. The others have only this one.
             switch event.kind {
-            case .reaction, .marks, .friendOffer: throw error
+            case .reaction, .marks, .friendOffer, .storyResponses, .storiesDeleted: throw error
             case .saved, .savedConfirmed: return true
             }
         }
@@ -269,6 +275,12 @@ extension LocalState {
             adopt(name, from: peer, now: now)
             if case .group(let id) = event.thread { adopt(icon, for: id, from: peer, now: now) }
             acceptMarks(marks, from: peer, in: event.thread, until: expiry, now: now, ready: ready)
+            return true
+        case .storyResponses(let responses):
+            if event.groupID == nil, contact.isFriend { acceptStoryResponses(responses, from: peer, now: now) }
+            return true
+        case .storiesDeleted(let messages):
+            if event.groupID == nil, contact.isFriend { acceptStoryDeletion(messages, from: peer, now: now) }
             return true
         }
         let held = HeldEvent(event: event, generation: contact.suspensionGeneration)
@@ -320,11 +332,11 @@ extension LocalState {
             guard canMessage(peer, in: .group(group)) else { return arriving?.contains(peer) == false }
             review(offer, from: peer, in: group, now: now)
             return true
-        case .savedConfirmed, .marks: return true
+        case .savedConfirmed, .marks, .storyResponses, .storiesDeleted: return true
         }
         guard let item = item(reference, in: event.thread) else {
             let expected = arriving?.contains(reference.author) ?? true
-            return !expected && !videoInbox.values.contains { $0.sender.id == reference.author }
+            return !expected && !videoInbox.values.contains { $0.sender.id == reference.author && $0.story != true }
         }
         guard item.available(at: Date(timeIntervalSince1970: Double(now) / 1000)), shares(item, with: peer) else {
             // The check that lets this phone trust them may be one of the deliveries it couldn't take.

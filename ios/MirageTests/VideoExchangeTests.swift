@@ -39,11 +39,15 @@ actor VideoMailbox {
     private(set) var fetches = 0
     private(set) var advertised: [String: Int] = [:]
     private var older = Set<String>()
+    private var withoutStories = Set<String>()
     private var withheld = Set<String>()
 
     /// This account last opened Mirage on Build 6.
     func downgrade(_ peer: UUID) { older.insert(peer.relayID) }
     func upgrade(_ peer: UUID) { older.remove(peer.relayID) }
+    /// This account last opened Mirage on Build 12.
+    func withoutStories(_ peer: UUID) { withoutStories.insert(peer.relayID) }
+    func withStories(_ peer: UUID) { withoutStories.remove(peer.relayID) }
     func restore(_ fault: String) { faults.remove(fault) }
     /// Leave this delivery out of the listing for now.
     func withhold(_ delivery: UUID) { withheld.insert(delivery.relayID) }
@@ -60,6 +64,12 @@ actor VideoMailbox {
     /// Digests left out of a reservation are checked against their packets alone.
     private func matches(_ reservation: Data, _ body: Object, sender: String) throws -> Bool {
         let reserved = try XCTUnwrap(JSONSerialization.jsonObject(with: reservation) as? Object)
+        if let story = reserved["story"] as? Object {
+            let entries = try XCTUnwrap(story["entries"] as? [Object]).map { [$0["recipient"], $0["deliveryID"]] as? [String] }
+            let copies = try XCTUnwrap(body["deliveries"] as? [Object]).map { [$0["recipient"], $0["deliveryID"]] as? [String] }
+            XCTAssertEqual(entries.map { $0?[0] ?? "" }, entries.map { $0?[0] ?? "" }.sorted())
+            return body["batch"] == nil && copies == entries.filter { copies.contains($0) }
+        }
         guard let expected = reserved["batch"] as? Object else { return body["batch"] == nil }
         var actual = try XCTUnwrap(body["batch"] as? Object)
         let entries = try XCTUnwrap(actual["entries"] as? [Object])
@@ -74,12 +84,29 @@ actor VideoMailbox {
         return NSDictionary(dictionary: actual).isEqual(to: expected)
     }
 
+    /// The same commit again. Friends of a story can be missing from it by now.
+    private func repeats(_ earlier: Data, _ body: Object) throws -> Bool {
+        let first = try XCTUnwrap(JSONSerialization.jsonObject(with: earlier) as? Object)
+        guard body["batch"] == nil, let known = first["deliveries"] as? [NSDictionary],
+              let copies = body["deliveries"] as? [NSDictionary], known.count > 1
+        else { return NSDictionary(dictionary: first).isEqual(to: body) }
+        return copies.allSatisfy(known.contains)
+    }
+
     /// An upload from before this relay existed, with all its parts.
     func resume(_ target: UUID, reservation: Data, parts stored: [Int: Data]) {
         open.insert(target.relayID)
         reservations[target.relayID] = reservation
         parts[target.relayID] = stored
     }
+
+    /// How many deliveries wait for these people.
+    func waiting(for people: UUID...) -> Int {
+        messages.values.count { row in people.contains { $0.relayID == row["recipient"] as? String } }
+    }
+
+    /// Its parts are gone, as after its day.
+    func lose(_ delivery: UUID) { unavailable.insert(delivery.relayID) }
 
     func redeliver(_ envelope: Envelope) throws {
         delivered[envelope.deliveryID] = parts[upload]
@@ -145,7 +172,8 @@ actor VideoMailbox {
                 try await action?()
                 if faults.remove("legacy") != nil { return try json(["supported": Array(ids.dropLast())]) }
             }
-            return try json(["supported": version == 1 ? ids : ids.filter { !older.contains($0) }])
+            let missing = version == 3 ? older.union(withoutStories) : version == 2 ? older : []
+            return try json(["supported": ids.filter { !missing.contains($0) }])
         case "video-reserve", "video-status":
             if route == "video-reserve" {
                 reserves.append(data)
@@ -171,7 +199,8 @@ actor VideoMailbox {
             let target = body["uploadID"] as? String ?? upload
             let reserved = try XCTUnwrap(reservations[target])
             let request = try XCTUnwrap(JSONSerialization.jsonObject(with: reserved) as? Object)
-            let expires = try XCTUnwrap((request["batch"] as? Object ?? request)["expiresAt"] as? Int64)
+            let scope = request["batch"] as? Object ?? request["story"] as? Object ?? request
+            let expires = try XCTUnwrap(scope["expiresAt"] as? Int64)
             let manifest = try XCTUnwrap(request["manifest"] as? Object)
             let all = try XCTUnwrap(manifest["parts"] as? [Object])
             let missing = all.indices.filter { parts[target]?[$0] == nil }
@@ -183,8 +212,8 @@ actor VideoMailbox {
             if faults.remove("lostCommit") != nil { throw URLError(.timedOut) }
             let target = try XCTUnwrap(body["uploadID"] as? String)
             guard try matches(XCTUnwrap(reservations[target]), body, sender: sender),
-                  accepted[target] == nil || accepted[target] == data else { return (409, Data()) }
-            accepted[target] = data
+                  try accepted[target].map({ try repeats($0, body) }) != false else { return (409, Data()) }
+            accepted[target] = accepted[target] ?? data
             let action = onCommit
             onCommit = nil
             try await action?()
@@ -498,7 +527,7 @@ final class VideoExchangeTests: XCTestCase {
         let reads = await mail.reads
         XCTAssertEqual(reads, [0, 1])
         let advertised = await mail.advertised
-        XCTAssertEqual(advertised, [a.id.relayID: 2, b.id.relayID: 2])
+        XCTAssertEqual(advertised, [a.id.relayID: 3, b.id.relayID: 3])
     }
 
     func testNoAckOnCorruptionOrTrustLoss() async throws {

@@ -2,6 +2,10 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+    <!-- It does encrypt, with published algorithms. NO means that Apple needs no document about it, as
+         long as Mirage isn't offered in France. -->
+    <key>ITSAppUsesNonExemptEncryption</key>
+    <false/>
     <key>MirageRelayURL</key>
     <string>$(MIRAGE_RELAY_URL)</string>
     <key>MirageFormerRelayURL</key>

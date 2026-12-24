@@ -19,6 +19,8 @@ struct LocalState: Codable, Sendable {
                 pendingMarks = nil
                 heldMarks = nil
                 sentRecords = nil
+                for asset in stories.keys { removeStory(asset, now: 0) }
+                storyPeers = nil
                 for id in videoInbox.keys { revokeDownload(id) }
                 for (id, send) in videoOutbox {
                     if send.isSealed { videoOutbox[id]?.forgetKey() }
@@ -81,6 +83,19 @@ struct LocalState: Codable, Sendable {
     var silenced: [UUID: Set<UUID>]?
     // Accounts known to accept capability version 2. A send still asks the relay.
     var build7Peers: Set<UUID>?
+    // Friends known to have Stories. Posting still asks the relay.
+    var storyPeers: Set<UUID>?
+    // By their local asset IDs, your own and your friends'. History never has them.
+    private var storyItems: [UUID: Story]?
+    var stories: [UUID: Story] {
+        get { storyItems ?? [:] }
+        set { storyItems = newValue }
+    }
+    private var storyChoices: StorySettings?
+    var storySettings: StorySettings {
+        get { storyChoices ?? StorySettings() }
+        set { storyChoices = newValue }
+    }
     var receipts: [Receipt: Int64] = [:]
     var attachmentIDs: Set<UUID> = []
 
@@ -259,7 +274,7 @@ extension LocalState {
     // Record only authenticated events after checking the peer and deduplication receipts.
     mutating func record(_ content: ChatItem.Content, id: UUID, peer: UUID, issuedAt: Int64,
                          outgoing: Bool, policy: ChatPolicy?, temporaryExpiry: Date? = nil, message: UUID? = nil,
-                         reply: ItemReference? = nil) {
+                         reply: ItemReference? = nil, story: Bool = false) {
         guard history[id] == nil else { return }
         if let policy {
             if !outgoing, policy.revision > 0 {
@@ -275,6 +290,7 @@ extension LocalState {
             history[id]?.directMessage = message
             history[id]?.directGeneration = contacts[peer]?.suspensionGeneration
             history[id]?.reply = reply
+            if story, reply != nil { history[id]?.answersStory = true }
         }
     }
 
@@ -492,6 +508,10 @@ extension LocalState {
         }
         for photo in inbox where photo.snap.retention != .saved && photo.snap.expiresAt <= milliseconds {
             removePhoto(assetID: photo.id)
+        }
+        if let end = sweepStories(now: milliseconds) {
+            let deadline = Date(timeIntervalSince1970: Double(end) / 1000)
+            next = min(next ?? deadline, deadline)
         }
         pruneOpens(now: milliseconds)
         pruneEvents(now: milliseconds)

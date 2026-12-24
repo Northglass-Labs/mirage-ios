@@ -24,18 +24,18 @@ struct HomeView: View {
         } else {
             ZStack(alignment: .bottom) {
                 TabView(selection: $session.page) {
-                    BarPage(title: "Chats", leading: [settings], trailing: [newGroup, addFriend]) { ChatsView() }
+                    BarPage(title: "Chats", leading: [settings], trailing: [add]) { ChatsView() }
                         .ignoresSafeArea().followsAppearance()
                         .background { FullHeightPager() }.tag(HomePage.chats)
                     CaptureView(thread: nil).safeAreaPadding(.bottom, TabBar.height).alwaysDark()
                         .background { FullHeightPager() }.tag(HomePage.camera)
-                    BarPage(title: "Stories") { StoriesView() }
+                    BarPage(title: "Stories", leading: [storySettings]) { StoriesView() }
                         .ignoresSafeArea().followsAppearance()
                         .background { FullHeightPager() }.tag(HomePage.stories)
                 }
                 .tabViewStyle(.page(indexDisplayMode: .never))
                 .ignoresSafeArea(.container)
-                TabBar(page: $session.page, unread: unread, camera: cameraState)
+                TabBar(page: $session.page, unread: unread, news: session.shelf.hasNew, camera: cameraState)
                     // Inside the frame, so that the bar itself reaches the bottom of the screen.
                     .ignoresSafeArea(.container, edges: .bottom)
                     .frame(height: TabBar.height)
@@ -52,8 +52,13 @@ struct HomeView: View {
     }
 
     private var settings: BarButton { BarButton(title: "Settings", icon: "gearshape") { open(.settings) } }
-    private var newGroup: BarButton { BarButton(title: "New Group", icon: "person.2.badge.plus") { open(.newGroup) } }
-    private var addFriend: BarButton { BarButton(title: "Add Friend", icon: "person.badge.plus") { open(.add) } }
+    private var storySettings: BarButton { BarButton(title: "Story Settings", icon: "gearshape") { open(.storySettings) } }
+    private var add: BarButton {
+        BarButton(title: "Add", icon: "plus", menu: [
+            BarButton(title: "Add Friend", icon: "person.badge.plus") { open(.add) },
+            BarButton(title: "New Group", icon: "person.2.badge.plus") { open(.newGroup) }
+        ])
+    }
 
     /// Once, however fast somebody taps.
     private func open(_ screen: Screen) {
@@ -78,11 +83,17 @@ struct HomeView: View {
 private struct BarButton {
     let title: String
     let icon: String
-    let action: () -> Void
+    /// Opens instead of an action.
+    var menu: [BarButton] = []
+    var action: () -> Void = {}
+
+    @MainActor private var command: UIAction {
+        UIAction(title: title, image: UIImage(systemName: icon)) { [action] _ in action() }
+    }
 
     @MainActor var item: UIBarButtonItem {
-        let action = UIAction(title: title, image: UIImage(systemName: icon)) { [action] _ in action() }
-        let item = UIBarButtonItem(primaryAction: action)
+        let item = menu.isEmpty ? UIBarButtonItem(primaryAction: command)
+            : UIBarButtonItem(image: UIImage(systemName: icon), menu: UIMenu(children: menu.map(\.command)))
         // With an image, the bar doesn't show or say the title by itself.
         item.accessibilityLabel = title
         return item
@@ -117,12 +128,10 @@ private struct BarPage<Content: View>: UIViewControllerRepresentable {
         let page = UIHostingController(rootView: root(context)), controller = UINavigationController(rootViewController: page)
         page.view.backgroundColor = .clear
         page.navigationItem.title = title
-        page.navigationItem.largeTitleDisplayMode = .always
         page.navigationItem.leftBarButtonItems = leading.map(\.item)
         // UIKit starts at the edge.
         page.navigationItem.rightBarButtonItems = trailing.reversed().map(\.item)
         controller.view.backgroundColor = Tone.ink.color
-        controller.navigationBar.prefersLargeTitles = true
         controller.navigationBar.tintColor = Tone.glow.color
         // Lists end above the tab bar and scroll below it.
         page.additionalSafeAreaInsets.bottom = TabBar.height
@@ -167,6 +176,7 @@ private struct TabBar: UIViewRepresentable {
     @Environment(\.pageScheme) private var scheme
     @Binding var page: HomePage
     let unread: Int
+    let news: Bool
     let camera: String
 
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -197,6 +207,15 @@ private struct TabBar: UIViewRepresentable {
             if page == self.page, bar.selectedItem !== item { bar.selectedItem = item }
             if page == .chats { item.badgeValue = unread == 0 ? nil : unread > 99 ? "99+" : "\(unread)" }
             if page == .camera { item.accessibilityValue = camera }
+            if page == .stories {
+                // Just a dot. The system's own would be red and as large as a number.
+                item.badgeValue = news ? "●" : nil
+                item.badgeColor = .clear
+                for state in [UIControl.State.normal, .selected] {
+                    item.setBadgeTextAttributes([.foregroundColor: Tone.glow.color, .font: UIFont.systemFont(ofSize: 11)], for: state)
+                }
+                item.accessibilityValue = news ? "New stories" : nil
+            }
         }
     }
 
@@ -207,34 +226,5 @@ private struct TabBar: UIViewRepresentable {
             guard let index = bar.items?.firstIndex(of: item) else { return }
             choose(HomePage.allCases[index])
         }
-    }
-}
-
-private struct StoriesView: View {
-    var body: some View {
-        ScrollView {
-            VStack(spacing: 16) {
-                Horizon()
-                    .frame(width: 200, height: 200)
-                    .clipShape(Circle())
-                    .padding(9)
-                    .overlay {
-                        Circle().stroke(
-                            AngularGradient(colors: [.glow, .violet, .blush, .glow], center: .center),
-                            style: StrokeStyle(lineWidth: 4, lineCap: .round, dash: [161, 10]))
-                            .rotationEffect(.degrees(-45))
-                    }
-                    .shadow(color: .glow.opacity(0.15), radius: 42)
-                    .padding(.bottom, 20)
-                Text("Private stories are coming").font(.title2.bold())
-                Text("Soon you’ll be able to share moments with just the friends you choose.")
-                    .foregroundStyle(Color.muted).lineSpacing(3)
-            }
-            .frame(maxWidth: .infinity)
-            .multilineTextAlignment(.center)
-            .padding(32)
-        }
-        .defaultScrollAnchor(.center, for: .alignment)
-        .background(Color.ink.ignoresSafeArea())
     }
 }

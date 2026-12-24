@@ -14,12 +14,15 @@ enum SyntheticScenario: String {
 
     case reactions, groupReactions, receipts, groupReceipts, saved
     case libraryEmpty, library, libraryFailed
+    case stories, storiesFirst
     case groupLake, groupChanging, groupMedia, groupFail, groupLong
     case videoDenied, videoLens, videoLimit, videoSoundLost, videoLegacy, videoRetry, videoPhotoOnly
     case videoMicrophoneFailure, videoSupportChanged, videoBuild6
     case videoLight, videoLightDenied, videoLandscape, videoLandscapeLight
 
     private var withGroup: Bool { rawValue.hasPrefix("group") }
+    private var withStories: Bool { self == .stories || self == .storiesFirst }
+    private var withChats: Bool { self == .chats || withStories }
     private var withLibrary: Bool { [.libraryEmpty, .library, .libraryFailed].contains(self) }
     private var duplicateNames: Bool { self == .groupNames || self == .groupLong }
     private var title: String {
@@ -99,6 +102,9 @@ enum SyntheticScenario: String {
             case "send", "publish": (204, Data())
             case "list": (200, Data(#"{"entries":[]}"#.utf8))
             case "count": (200, Data(#"{"count":20}"#.utf8))
+            // The one whom the demo doesn't know to have stories hasn't updated yet.
+            case "video-capability" where withStories && String(decoding: request.httpBody ?? Data(), as: UTF8.self).contains(#""version":3"#):
+                (200, Data(#"{"supported":[]}"#.utf8))
             default: try await groups.handle(request, offline: self == .groupOffline)
             }
         }
@@ -110,7 +116,7 @@ enum SyntheticScenario: String {
             let names = withGroup ?
                 ["Maya Chen", "River", "Zoe Kim", "Alex Morgan", "Leo Park"] +
                     (self == .groupMember || duplicateNames ? ["River"] : []) :
-                self == .chats ?
+                withChats ?
                 ["River", "Maya Chen", "Alex Morgan", "Nia Brooks", "Oliver Reed", "Zoe Kim", "Iris Patel", "Leo Park"] :
                 self == .friendReplacement || self == .friendInvalidReplacement ? ["First", "Second"] :
                 self == .friendRequests || self == .friendSelf ? [] : ["River"]
@@ -183,7 +189,7 @@ enum SyntheticScenario: String {
                                  outgoing: true, policy: .initial)
                     state.history[older]?.status = .sent
                 }
-                if self == .chats {
+                if withChats {
                     state.contacts[peers[7]]?.remoteVerified = false
                     for (index, minutes) in [(1, 0), (1, 2), (6, 40_320)] {
                         let id = UUID()
@@ -233,13 +239,14 @@ enum SyntheticScenario: String {
             if self == .receipts || self == .groupReceipts {
                 try await addReceipts(vault, me: me, peers: peers, now: now)
             }
-            if self == .received || self == .blocked || self == .chats || self == .friendViewer {
+            if self == .received || self == .blocked || withChats || self == .friendViewer {
                 try await addPhoto(vault, from: peers[0], to: me, time: now - 420_000, outgoing: false)
             }
-            if self == .chats {
+            if withChats {
                 try await addPhoto(vault, from: me, to: peers[2], time: now - 960_000, outgoing: true)
                 try await addPhoto(vault, from: me, to: peers[4], time: now - 4_080_000, outgoing: true, opened: true)
             }
+            if withStories { try await addStories(vault, me: me, peers: peers, now: now) }
             if self == .mixed {
                 try await addPhoto(vault, from: peers[0], to: me, time: now - 600_000, outgoing: false)
                 try await addPhoto(vault, from: peers[0], to: me, time: now - 180_000, outgoing: false, seconds: 3)
@@ -358,6 +365,25 @@ enum SyntheticScenario: String {
         case "alert": session.alert = "This is what a message from Mirage looks like."
         case "problem": session.alert = "Couldn’t create a link. Check your connection and storage, then try again."
         case "stories": session.page = .stories
+        case "storysettings": session.path = [.storySettings]
+        case "storyaudience": session.path = [.storySettings, .storyAudience]
+        case "storychat":
+            session.path = session.inbox.friends.first { $0.name == "Nia Brooks" }.map { [.conversation(.direct($0.id))] } ?? []
+        case "story", "mystory", "chatstory", "poststory", "viewers", "answer":
+            session.page = screen == "chatstory" ? .chats : .stories
+            Task {
+                for _ in 0..<30 where !session.active { try? await Task.sleep(for: .milliseconds(100)) }
+                try? await Task.sleep(for: .seconds(1))
+                if screen == "poststory" {
+                    session.addToStory()
+                    session.draft = try? await Draft.prepare(jpeg(), framing: UIScreen.main.bounds.size)
+                    return
+                }
+                guard let reel = ["mystory", "viewers"].contains(screen) ? session.shelf.mine : session.shelf.friends.first else { return }
+                // It stays for the picture.
+                session.stories.photoTime = .seconds(60)
+                session.openStory(of: reel.author, from: screen == "chatstory" ? .chats : .stories)
+            }
         case "camera": session.page = .camera
         case "return":
             session.page = .camera
@@ -407,6 +433,57 @@ enum SyntheticScenario: String {
                 session.path.append(.member(group: group, peer: person.id))
             }
         default: break
+        }
+    }
+
+    /// The same friends as in Chats: with something new, all seen, left out and with an old Mirage.
+    @MainActor private func addStories(_ vault: Vault, me: UUID, peers: [UUID], now: Int64) async throws {
+        @discardableResult func add(_ author: UUID, _ minutes: [Int64], seen: Int = 0) async throws -> [ItemReference] {
+            var references: [ItemReference] = []
+            for (index, minutes) in minutes.enumerated() {
+                let hue = Double(author.uuid.0) + Double(index) * 80
+                let scene = Horizon().frame(width: 720, height: 1560).hueRotation(.degrees(author == me ? 0 : hue))
+                guard let picture = ImageRenderer(content: scene).cgImage else { throw PhotoCodec.Failure.invalidImage }
+                let video = try VideoParts.seal(PhotoCodec.copy(PhotoCodec.seal(picture)), in: vault.videoFiles.staging, id: UUID())
+                let issued = now - minutes * 60_000
+                var story = Story(asset: video.assetID, author: author, message: UUID(), issuedAt: issued,
+                                  expiresAt: issued + 86_400_000, manifest: video.manifest, key: video.key,
+                                  content: StoryContent(media: .photo, preview: try PhotoCodec.preview(of: picture)))
+                if index < seen { story.seenAt = now }
+                if author == me {
+                    story.recipients = Dictionary(uniqueKeysWithValues: peers.prefix(6).map { ($0, .sent) })
+                    story.responses = Dictionary(uniqueKeysWithValues: peers.prefix(5).enumerated().map { place, peer in
+                        (peer, StoryResponse(message: story.message, watchedAt: issued + Int64(place + 1) * 600_000,
+                                             hearted: place % 3 == 0, revision: 1))
+                    })
+                }
+                references.append(story.reference)
+                try await vault.transaction(publishingVideo: video) { [story] in $0.stories[story.asset] = story }
+            }
+            return references
+        }
+        try await vault.transaction { state in
+            state.storyPeers = Set(peers.prefix(6))
+            state.storySettings.excluded = [peers[1]]
+        }
+        let nia = try await add(peers[3], [200, 31, 12], seen: 1)
+        try await add(peers[2], [64])
+        try await add(peers[0], [300, 270, 245])
+        try await add(peers[4], [560], seen: 1)
+        try await add(peers[5], [900, 700], seen: 2)
+        guard self == .stories else { return }
+        let mine = try await add(me, [240, 185])
+        try await vault.transaction { state in
+            let lines: [(String, Int64, Bool, ItemReference)] = [
+                ("Where was this?", 100, false, mine[0]), ("The water looks perfect", 11, true, nia[2]),
+                ("That one was my favorite", 5, true, ItemReference(author: peers[3], message: UUID()))
+            ]
+            for (text, minutes, outgoing, story) in lines {
+                let id = UUID()
+                state.record(.text(text), id: id, peer: peers[3], issuedAt: now - minutes * 60_000, outgoing: outgoing,
+                             policy: .initial, message: UUID(), reply: story, story: true)
+                if outgoing { state.history[id]?.status = .sent } else { state.markSeen(id, at: Date()) }
+            }
         }
     }
 

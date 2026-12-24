@@ -15,6 +15,15 @@ enum MessageTime {
         return minutes < 60 ? "\(minutes)m" : date.formatted(date: .omitted, time: .shortened)
     }
 
+    static func age(_ date: Date, now: Date) -> String {
+        let minutes = Int(now.timeIntervalSince(date) / 60)
+        if minutes < 1 { return "now" }
+        if minutes < 60 { return "\(minutes)m" }
+        if minutes < 1_440 { return "\(minutes / 60)h" }
+        if minutes < 10_080 { return "\(minutes / 1_440)d" }
+        return "\(minutes / 10_080)w"
+    }
+
     static func full(_ date: Date, now: Date, calendar: Calendar = .current) -> String {
         let time = date.formatted(date: .omitted, time: .shortened)
         if calendar.isDate(date, inSameDayAs: now) { return "Today \(time)" }
@@ -145,6 +154,9 @@ struct BubbleMarks: View {
 struct Quote: View {
     @Environment(Session.self) private var session
     let original: ChatItem?
+    /// Instead of a message, while it lasts.
+    var story: StoryShelf.Item?
+    var answersStory = false
     let name: String?
     /// On the bright bubble of your own message.
     var bright = false
@@ -157,13 +169,20 @@ struct Quote: View {
                 if let original, let name {
                     Text(verbatim: name).font(.footnote.bold()).lineLimit(1)
                     text(of: original).font(.subheadline).lineLimit(3)
+                } else if answersStory {
+                    if let name { Text(verbatim: name).font(.footnote.bold()).lineLimit(1) }
+                    if let story { Label(story.isPhoto ? "Photo" : "Video", systemImage: story.isPhoto ? "photo" : "video").font(.subheadline) }
+                    else { Text("Story no longer here").font(.subheadline).italic() }
                 } else {
                     Text("Original message no longer here").font(.subheadline).italic()
                 }
             }
             .multilineTextAlignment(.leading)
             .padding(.vertical, 6)
-            if let picture {
+            if let story {
+                StoryPicture(item: story).frame(width: 36, height: 52).clipShape(RoundedRectangle(cornerRadius: 7))
+                    .padding(.vertical, 5)
+            } else if let picture {
                 Image(decorative: picture, scale: 1).resizable().scaledToFill()
                     .frame(width: 42, height: 42).clipShape(RoundedRectangle(cornerRadius: 7))
                     .padding(.vertical, 5)

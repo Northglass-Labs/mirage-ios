@@ -763,6 +763,9 @@ final class IntegrationTests: XCTestCase {
         try await checkSaveNotice(endpoint, of: message, by: bob, author: alice)
         try await checkLongVideo(endpoint, from: alice, to: bob, policy: policy)
         evidence += try await inspect(endpoint, marks: [a: 1])
+        try await checkStory(endpoint)
+        // Nothing of the story waits for anyone, and the syncs took the last receipt along.
+        evidence += try await inspect(endpoint)
         photos.append(photo)
     }
 
@@ -933,6 +936,61 @@ final class IntegrationTests: XCTestCase {
         let player = try XCTUnwrap(viewer.video)
         await player.play()
         XCTAssertNotNil(player.layer.player?.currentItem)
+    }
+
+    /// Posted, watched, answered and taken back, with what the relay holds at each step.
+    private func checkStory(_ endpoint: URL) async throws {
+        let author = try Client(aliceNamespace, endpoint), friend = try Client(bobNamespace, endpoint)
+        let a = try await author.state().enrolled().card.id, b = try await friend.state().enrolled().card.id
+        // Each phone says that it knows stories, then hears it about the other.
+        for phone in [author, friend, author] { try await phone.sync() }
+        let known = try await author.state(), others = try XCTUnwrap(known.storyPeers).subtracting([b])
+        XCTAssertEqual(known.storyPeers?.contains(b), true)
+        // They are left out, so nothing may wait for them afterwards.
+        XCTAssertFalse(others.isEmpty)
+        try await author.vault.transaction { $0.storySettings.excluded = others }
+
+        let picture = try photo(.systemTeal, size: CGSize(width: 900, height: 1600)), jpeg = try PhotoCodec.copy(picture)
+        let preview = try PhotoCodec.preview(of: PhotoCodec.render(picture))
+        let sealed = try VideoParts.seal(jpeg, in: author.vault.videoFiles.staging, id: UUID())
+        let story = try await author.exchange.postStory(sealed, content: StoryContent(media: .photo, preview: preview))
+        sensitive += [story.key, jpeg, preview] + [story.message.uuidString, story.message.relayID].map { Data($0.utf8) }
+        for text in ["mirage-story-v1", "storyResponses", "storiesDeleted", "watchedAt", "hearted"] { hide(text) }
+        for _ in 0..<3 { try await author.sync() }
+        let sent = try await author.state()
+        XCTAssertTrue(sent.videoOutbox.isEmpty)
+        XCTAssertEqual(sent.story(story.reference)?.recipients, [b: .sent])
+        evidence.append(try await snapshot(endpoint))
+
+        for _ in 0..<2 { try await friend.sync() }
+        let received = try await friend.state(), copy = try XCTUnwrap(received.story(story.reference))
+        XCTAssertTrue(copy.author == a && copy.key == story.key && copy.content == story.content && copy.recipients == nil)
+        XCTAssertFalse(received.history.values.contains { $0.reference == story.reference })
+        XCTAssertTrue(received.videoInbox.isEmpty, "Photos load by themselves")
+        let bytes = try VideoParts.read(copy.sealed, in: friend.vault.videoFiles.committed, limit: PhotoCodec.maximumJPEGBytes)
+        XCTAssertEqual(bytes, jpeg)
+
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        try await friend.vault.transaction { state in
+            state.noteStorySeen(story.reference, now: now)
+            state.setStoryHeart(true, on: story.reference, now: now)
+        }
+        try await friend.sync()
+        evidence.append(try await snapshot(endpoint))
+        try await author.sync()
+        let answered = try await author.state()
+        let viewers = answered.viewers(of: try XCTUnwrap(answered.story(story.reference)))
+        XCTAssertEqual(viewers.map(\.peer), [b])
+        XCTAssertTrue(viewers.first?.hearted == true && viewers.first?.watched != nil)
+
+        try await author.vault.transaction { $0.deleteStory(story.reference, now: now) }
+        try await author.sync()
+        evidence.append(try await snapshot(endpoint))
+        try await friend.sync()
+        let gone = try await friend.state()
+        XCTAssertNil(gone.story(story.reference))
+        XCTAssertNil(gone.videoAssets[copy.asset])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: try friend.vault.videoFiles.committed.appending(path: copy.asset.uuidString).path))
     }
 
     // A legal MP4 free-space box takes a short, playable fixture across the

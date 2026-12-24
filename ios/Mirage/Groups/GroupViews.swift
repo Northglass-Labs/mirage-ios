@@ -2,7 +2,6 @@ import SwiftUI
 
 struct GroupIcon: View {
     let emoji: String?
-    var highlighted = false
     var diameter: CGFloat = 46
 
     var body: some View {
@@ -18,7 +17,6 @@ struct GroupIcon: View {
         .background(LinearGradient(colors: [.violet, .dusk], startPoint: .topLeading,
                                    endPoint: .bottomTrailing), in: Circle())
         .padding(4)
-        .overlay { if highlighted { Circle().strokeBorder(Color.glow, lineWidth: 2) } }
         .accessibilityHidden(true)
     }
 }

@@ -23,6 +23,16 @@ final class VideoDraft: Sendable {
 
     var metadata: VideoMetadata { VideoMetadata(quality: quality, durationMS: durationMS, hasAudio: hasAudio) }
 
+    var bytes: Int { (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0 }
+
+    /// The first frame, small, with what was added to it.
+    func preview(marks: SnapMarks) async throws -> Data {
+        let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: 1280, height: 1280)
+        return try PhotoCodec.preview(of: try await generator.image(at: .zero).image, marks: marks)
+    }
+
     func discard() { try? FileManager.default.removeItem(at: url) }
 
     static func checkBounds(bytes: Int, duration: CMTime, quality: VideoQuality) throws {

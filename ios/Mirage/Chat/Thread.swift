@@ -49,14 +49,7 @@ struct ChatActivity: Sendable {
         }
     }
 
-    func age(at now: Date) -> String {
-        let minutes = Int(now.timeIntervalSince(sent) / 60)
-        if minutes < 1 { return "now" }
-        if minutes < 60 { return "\(minutes)m" }
-        if minutes < 1_440 { return "\(minutes / 60)h" }
-        if minutes < 10_080 { return "\(minutes / 1_440)d" }
-        return "\(minutes / 10_080)w"
-    }
+    func age(at now: Date) -> String { MessageTime.age(sent, now: now) }
 
     init?(_ items: [ChatItem]) {
         guard let latest = items.max(by: ChatItem.earlier) else { return nil }

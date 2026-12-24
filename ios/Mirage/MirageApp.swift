@@ -158,7 +158,8 @@ private struct RootView: View {
         }
         .task(id: session.readyFriendLinkID) { await session.reviewFriendLink() }
         .tint(.glow)
-        .alert($session.alert)
+        // Nothing can appear over an open story, so this waits until it has closed.
+        .alert(Binding { session.stories.isOnScreen ? nil : session.alert } set: { session.alert = $0 })
     }
 
     @ViewBuilder private func destination(_ page: Screen) -> some View {
@@ -170,6 +171,8 @@ private struct RootView: View {
                 case .capture: EmptyView()
                 case .add: FriendLinkView()
                 case .settings: SettingsView()
+                case .storySettings: StorySettingsView()
+                case .storyAudience: StoryAudienceView()
                 case .inPerson: InPersonView()
                 case .reviewLink: FriendLinkReview()
                 case .conversation(let thread): ConversationView(thread: thread)

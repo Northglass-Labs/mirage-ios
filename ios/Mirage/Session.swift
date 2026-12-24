@@ -137,7 +137,7 @@ struct Inbox: Sendable {
 }
 
 enum Screen: Hashable {
-    case inPerson, reviewLink, settings
+    case inPerson, reviewLink, settings, storySettings, storyAudience
     case add, conversation(ConversationID), profile(UUID), capture(ConversationID)
     case newGroup, addMembers(UUID), groupDetails(UUID), member(group: UUID, peer: UUID)
 
@@ -160,6 +160,12 @@ final class Session {
     let exchange: Exchange
     let groups: GroupService
     let viewer: Viewer
+    let stories: StoryPlayer
+    private(set) var shelf = StoryShelf(LocalState(), now: .now)
+    /// Where the open story came from.
+    var storyOrigin: StoryOrigin?
+    /// The camera was opened to add to My Story, which lasts until it is left.
+    var postsStory = false
     let camera: Camera
     /// Photos chosen from the library for the open chat.
     let library = LibraryTray()
@@ -168,6 +174,7 @@ final class Session {
     var page = HomePage.camera {
         didSet {
             if page != .camera && oldValue == .camera {
+                postsStory = false
                 camera.stop()
                 captureID = nil
                 discardKeptClip()
@@ -292,7 +299,7 @@ final class Session {
     }
 
     /// The photo in review as it is sent. Throws if it is gone, or waits for a return, once it is drawn.
-    private func withMarks(_ photo: SealedPhoto) async throws -> SealedPhoto {
+    func withMarks(_ photo: SealedPhoto) async throws -> SealedPhoto {
         let marks = reviewMarks
         guard !marks.isEmpty else { return photo }
         let marked = try await Task.detached { try PhotoCodec.adding(marks, to: photo) }.value
@@ -375,7 +382,7 @@ final class Session {
         var review: GroupDestination?
     }
     private var libraryOwner: LibraryOwner?
-    private var submissions = 0
+    var submissions = 0
     private var preparingPhoto: UUID?
 
     // Keep both the launch event and the parsed link out of navigation
@@ -426,7 +433,7 @@ final class Session {
         guard let linkEvent, loaded, active, alert == nil, inbox.card == nil || inbox.username != nil,
               submissions == 0, !saves.busy, saves.question == nil,
               cameraIdle, messageDraft == nil, !library.hasPhotos, !library.picking,
-              !viewer.isOpening, !viewer.isPresenting, sequence == nil,
+              !viewer.isOpening, !viewer.isPresenting, sequence == nil, !stories.isOpen,
               // Leaving Chats for the link keeps its replays. Leaving a chat does not.
               activeThread == nil || viewer.replayIDs.isEmpty else { return nil }
         if path.isEmpty || path == [.add] || path.last == .reviewLink { return linkEvent.id }
@@ -489,6 +496,11 @@ final class Session {
         groups = GroupService(vault: vault, relay: relay)
         exchange = Exchange(vault: vault, relay: relay)
         viewer = Viewer(vault: vault, wall: wall, monotonic: { .now })
+        stories = StoryPlayer(exchange: exchange, vault: vault, wall: wall)
+        stories.noted = { [weak self] in
+            self?.syncSoon()
+            Task { await self?.refresh() }
+        }
         viewer.refreshSession = { [weak self] in await self?.refresh() }
         viewer.receiptSaved = { [weak self] in self?.syncSoon() }
         viewer.ended = { [weak self] in self?.snapEnded($0, visible: $1) }
@@ -1009,7 +1021,7 @@ final class Session {
 
     /// A send that stopped because the app became inactive leaves the photo in review, so nothing is
     /// wrong. If the phone turns out to be locking, the photo goes a moment later.
-    private func report(_ message: String, photo: SealedPhoto, after error: Error) {
+    func report(_ message: String, photo: SealedPhoto, after error: Error) {
         guard error is CancellationError, draft?.photo.digest == photo.digest else { return report(message) }
         if !active { alertIfLost = message }
     }
@@ -1107,7 +1119,7 @@ final class Session {
     }
 
     /// Leaves the source alone, so a failure does not lose the clip.
-    private nonisolated static func seal(_ source: VideoDraft, muted: Bool,
+    nonisolated static func seal(_ source: VideoDraft, muted: Bool,
                                          in files: VideoFiles) async throws -> (SealedVideo, VideoMetadata) {
         let draft = muted ? try await source.mutedCopy() : source
         defer { if draft !== source { draft.discard() } }
@@ -1274,7 +1286,7 @@ final class Session {
 
     /// Opens the unopened snaps of a chat, oldest first, without entering it.
     func openSnaps(in thread: ConversationID) {
-        guard active, path.isEmpty, review == nil, !showsSnaps, !viewer.isOpening else { return }
+        guard active, path.isEmpty, review == nil, !showsSnaps, !viewer.isOpening, !stories.isOpen else { return }
         viewer.dropReplays(outside: thread)
         let run = SnapSequence(thread)
         sequence = run
@@ -1423,7 +1435,7 @@ final class Session {
     }
 
     /// A reaction or a receipt is waiting. Several in a row go together.
-    private func syncSoon() {
+    func syncSoon() {
         reactionSync?.cancel()
         guard active else { return }
         reactionSync = Task {
@@ -1513,6 +1525,7 @@ final class Session {
         if let alertIfLost { report(alertIfLost) }
         alertIfLost = nil
         review = nil
+        postsStory = false
         photoReview = nil
         captureAccess = nil
         clearLibrary()
@@ -1524,6 +1537,7 @@ final class Session {
         saves.appInactive()
         sequence = nil
         viewer.setActive(false)
+        stories.clear()
         reviewSettling?.cancel()
         kept?.settling = nil
         kept?.settled = false
@@ -1558,7 +1572,7 @@ final class Session {
         let reply = directCapture
         let mainReview = active && path.isEmpty && review != nil ? camera.generation : nil
         do {
-            let (next, thread, targets, deadline, progress, grant) = try await pairing.vault.transaction { state, vault in
+            let (next, shelf, thread, targets, deadline, progress, grant) = try await pairing.vault.transaction { state, vault in
                 let deadline = state.sweepPhotos(at: now)
                 let thread = destination.flatMap { VerifiedThread(for: $0, state: state, vault: vault) }
                 // Keep these rosters off the Chats list. The main camera
@@ -1578,7 +1592,7 @@ final class Session {
                     progress[item.id] = UploadState(transfer, manifest)
                 }
                 let grant = reply.flatMap { state.canTransferVideo(to: $0) ? vault.viewingAccess(for: $0) : nil }
-                return (Inbox(state), thread, targets, deadline, progress, grant)
+                return (Inbox(state), StoryShelf(state, now: now), thread, targets, deadline, progress, grant)
             }
             guard generation == viewer.generation, destination == viewedThread, reply == directCapture,
                   groupID == (active ? path.last?.groupID : nil) else { return }
@@ -1607,6 +1621,8 @@ final class Session {
                 else if !owner.access.isValid { clearLibrary() }
             }
             inbox = next
+            self.shelf = shelf
+            stories.update(shelf)
             dropLostReply()
             if reply != nil {
                 if videoReview != nil, grant == nil || captureAccess !== grant { path.removeLast() }
@@ -1624,6 +1640,7 @@ final class Session {
             // Preserve both original reviews so a retry cannot change targets.
             if messageDraft?.review == nil { messageDraft = nil }
             viewer.leaveConversation()
+            stories.clear()
             if active { alert = "Unlock this iPhone and check available storage, then try again." }
         }
     }

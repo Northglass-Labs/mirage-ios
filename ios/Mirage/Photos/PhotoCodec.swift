@@ -33,23 +33,49 @@ enum PhotoCodec {
     /// Seals an upright image as a clean sRGB JPEG. One too large for a message loses quality first,
     /// then size, so it is never refused for that.
     static func seal(_ image: CGImage, limit: Int = maximumJPEGBytes) throws -> SealedPhoto {
-        var pixels = try flattened(image, scale: 1)
-        var jpeg = Data()
-        for quality in [0.85, 0.7, 0.55, 0.4] {
-            jpeg = try encoded(pixels, quality: quality)
-            if jpeg.count <= limit { break }
-        }
-        while jpeg.count > limit {
-            guard max(pixels.width, pixels.height) > 1 else { throw Failure.invalidSize }
-            pixels = try flattened(pixels, scale: 0.75)
-            jpeg = try encoded(pixels, quality: 0.4)
-        }
+        let jpeg = try fitted(flattened(image, scale: 1), qualities: [0.85, 0.7, 0.55, 0.4], limit: limit)
         let key = SymmetricKey(size: .bits256)
         guard let ciphertext = try AES.GCM.seal(jpeg, using: key).combined else {
             throw Failure.encodingFailed
         }
         return SealedPhoto(ciphertext: ciphertext, digest: Data(SHA256.hash(data: ciphertext)),
                            key: key.withUnsafeBytes { Data($0) })
+    }
+
+    private static func fitted(_ pixels: CGImage, qualities: [Double], limit: Int) throws -> Data {
+        var pixels = pixels, jpeg = Data()
+        for quality in qualities {
+            jpeg = try encoded(pixels, quality: quality)
+            if jpeg.count <= limit { return jpeg }
+        }
+        while jpeg.count > limit {
+            guard max(pixels.width, pixels.height) > 1 else { throw Failure.invalidSize }
+            pixels = try flattened(pixels, scale: 0.75)
+            jpeg = try encoded(pixels, quality: qualities.last ?? 0.4)
+        }
+        return jpeg
+    }
+
+    static let previewEdge = 640
+
+    /// The small picture of a story, with what was added to it.
+    static func preview(of image: CGImage, marks: SnapMarks? = nil) throws -> Data {
+        let scale = min(1, Double(previewEdge) / Double(max(image.width, image.height)))
+        return try fitted(flattened(image, scale: scale, marks: marks), qualities: [0.6, 0.45, 0.3],
+                          limit: StoryContent.maximumPreviewBytes)
+    }
+
+    static func preview(from jpeg: Data) throws -> CGImage {
+        let source = try jpegSource(jpeg, limit: StoryContent.maximumPreviewBytes), (width, height) = try dimensions(of: source)
+        guard width <= previewEdge, height <= previewEdge else { throw Failure.invalidSize }
+        return try downsample(source, edge: previewEdge)
+    }
+
+    /// A photo that came in parts, or its small copy.
+    static func picture(from jpeg: Data, edge: Int = maximumEdge) throws -> CGImage {
+        let source = try jpegSource(jpeg, limit: maximumJPEGBytes), (width, height) = try dimensions(of: source)
+        guard width <= maximumEdge, height <= maximumEdge else { throw Failure.invalidSize }
+        return try downsample(source, edge: edge)
     }
 
     /// The same photo with a drawing and text in it, under a new key.

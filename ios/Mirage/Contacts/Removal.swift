@@ -48,9 +48,10 @@ extension LocalState {
         else { throw Pairing.Failure.identityChanged }
 
         // Uploads first, so that the relay is told to drop what it already holds.
-        for (id, send) in videoOutbox where send.batch == nil && send.copies.contains(where: { $0.peer.id == peer }) {
+        for (id, send) in videoOutbox where send.batch == nil && !send.isStory && send.copies.contains(where: { $0.peer.id == peer }) {
             failVideo(id, now: now)
         }
+        removeStories(with: peer, now: now)
         for (id, item) in videoInbox where item.groupID == nil && item.sender.id == peer { discardDownload(id) }
         var assets = Set(contact.outbox.compactMap(\.attachmentID))
         contacts[peer]?.outbox = []

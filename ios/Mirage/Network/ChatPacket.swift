@@ -20,6 +20,8 @@ struct ChatPacket: Codable, Sendable {
     let payload: Payload
     /// What a text answers. Earlier builds leave it out and ignore it.
     var reply: ItemReference?
+    /// It answers a story, which is in no chat. Earlier builds show the text alone.
+    var story: Bool?
     /// The sender's username, for anyone who missed a change.
     var name: Username?
 
@@ -77,7 +79,7 @@ struct ChatPacket: Codable, Sendable {
 
 extension LocalState {
     @discardableResult
-    mutating func queueChat(_ payload: ChatPacket.Payload, to peer: UUID, reply: ItemReference? = nil,
+    mutating func queueChat(_ payload: ChatPacket.Payload, to peer: UUID, reply: ItemReference? = nil, story: Bool = false,
                             using engine: SignalEngine) throws -> UUID {
         let me = try enrolled().card
         guard let contact = contacts[peer], contact.canConfirm || contact.canSend else {
@@ -86,7 +88,7 @@ extension LocalState {
         let id = UUID(), now = Int64(Date().timeIntervalSince1970 * 1000)
         let chat = ChatPacket(version: 1, deliveryID: id, senderID: me.id, recipientID: peer,
                               issuedAt: now, expiresAt: now + Snap.lifetimeMilliseconds, payload: payload, reply: reply,
-                              name: username)
+                              story: story ? true : nil, name: username)
         let event = try chat.event(from: me, to: contact.card, delivery: id, relayExpiry: chat.expiresAt, now: now)
         guard event == nil ? contact.canConfirm : contact.canSend else { throw Pairing.Failure.notReady }
         let packet = try engine.seal(JSONEncoder().encode(chat), to: peer)
@@ -95,7 +97,7 @@ extension LocalState {
                                                attachmentID: nil, isConfirmation: event == nil))
         if let event {
             record(event.content, id: id, peer: peer, issuedAt: now, outgoing: true, policy: event.policy, message: id,
-                   reply: reply)
+                   reply: reply, story: story)
             statuses[id] = SendRecord(recipient: peer, issuedAt: now, status: .queued)
         }
         return id
@@ -148,7 +150,7 @@ extension LocalState {
             guard !confirmationsOnly, contact.canSend else { return false }
             let id = UUID()
             record(event.content, id: id, peer: peer, issuedAt: chat.issuedAt,
-                   outgoing: false, policy: event.policy, message: chat.deliveryID, reply: chat.reply)
+                   outgoing: false, policy: event.policy, message: chat.deliveryID, reply: chat.reply, story: chat.story == true)
             noteDelivered(id, now: now)
         } else {
             contacts[peer]?.remoteVerified = true

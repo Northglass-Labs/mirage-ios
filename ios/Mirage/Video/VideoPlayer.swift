@@ -41,6 +41,18 @@ final class VideoPlayer {
     private var status: NSKeyValueObservation?
     private var observers: [NSObjectProtocol] = []
     var onFirstFrame: (() -> Void)?
+    /// Held for a moment, as with a finger on a story.
+    @ObservationIgnored var isPaused = false {
+        didSet {
+            guard isPaused != oldValue, layer.player != nil else { return }
+            if isPaused { output.pause() } else { resume() }
+        }
+    }
+    /// How much of it has played, from 0 to 1.
+    var progress: Double {
+        let seconds = output.currentTime().seconds
+        return seconds.isFinite ? min(1, max(0, seconds * 1000 / Double(metadata.durationMS))) : 0
+    }
 
     // allowsExternalPlayback governs video. Check the separate audio route too.
     nonisolated static var usesAirPlay: Bool {
@@ -162,7 +174,7 @@ final class VideoPlayer {
     // Muting is permanent for this presentation. A racing play or seek
     // completion cannot unmute the player or leave it running after revocation.
     private func resume() {
-        guard !output.isMuted, authorized() else { return }
+        guard !output.isMuted, !isPaused, authorized() else { return }
         output.play()
         if output.isMuted || !authorized() { silence() }
     }

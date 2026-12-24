@@ -189,7 +189,7 @@ extension PushNames {
 extension Session {
     /// Once there is someone to hear from, and never over the camera or an open snap.
     var canAskForAlerts: Bool {
-        guard active, loaded, alert == nil, review == nil, cameraIdle, !showsSnaps,
+        guard active, loaded, alert == nil, review == nil, cameraIdle, !showsSnaps, !stories.isOpen,
               inbox.friends.contains(where: \.canSend) || inbox.groups.contains(where: \.active) else { return false }
         if case .conversation = path.last { return true }
         return path.isEmpty && page == .chats
@@ -198,7 +198,7 @@ extension Session {
     /// Nothing for the chat on screen. No sound or banner over a recording or a review.
     func presentation(of note: PushNames.Note?) -> UNNotificationPresentationOptions {
         if let note, active, path.last == .conversation(PushNames.thread(of: note)) { return [] }
-        return review != nil || !cameraIdle || viewer.isPresenting ? [.list] : [.banner, .list, .sound]
+        return review != nil || !cameraIdle || viewer.isPresenting || stories.isOpen ? [.list] : [.banner, .list, .sound]
     }
 
     func open(_ note: PushNames.Note) {
@@ -209,6 +209,7 @@ extension Session {
         case .direct(let id): friend(id) != nil
         case .group(let id): inbox.groups.contains { $0.id == id }
         }
+        stories.close()
         page = .chats
         // A friend request waits at the top of Chats.
         if !known { path = [] }

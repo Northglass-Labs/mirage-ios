@@ -57,9 +57,19 @@ actor Exchange {
         self.relay = relay
     }
 
-    func sendText(_ body: String, to peer: UUID, reply: ItemReference? = nil,
+    /// One sync, or one part of a story, at a time.
+    func enter() async {
+        if syncing { await withCheckedContinuation { waiting.append($0) } }
+        syncing = true
+    }
+
+    func leave() {
+        if waiting.isEmpty { syncing = false } else { waiting.removeFirst().resume() }
+    }
+
+    func sendText(_ body: String, to peer: UUID, reply: ItemReference? = nil, story: Bool = false,
                   expectedPolicy: ChatPolicy) async throws -> UUID {
-        try await sendChat(to: peer, reply: reply) { policy, _ in
+        try await sendChat(to: peer, reply: reply, story: story) { policy, _ in
             guard policy == expectedPolicy else { throw Failure.policyChanged }
             return .text(body: body, policy: policy)
         }
@@ -72,13 +82,13 @@ actor Exchange {
         }
     }
 
-    private func sendChat(to peer: UUID, reply: ItemReference? = nil,
+    private func sendChat(to peer: UUID, reply: ItemReference? = nil, story: Bool = false,
                           payload: @Sendable (ChatPolicy, UUID) throws -> ChatPacket.Payload) async throws -> UUID {
         try await vault.transaction { state in
             let me = try state.enrolled().card
             guard let contact = state.contacts[peer], contact.canSend else { throw Pairing.Failure.notReady }
             let engine = SignalEngine(id: me.id, records: state.records, pins: [peer: contact.card.identityKey])
-            return try state.queueChat(payload(contact.policy, me.id), to: peer, reply: reply, using: engine)
+            return try state.queueChat(payload(contact.policy, me.id), to: peer, reply: reply, story: story, using: engine)
         }
     }
 
@@ -126,11 +136,8 @@ actor Exchange {
     /// Throws only if the sync couldn't go on, or if video itself has to wait.
     func syncAll(now: Date) async throws -> SyncResult {
         let clock = SyncTime(now)
-        if syncing { await withCheckedContinuation { waiting.append($0) } }
-        syncing = true
-        defer {
-            if waiting.isEmpty { syncing = false } else { waiting.removeFirst().resume() }
-        }
+        await enter()
+        defer { leave() }
         try Task.checkCancellation()
         let (account, queue) = try await vault.transaction { state in
             state.pruneFriendLinks(now: clock.milliseconds)
@@ -192,8 +199,8 @@ actor Exchange {
         // Senders whose deliveries couldn't all be taken. One may be the item of a held reaction.
         var arriving = Set<UUID>()
         var listed = false, unreadable = false
-        // Up to 150 waiting deliveries, 25 entries per page.
-        for _ in 0..<6 {
+        // Up to 250 waiting deliveries, 25 entries per page. Unopened stories are up to 100 of them.
+        for _ in 0..<10 {
             let page: Page
             do { page = try await client.post(.list, cursor.map { ["cursor": $0] } ?? [:], as: Page.self) }
             catch { failure = failure ?? error; break }
@@ -333,7 +340,8 @@ actor Exchange {
         }
     }
 
-    enum Action { case skip, fetch, acknowledge, deferContent, candidate }
+    /// `waiting` is known here and stays on the relay until someone wants it.
+    enum Action { case skip, waiting, fetch, acknowledge, deferContent, candidate }
 
     /// Signal can't open a packet that waited through a long conversation. Report it once and leave
     /// it until it expires. Trying again can't help, and would show Mirage as offline for the next day.
@@ -502,7 +510,7 @@ private extension LocalState {
         let receipt = Receipt.delivery(sender: peer, id: entry.deliveryID)
         if let end = receipts[receipt], end > now { return .acknowledge }
         if let rejection = videoRejections[receipt], rejection.retry.after > now { return .skip }
-        if videoInbox.values.contains(where: { $0.receipt == receipt }) { return .skip }
+        if let known = videoInbox.values.first(where: { $0.receipt == receipt }) { return known.story == true ? .waiting : .skip }
         guard let contact = contacts[peer] else {
             return unknownAction(entry, now: now)
         }

@@ -207,8 +207,11 @@ struct VideoReceive: Codable, Sendable {
     let envelope: Envelope
     // What the packet said. Missing only until it's opened, including on downloads begun by Build 6.
     var descriptor: VideoDescriptor?
+    /// It was a story, which `stories` has under the same ID.
+    var story: Bool?
     var retry = VideoRetry()
 
+    var isOpened: Bool { descriptor != nil || story == true }
     var receipt: Receipt { .delivery(sender: sender.id, id: deliveryID) }
     var packet: Packet { Packet(kind: envelope.kind, bytes: envelope.packet) }
     var groupID: UUID? { envelope.group?.groupID }
@@ -301,11 +304,19 @@ extension LocalState {
             do {
                 guard try item.authorized(in: self, account: account, now: now, ready: ready),
                       let manifest = videoDownloads[id] else { revokeDownload(id); continue }
-                guard item.descriptor == nil else { continue }
+                guard !item.isOpened else { continue }
                 let engine = SignalEngine(id: account.card.id, records: records,
                                           pins: [item.sender.id: item.sender.identityKey])
-                let descriptor = try JSONDecoder().decode(VideoDescriptor.self,
-                                                          from: engine.open(item.packet, from: item.sender.id))
+                let bytes = try engine.open(item.packet, from: item.sender.id)
+                if let story = try StoryPacket.decode(bytes) {
+                    guard item.envelope.group == nil else { throw VideoDescriptor.Failure.invalidDescriptor }
+                    try story.validate(from: item.sender.id, to: account.card.id, delivery: item.deliveryID,
+                                       manifest: manifest, relayExpiry: item.envelope.expiresAt, now: now)
+                    records = try engine.records()
+                    acceptStory(story, asset: id, incoming: item)
+                    continue
+                }
+                let descriptor = try JSONDecoder().decode(VideoDescriptor.self, from: bytes)
                 _ = try item.validate(descriptor, manifest: manifest, in: self, now: now)
                 records = try engine.records()
                 videoInbox[id]?.descriptor = descriptor
@@ -326,7 +337,8 @@ extension LocalState {
     /// again, so don't fetch it while the relay still lists it.
     mutating func revokeDownload(_ id: UUID) {
         guard let item = videoInbox[id] else { return }
-        if item.descriptor != nil {
+        stories[id] = nil
+        if item.isOpened {
             var rejection = videoRejections[item.receipt] ?? RejectedVideo(deadline: item.envelope.expiresAt)
             rejection.retry.after = rejection.deadline
             videoRejections[item.receipt] = rejection
@@ -337,7 +349,7 @@ extension LocalState {
     mutating func rejectDownload(_ id: UUID, now: Int64, permanent: Bool = false,
                                  invalidEnvelope: Bool = false) throws {
         guard var item = videoInbox[id] else { return }
-        let key = item.receipt, opened = item.descriptor != nil
+        let key = item.receipt, opened = item.isOpened
         var rejection = videoRejections[key] ?? RejectedVideo(deadline: item.envelope.expiresAt)
         // A corrected envelope can only help a packet that was never opened.
         if permanent || (opened && invalidEnvelope) {
@@ -349,13 +361,17 @@ extension LocalState {
         videoRejections[key] = rejection
         let manifest = videoDownloads[id]
         discardDownload(id)
-        guard opened, !permanent, !invalidEnvelope else { return }
+        guard opened, !permanent, !invalidEnvelope else {
+            stories[id] = nil
+            return
+        }
         // Only the parts were bad. A new local ID deletes them and keeps the descriptor.
         // The rejection keeps count, so each full attempt waits longer.
         item.retry = rejection.retry
         let next = UUID()
         videoDownloads[next] = manifest
         videoInbox[next] = item
+        moveStory(id, to: next)
     }
 
     /// No network boundary inside this transaction. Trust, membership, expiry and the
@@ -391,6 +407,7 @@ extension LocalState {
 
 extension Vault {
     func acceptDownload(_ id: UUID, account: Account, clock: SyncTime, ready: Set<UUID>) throws {
+        guard try !acceptStory(id, account: account, clock: clock) else { return }
         do {
             try transaction(promotingDownload: id) { state in
                 let (descriptor, message) = try state.finishDownload(id, account: account, now: clock.milliseconds, ready: ready)

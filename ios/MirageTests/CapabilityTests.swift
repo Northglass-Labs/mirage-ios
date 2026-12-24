@@ -17,7 +17,7 @@ private actor CapabilityRelay {
     private var extra: [String] = []
     private(set) var lookups: [Lookup] = []
 
-    init(latest: Int = 2) { self.latest = latest }
+    init(latest: Int = 3) { self.latest = latest }
 
     func advertise(_ peers: [UUID], _ version: Int) { for peer in peers { versions[peer.relayID] = version } }
     func version(of peer: UUID) -> Int? { versions[peer.relayID] }
@@ -85,6 +85,7 @@ final class CapabilityTests: XCTestCase {
         }
         XCTAssertEqual(Capability.video.rawValue, 1)
         XCTAssertEqual(Capability.build7.rawValue, 2)
+        XCTAssertEqual(Capability.stories.rawValue, 3)
     }
 
     func testLookupOfTwentyPeersMakesTwoRequests() async throws {
@@ -153,20 +154,45 @@ final class CapabilityTests: XCTestCase {
         XCTAssertNotNil(member.groups[group])
         XCTAssertEqual(member.build7Peers, [a.id, c.id])
         let upgraded = await server.version(of: b.id)
-        XCTAssertEqual(upgraded, 2, "A sync advertises this version")
+        XCTAssertEqual(upgraded, 3, "A sync advertises this version")
+        XCTAssertNil(first.storyPeers)
+        XCTAssertEqual(member.storyPeers, [a.id], "Only friends ever get a story")
 
         await server.advertise([d.id], 2)
         await server.forget()
         try await a.sync()
         let next = try await a.state()
         XCTAssertEqual(next.build7Peers, [b.id, c.id, d.id])
+        XCTAssertEqual(next.storyPeers, [b.id])
         var asked = await server.lookups
-        XCTAssertEqual(asked.map { Set($0.ids) }, [[b.id.relayID, d.id.relayID]], "Ask again only about the others")
+        XCTAssertEqual(asked.map(\.version), [3, 2])
+        XCTAssertEqual(asked.map { Set($0.ids) }, [[b.id.relayID, c.id.relayID, d.id.relayID], [d.id.relayID]],
+                       "Whoever has stories has the rest too")
 
         await server.forget()
         try await a.sync()
         asked = await server.lookups
-        XCTAssertEqual(asked, [.init(version: 2, ids: [])])
+        XCTAssertEqual(asked.map(\.version), [3])
+        XCTAssertEqual(asked.map { Set($0.ids) }, [[c.id.relayID, d.id.relayID]], "Ask again only about the others")
+
+        await server.advertise([c.id, d.id], 3)
+        try await a.sync()
+        await server.forget()
+        try await a.sync()
+        asked = await server.lookups
+        XCTAssertEqual(asked, [.init(version: 3, ids: [])])
+    }
+
+    func testARelayWithoutStoriesStillLearnsBuild7() async throws {
+        let server = CapabilityRelay(latest: 2)
+        let phones = try await phones(server)
+        let (a, b) = (phones[0], phones[1])
+        await server.advertise([b.id], 2)
+        try await a.sync()
+        let state = try await a.state(), version = await server.version(of: a.id)
+        XCTAssertEqual(state.build7Peers, [b.id])
+        XCTAssertNil(state.storyPeers)
+        XCTAssertEqual(version, 2)
     }
 
     func testSyncAsksNothingAboutABlockedIdentity() async throws {
