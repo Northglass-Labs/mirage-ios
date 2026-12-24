@@ -1,34 +1,105 @@
 import SwiftUI
 
-extension Color {
-    static let ink = Color(red: 0.063, green: 0.047, blue: 0.106)
-    static let glow = Color(red: 0.835, green: 0.706, blue: 1)
-    static let lagoon = Color(red: 0.212, green: 0.133, blue: 0.341)
-    static let muted = Color(red: 0.749, green: 0.706, blue: 0.812)
-    static let violet = Color(red: 0.56, green: 0.32, blue: 1)
-    static let blush = Color(red: 1, green: 0.88, blue: 0.976)
+/// One color in each appearance. Someone who asks iOS for more contrast gets the strong one.
+struct Tone: Sendable {
+    let dark: UInt32
+    let light: UInt32
+    var strongDark: UInt32?
+    var strongLight: UInt32?
+
+    func value(dark isDark: Bool, strong: Bool) -> UInt32 {
+        isDark ? (strong ? strongDark : nil) ?? dark : (strong ? strongLight : nil) ?? light
+    }
+
+    var color: UIColor {
+        UIColor { traits in
+            let value = value(dark: traits.userInterfaceStyle == .dark, strong: traits.accessibilityContrast == .high)
+            func part(_ shift: UInt32) -> CGFloat { CGFloat(value >> shift & 0xFF) / 255 }
+            return UIColor(red: part(16), green: part(8), blue: part(0), alpha: 1)
+        }
+    }
+
+    /// Behind chats.
+    static let ink = Tone(dark: 0x100C1B, light: 0xFFFFFF)
+    /// Behind lists with rows of their own.
+    static let paper = Tone(dark: 0x100C1B, light: 0xF2F2F7)
+    /// Mirage's own color, for what can be tapped and for your own messages.
+    static let glow = Tone(dark: 0xD5B4FF, light: 0x6330CC, strongDark: 0xE9D7FF, strongLight: 0x4A1FA3)
+    /// Text and symbols on it.
+    static let onGlow = Tone(dark: 0x100C1B, light: 0xFFFFFF)
+    static let lagoon = Tone(dark: 0x362257, light: 0xE9DFFB)
+    /// What others write.
+    static let bubble = Tone(dark: 0x282432, light: 0xEDEAF2)
+    static let muted = Tone(dark: 0xBFB4CF, light: 0x584F69, strongDark: 0xDDD5E8, strongLight: 0x3D3549)
+    static let caution = Tone(dark: 0xFF9F0A, light: 0xA14600, strongDark: 0xFFB340, strongLight: 0x7A3000)
+    static let danger = Tone(dark: 0xFF807A, light: 0xC4001A)
+    static let photo = Tone(dark: 0xFF6B96, light: 0xC71F58)
+    static let message = Tone(dark: 0x54B3FF, light: 0x0A63C7)
 }
 
-struct PrimaryAction: ButtonStyle {
-    @Environment(\.isEnabled) var enabled
+extension Color {
+    static let ink = Color(uiColor: Tone.ink.color)
+    static let paper = Color(uiColor: Tone.paper.color)
+    static let glow = Color(uiColor: Tone.glow.color)
+    static let onGlow = Color(uiColor: Tone.onGlow.color)
+    static let lagoon = Color(uiColor: Tone.lagoon.color)
+    static let bubble = Color(uiColor: Tone.bubble.color)
+    static let muted = Color(uiColor: Tone.muted.color)
+    static let caution = Color(uiColor: Tone.caution.color)
+    static let danger = Color(uiColor: Tone.danger.color)
+    static let photo = Color(uiColor: Tone.photo.color)
+    static let message = Color(uiColor: Tone.message.color)
+    // The same in both, for pictures and what is drawn on them.
+    static let violet = Color(red: 0.56, green: 0.32, blue: 1)
+    static let dusk = Color(red: 0.212, green: 0.133, blue: 0.341)
+    static let blush = Color(red: 1, green: 0.88, blue: 0.976)
+    /// White text is legible on it. The paste button needs that, or iOS asks for permission after all.
+    static let iris = Color(red: 0.388, green: 0.188, blue: 0.8)
+}
+
+extension View {
+    /// Goes right after an alert or question, so that its buttons keep the system's color. Everything
+    /// before that keeps Mirage's.
+    func systemButtons() -> some View { tint(.blue) }
+
+    /// For a list or form.
+    func listPage() -> some View { scrollContentBackground(.hidden).background(Color.paper.ignoresSafeArea()) }
+}
+
+/// The one main action of a page: the system's prominent button, as wide as the page.
+struct PrimaryAction: PrimitiveButtonStyle {
+    @Environment(\.isEnabled) private var enabled
 
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(.headline)
-            .padding(.horizontal).frame(maxWidth: .infinity, minHeight: 56)
-            .foregroundStyle(Color.ink)
-            .background(Color.glow, in: .capsule)
-            .opacity(configuration.isPressed ? 0.65 : enabled ? 1 : 0.64)
+        Button(role: configuration.role, action: configuration.trigger) {
+            configuration.label
+                .font(.headline).frame(maxWidth: .infinity)
+                // The system would pick white, also on the light violet of the dark appearance.
+                .foregroundStyle(enabled ? AnyShapeStyle(Color.onGlow) : AnyShapeStyle(.secondary))
+        }
+        .buttonStyle(.borderedProminent).buttonBorderShape(.capsule).controlSize(.large)
+        .tint(.glow)
     }
 }
 
+/// A round button over a picture.
 struct CircleControl: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label.font(.title3.weight(.medium))
             .foregroundStyle(.white).frame(width: 52, height: 52)
-            .background(.black.opacity(0.64), in: Circle())
-            .overlay(Circle().stroke(.white.opacity(0.22)))
+            .pictureGlass(in: Circle())
             .opacity(configuration.isPressed ? 0.65 : 1)
+    }
+}
+
+extension View {
+    /// Dark enough for white symbols on any picture.
+    @ViewBuilder func pictureGlass(in shape: some Shape) -> some View {
+        if #available(iOS 26, *) {
+            contentShape(shape).glassEffect(.regular.tint(.black.opacity(0.35)).interactive(), in: shape)
+        } else {
+            background(.black.opacity(0.64), in: shape).overlay(shape.stroke(.white.opacity(0.22)))
+        }
     }
 }
 
@@ -46,9 +117,11 @@ struct Wordmark: View {
             Text("Mirage").font(.system(size: 31, weight: .semibold, design: .rounded)).tracking(-1)
         }
         .foregroundStyle(.white)
+        .alwaysDark()
     }
 }
 
+/// The same by day and by night.
 struct Horizon: View {
     var body: some View {
         Canvas { context, size in
@@ -110,5 +183,6 @@ struct Horizon: View {
             }
         }
         .accessibilityHidden(true)
+        .alwaysDark()
     }
 }

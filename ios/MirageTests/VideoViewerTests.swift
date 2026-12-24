@@ -175,10 +175,10 @@ final class VideoViewerTests: XCTestCase {
         session.openSnaps(in: thread)
         try await waitFor { session.viewer.video?.picture != nil }
         let player = try XCTUnwrap(session.viewer.video)
-        XCTAssertEqual(player.caption, caption)
-        XCTAssertEqual(session.viewer.caption, session.viewer.isWaitingForFrame ? nil : caption)
+        XCTAssertEqual(player.marks.caption, caption)
+        XCTAssertEqual(session.viewer.marks.caption, session.viewer.isWaitingForFrame ? nil : caption)
         try await waitFor { !session.viewer.isWaitingForFrame }
-        XCTAssertEqual(session.viewer.caption, caption)
+        XCTAssertEqual(session.viewer.marks.caption, caption)
         XCTAssertEqual(player.picture, CGSize(width: 1080, height: 1920))
         // Past the time in which a second tap is ignored.
         try await Task.sleep(for: session.viewer.tapDelay + .milliseconds(100))
@@ -192,7 +192,7 @@ final class VideoViewerTests: XCTestCase {
         session.path = [.conversation(thread)]
         await session.refresh()
         try session.viewer.replayVideo(id)
-        XCTAssertEqual(session.viewer.video?.caption, caption)
+        XCTAssertEqual(session.viewer.video?.marks.caption, caption)
         session.viewer.dismiss()
     }
 
@@ -263,6 +263,7 @@ final class VideoViewerTests: XCTestCase {
         let id = try await seed(vault, .replay)
         let relay = try Relay(base: URL(string: "https://fixture.invalid")!) { _ in throw URLError(.badURL) }
         let session = Session(vault: vault, relay: relay, camera: Camera(), wall: { self.now })
+        try await vault.transaction { try $0.setUsername("Avery", now: 1) } // A link waits until there is one.
         let thread = Screen.conversation(author.id)
         session.path = [thread]
         session.active = true

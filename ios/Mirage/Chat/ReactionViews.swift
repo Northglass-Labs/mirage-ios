@@ -142,9 +142,9 @@ struct ReactionCounts: View {
 
 private extension View {
     func chip(mine: Bool, solid: Bool) -> some View {
-        fixedSize().foregroundStyle(.white)
+        fixedSize().foregroundStyle(.primary)
             .padding(.horizontal, 8).padding(.vertical, 4)
-            .background(mine ? Color.lagoon : .white.opacity(solid ? 0.16 : 0.1), in: Capsule())
+            .background(mine ? Color.lagoon : .primary.opacity(solid ? 0.16 : 0.1), in: Capsule())
             .overlay { if mine { Capsule().strokeBorder(Color.glow, lineWidth: 1.5) } }
             .background { if solid { Capsule().fill(Color.ink).padding(-2) } }
     }
@@ -161,26 +161,22 @@ struct ReactorList: View {
             return session.details(for: id)?.name(person) ?? "Member"
         }
         NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 10) {
-                    ForEach(people) { person in
-                        HStack(spacing: 12) {
-                            Initials(name: person.name)
-                            Text(verbatim: person.name).font(.headline)
-                            Spacer(minLength: 8)
-                            EmojiMark(emoji: person.emoji).font(.title2)
-                                .accessibilityLabel(person.emoji ?? "Emoji this iPhone can’t show")
-                        }
-                        .accessibilityElement(children: .combine)
+            List {
+                ForEach(people) { person in
+                    HStack(spacing: 12) {
+                        Initials(name: person.name, diameter: 40)
+                        Text(verbatim: person.name)
+                        Spacer(minLength: 8)
+                        EmojiMark(emoji: person.emoji).font(.title2)
+                            .accessibilityLabel(person.emoji ?? "Emoji this iPhone can’t show")
                     }
-                    if people.isEmpty { Text("No reactions").foregroundStyle(Color.muted) }
+                    .accessibilityElement(children: .combine)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(22)
+                if people.isEmpty { Text("No reactions").foregroundStyle(Color.muted) }
             }
-            .background(Color.ink.ignoresSafeArea())
+            .listPage()
             .navigationTitle("Reactions").navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() } } }
+            .toolbar { ToolbarItem(placement: .cancellationAction) { CloseButton { dismiss() } } }
         }
         .presentationDetents([.medium, .large])
     }
@@ -267,7 +263,7 @@ struct ItemMenu<Actions: View>: View {
                 ScrollView(.horizontal, showsIndicators: false) { bar }
             }
             .background(Color.lagoon, in: Capsule())
-            .overlay(Capsule().strokeBorder(.white.opacity(0.14)))
+            .overlay(Capsule().strokeBorder(.primary.opacity(0.14)))
             .clipShape(Capsule())
         case .needsUpdate:
             Label("Ask \(audience) to update Mirage to react.", systemImage: "arrow.up.circle.fill")
@@ -336,7 +332,7 @@ struct MenuAction: View {
                 Image(systemName: icon).accessibilityHidden(true)
             }
             .font(.body.weight(.medium))
-            .foregroundStyle(destructive ? Color(red: 1, green: 0.5, blue: 0.48) : .white)
+            .foregroundStyle(destructive ? Color.danger : .primary)
             .padding(.horizontal, 16).frame(minWidth: 150, minHeight: 48)
             .contentShape(Rectangle())
         }

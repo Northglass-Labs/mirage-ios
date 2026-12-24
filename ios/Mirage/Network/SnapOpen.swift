@@ -100,7 +100,7 @@ extension LocalState {
               pending.retry.map({ $0.after <= now }) != false,
               let item = history[id], item.openNotified == true, let token = item.openToken,
               let contact = openPeer(for: item, at: date),
-              !awaitsFriendConfirmation(contact.card.id) else { return nil }
+              reaches(contact.card.id) else { return nil }
         if let group = item.group, !ready.contains(group.groupID) { return nil }
         let peer = contact.card.id
         let packet: ControlPacket

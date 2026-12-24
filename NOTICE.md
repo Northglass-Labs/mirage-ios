@@ -24,6 +24,8 @@ The [Mirage iOS repository](https://github.com/Northglass-Labs/mirage-ios) conta
 
 **23 December 2026 · 0.1.1 (9).** Adds encrypted receipts for texts, delivery marks, message details, replies, who opened a snap in a group, a confirmation after comparing safety numbers, an emoji as a group’s icon, a friend’s name in friend links, the system tab bar, and support for a former relay address in friend links.
 
+**24 December 2026 · 0.1.1 (11).** Includes the changes of 0.1.1 (10), which was not released on its own: groups without required checks, usernames and nicknames, profiles, adding friends from a group, sending right after an approval, drawing on photos and videos, a default reaction, pasted photos and pinch to zoom. Adds light and dark appearance with a setting, system bars, lists, sheets and buttons, and changing the chat timer from Details.
+
 ## Emoji data
 
 The [emoji list](ios/Mirage/Chat/Emoji.json) is made from Unicode Emoji 17.0 and CLDR 48 data, copyright © 1991–2026 Unicode, Inc., under the [Unicode License v3](ios/Mirage/Settings.bundle/Unicode.plist). The license is also in iOS Settings under **Apps → Mirage → Unicode license**.

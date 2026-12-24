@@ -38,8 +38,8 @@ final class ThreadControls {
     /// The original of a quote, to scroll to.
     var jump: UUID?
     var highlighted: UUID?
-    /// Counts replies begun, each of which opens the keyboard.
-    var replies = 0
+    /// The message field has the keyboard, or should get it.
+    var typing = false
     var covered: Bool {
         timer || recipients || deletion != nil || menu != nil || picking != nil || reactors != nil
             || details != nil
@@ -108,10 +108,10 @@ struct ConversationView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 18) {
                         Button(friend.state, systemImage: "exclamationmark.shield") {
-                            session.path.append(.verify(id))
+                            session.path.append(.profile(id))
                         }
                         .frame(minHeight: 44)
-                        Text("Sending and viewing are blocked. Verify this friend again to continue.")
+                        Text("Nothing is sent or shown here for now. Tap above to see why.")
                         BlockedCopies(peer: id)
                     }.padding(22)
                 }
@@ -144,7 +144,6 @@ private struct ThreadView: View {
     let target: Target
     @State private var controls = ThreadControls()
     @State private var titleWidth: CGFloat = 168
-    @FocusState private var typing: Bool
 
     var body: some View {
         @Bindable var controls = controls
@@ -160,13 +159,13 @@ private struct ThreadView: View {
                 groupStatus(summary)
             }
             if items.isEmpty, case .friend(let friend) = target {
-                ContentUnavailableView("Start a conversation", systemImage: "bubble.left.and.bubble.right",
+                ContentUnavailableView("Start a Conversation", systemImage: "bubble.left.and.bubble.right",
                     description: Text("Send a message or take a photo for \(friend.name)."))
-                    .onTapGesture { typing = false }
+                    .onTapGesture { controls.typing = false }
             } else {
                 history(items)
             }
-            Composer(thread: target.id, policy: policy).focused($typing)
+            Composer(thread: target.id, policy: policy)
         }
         .accessibilityHidden(controls.menu != nil)
         .modifier(ItemMenuHost(controls: controls) { menu, frame in
@@ -194,17 +193,17 @@ private struct ThreadView: View {
                 switch target {
                 case .friend(let friend):
                     Button {
-                        session.path.append(.verify(friend.id))
+                        session.path.append(.profile(friend.id))
                     } label: {
                         HStack(spacing: 5) {
-                            Text(friend.name).font(.headline).foregroundStyle(.white).lineLimit(1)
+                            Text(friend.name).font(.headline).foregroundStyle(Color.primary).lineLimit(1)
                             Image(systemName: friend.verified ? "checkmark.seal.fill" : "info.circle")
                                 .font(.subheadline)
                         }.frame(minHeight: 44)
                     }
-                    .accessibilityLabel(friend.state)
-                    .accessibilityValue(friend.name)
-                    .accessibilityHint("Show details and review safety number")
+                    .accessibilityLabel(friend.name)
+                    .accessibilityValue(friend.verified ? "Verified" : "")
+                    .accessibilityHint("Show details")
                 case .group(let summary, _):
                     Button {
                         session.path.append(.groupDetails(summary.id))
@@ -212,7 +211,7 @@ private struct ThreadView: View {
                         HStack(spacing: 6) {
                             if let emoji = summary.emoji { Text(verbatim: emoji).font(.headline) }
                             else { Image(systemName: "person.2.fill").font(.subheadline) }
-                            Text(summary.title).font(.headline).foregroundStyle(.white).lineLimit(1)
+                            Text(summary.title).font(.headline).foregroundStyle(Color.primary).lineLimit(1)
                             Image(systemName: "chevron.right").font(.footnote.bold())
                         }.frame(maxWidth: titleWidth, minHeight: 44)
                     }
@@ -224,7 +223,7 @@ private struct ThreadView: View {
             ToolbarItem(placement: .topBarTrailing) {
                 let label = destination?.timerLabel ?? policy.duration.label
                 Button {
-                    typing = false
+                    controls.typing = false
                     controls.menu = nil
                     controls.timer = true
                 } label: {
@@ -254,10 +253,22 @@ private struct ThreadView: View {
         .sheet(isPresented: Binding(get: { controls.details != nil }, set: { if !$0 { controls.details = nil } })) {
             if let item = items.first(where: { $0.id == controls.details }) { MessageDetails(item: item) }
         }
-        .onChange(of: controls.replies) { typing = true }
         .onChange(of: controls.covered || session.viewer.isOpening || session.viewer.isPresenting) {
-            typing = false
+            controls.typing = false
         }
+        #if DEBUG
+        .task {
+            guard let screen = SyntheticScenario.opened else { return }
+            try? await Task.sleep(for: .seconds(1))
+            switch screen {
+            case "timer", "grouptimer": controls.timer = true
+            case "grouprecipients": controls.recipients = true
+            case "receipt": controls.details = items.last { $0.hasDetails }?.id
+            case "menu": controls.menu = items.last { $0.canDelete }.map { .init(id: $0.id, support: .ready) }
+            default: break
+            }
+        }
+        #endif
     }
 
     private var destination: GroupDestination? {
@@ -284,13 +295,13 @@ private struct ThreadView: View {
             if let note = session.openNote(for: item) { MenuNote(text: note, icon: "checkmark.circle.fill") }
             // The bar can't show a choice that came from the full panel.
             if support == .ready, let mine, !Emoji.defaults.contains(mine) {
-                MenuAction(title: "Remove reaction", icon: "minus.circle") {
+                MenuAction(title: "Remove Reaction", icon: "minus.circle") {
                     controls.menu = nil
                     react(nil, to: item)
                 }
             }
             if item.savedKind != nil {
-                MenuAction(title: "Save to camera roll", icon: "square.and.arrow.down") {
+                MenuAction(title: "Save to Camera Roll", icon: "square.and.arrow.down") {
                     controls.menu = nil
                     Task { await session.saveItem(item.id) }
                 }
@@ -306,16 +317,16 @@ private struct ThreadView: View {
 
     @ViewBuilder private func groupStatus(_ summary: GroupSummary) -> some View {
         if !summary.active {
-            Label("Archived group", systemImage: "archivebox").foregroundStyle(Color.muted)
+            Label("Archived Group", systemImage: "archivebox").foregroundStyle(Color.muted)
         } else if let pending = summary.pending {
             Label(pending.label, systemImage: "clock").foregroundStyle(Color.muted)
         } else if summary.memberCount == 1 {
             Text("You’re the only member.").font(.footnote).foregroundStyle(Color.muted)
         } else if !summary.missingChecks.isEmpty {
-            Button("Review verification", systemImage: "checkmark.shield") {
+            Button("A safety number changed", systemImage: "exclamationmark.shield") {
                 session.path.append(.groupDetails(summary.id))
             }
-            .frame(minHeight: 44)
+            .foregroundStyle(Color.caution).frame(minHeight: 44)
         }
     }
 
@@ -388,13 +399,14 @@ private struct ThreadView: View {
             .onChange(of: controls.menu == nil) { _, closed in
                 if closed, controls.catchUp() { proxy.scrollTo("latest", anchor: .bottom) }
             }
+            .solidUnderBar()
             .scrollDismissesKeyboard(.interactively)
-            .simultaneousGesture(TapGesture().onEnded { typing = false })
+            .simultaneousGesture(TapGesture().onEnded { controls.typing = false })
         }
     }
 }
 
-private struct ChatTimer: View {
+struct ChatTimer: View {
     @Environment(Session.self) private var session
     @Environment(\.dismiss) private var dismiss
     let thread: ConversationID
@@ -409,61 +421,54 @@ private struct ChatTimer: View {
 
     var body: some View {
         NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
-                    if case .group = thread {
-                        if group?.roster.unavailablePolicy != nil {
-                            Text("The previous timer couldn’t be verified. Choose a new timer to continue.")
-                                .foregroundStyle(.orange)
-                        }
-                        Text("Anyone who can message every member can choose when new messages, saved photos and saved videos disappear. Earlier messages keep their timers.")
-                    } else {
-                        Text("Either of you can choose when new messages, saved photos and saved videos disappear. Earlier messages keep their timers.")
-                    }
-                    VStack(spacing: 0) {
-                        ForEach(ChatDuration.allCases, id: \.self) { duration in
-                            let selected = group?.roster.unavailablePolicy == nil && session.policy(for: thread).duration == duration
-                            Button {
-                                if selected { dismiss() }
-                                else { choose(duration) }
-                            } label: {
-                                HStack {
-                                    Text(duration.label)
-                                    Spacer()
-                                    if selected { Image(systemName: "checkmark.circle.fill").font(.title3) }
-                                }
-                                .fontWeight(selected ? .semibold : .regular)
-                                .foregroundStyle(selected ? Color.glow : .white)
-                                .padding(.horizontal, 18).frame(minHeight: 52)
-                                .contentShape(Rectangle())
+            List {
+                Section {
+                    ForEach(ChatDuration.allCases, id: \.self) { duration in
+                        let selected = session.timer(of: thread) == duration
+                        Button {
+                            if selected { dismiss() }
+                            else { choose(duration) }
+                        } label: {
+                            HStack {
+                                Text(duration.label)
+                                Spacer()
+                                if selected { Image(systemName: "checkmark").fontWeight(.semibold).foregroundStyle(Color.glow) }
                             }
-                            .accessibilityLabel(duration.label)
-                            .accessibilityAddTraits(selected ? .isSelected : [])
-                            if duration != .never { Divider().padding(.leading, 18) }
+                            .contentShape(Rectangle())
                         }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(duration.label)
+                        .accessibilityAddTraits(selected ? .isSelected : [])
                     }
-                    .background(Color.lagoon.opacity(0.64), in: RoundedRectangle(cornerRadius: 22))
-                    VStack(alignment: .leading, spacing: 10) {
-                        Label("When the timer starts", systemImage: "timer")
-                            .font(.headline).foregroundStyle(.white)
-                        Text("On your phone, the countdown starts when you send. For each recipient, it starts when they first see the message or photo, or open a timed photo or video.")
-                        Text("No deletion keeps each copy until it’s removed on that phone. View-once and replay snaps keep their own rules.")
-                        Label("Receipts", systemImage: "checkmark.circle")
-                            .font(.headline).foregroundStyle(.white)
-                        Text("Senders see when their messages, photos and videos reach you and when you see them. For a view-once or replay snap in a group, everyone can see who opened it. Receipts are encrypted.")
+                } header: {
+                    if group?.roster.unavailablePolicy != nil {
+                        Text("The previous timer couldn’t be verified. Choose a new timer to continue.")
+                            .foregroundStyle(Color.caution).textCase(nil)
                     }
-                    .font(.subheadline).foregroundStyle(Color.muted).lineSpacing(2)
+                } footer: {
+                    Text("\(group == nil ? "Either of you" : "Anyone in the group") can choose when new messages, saved photos and saved videos disappear. Earlier messages keep their timers.")
+                        .foregroundStyle(Color.muted)
                 }
-                .padding(22)
+                Section("When the Timer Starts") {
+                    Text("On your phone, the countdown starts when you send. For each recipient, it starts when they first see the message or photo, or open a timed photo or video.")
+                    Text("No deletion keeps each copy until it’s removed on that phone. View-once and replay snaps keep their own rules.")
+                }
+                .font(.subheadline)
+                Section("Receipts") {
+                    Text("Senders see when their messages, photos and videos reach you and when you see them. For a view-once or replay snap in a group, everyone can see who opened it. Receipts are encrypted.")
+                }
+                .font(.subheadline)
             }
-            .background(Color.ink.ignoresSafeArea())
-            .navigationTitle("Chat timer").navigationBarTitleDisplayMode(.inline)
+            .listPage()
+            .navigationTitle("Chat Timer").navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
             }
+            .tint(.glow)
             .alert("Couldn’t change the timer", isPresented: $failed) {
                 Button("OK") {}
-            } message: { Text("Check verification and storage, then try again.") }
+            } message: { Text("Check your connection and storage, then try again.") }
+            .systemButtons()
             .disabled(saving)
         }
         .interactiveDismissDisabled(saving)
@@ -471,7 +476,8 @@ private struct ChatTimer: View {
     }
 
     private func choose(_ duration: ChatDuration) {
-        guard !saving, session.isViewing(thread) else { return }
+        guard !saving else { return }
+        guard session.showsTimer(of: thread) else { dismiss(); return }
         saving = true
         Task {
             defer { saving = false }
@@ -511,7 +517,7 @@ struct BlockedCopies: View {
         let copies = session.inbox.blockedCopies(for: thread)
         if !copies.isEmpty {
             Divider()
-            Text("Saved on this iPhone").font(.headline)
+            Text("Saved on This iPhone").font(.headline)
             VStack {
                 ForEach(copies) { copy in
                     HStack {
@@ -525,6 +531,19 @@ struct BlockedCopies: View {
                 }
             }
         }
+    }
+}
+
+private extension View {
+    /// Keeps the clock legible above pictures.
+    @ViewBuilder func solidUnderBar() -> some View {
+        if #available(iOS 26, *) {
+            // The system's own edge turns the clock and the name white above a dark picture, also in light. Its
+            // hard one doesn't, but keeps the last look when the iPhone turns light or dark.
+            scrollEdgeEffectHidden(true, for: .top).safeAreaInset(edge: .top, spacing: 0) {
+                Color.clear.frame(maxWidth: .infinity).frame(height: 0).background(Color.ink, ignoresSafeAreaEdges: .top)
+            }
+        } else { self }
     }
 }
 
@@ -542,15 +561,16 @@ private struct DeleteCopy: ViewModifier {
     @Binding var id: UUID?
 
     func body(content: Content) -> some View {
-        content.confirmationDialog("Delete your copy?", isPresented: Binding(
+        content.tint(.glow).confirmationDialog("Delete your copy?", isPresented: Binding(
             get: { id != nil }, set: { if !$0 { id = nil } }
         ), titleVisibility: .visible, presenting: id) { item in
-            Button("Delete from this iPhone", role: .destructive) {
+            Button("Delete from This iPhone", role: .destructive) {
                 Task {
                     do { try await session.deleteItem(item) }
                     catch { session.alert = "Couldn’t delete that copy. Please try again." }
                 }
             }
         } message: { _ in Text("This won’t cancel delivery or remove anyone else’s copy.") }
+        .systemButtons()
     }
 }

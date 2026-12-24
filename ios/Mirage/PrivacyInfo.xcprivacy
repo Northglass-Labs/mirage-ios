@@ -7,6 +7,15 @@
     <key>NSPrivacyAccessedAPITypes</key>
     <array>
         <dict>
+            <!-- Keep the chosen appearance, which only this app reads. -->
+            <key>NSPrivacyAccessedAPIType</key>
+            <string>NSPrivacyAccessedAPICategoryUserDefaults</string>
+            <key>NSPrivacyAccessedAPITypeReasons</key>
+            <array>
+                <string>CA92.1</string>
+            </array>
+        </dict>
+        <dict>
             <!-- Check locally for enough space to record and save a video. -->
             <key>NSPrivacyAccessedAPIType</key>
             <string>NSPrivacyAccessedAPICategoryDiskSpace</string>

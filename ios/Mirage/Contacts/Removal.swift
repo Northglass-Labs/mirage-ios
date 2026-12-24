@@ -34,7 +34,10 @@ extension LocalState {
 
     /// People the relay should not notify about, each with the groups in which it still should.
     var silencedPeople: [UUID: Set<UUID>] {
-        Dictionary(uniqueKeysWithValues: (removedFriends ?? []).map { peer in
+        // Someone this phone has asked again may answer.
+        let asked = Set((pendingFriendRequests ?? [:]).values.filter { $0.inviteID == nil }.map(\.issuer.id))
+            .union((friendWaits ?? [:]).values.filter { $0.acceptanceID == nil }.map(\.peer.id))
+        return Dictionary(uniqueKeysWithValues: (removedFriends ?? []).subtracting(asked).map { peer in
             (peer, Set(groups.filter { $0.value.active && $0.value.roster.member(peer) != nil }.keys))
         })
     }
@@ -74,7 +77,10 @@ extension LocalState {
             group.roster.member(peer) != nil || group.previous.contains { $0.roster.member(peer) != nil }
         }
         let inGroups = !shared.isEmpty || history.values.contains { $0.group?.sender.id == peer }
-        if !inGroups { friendNames?[peer] = nil }
+        if !inGroups {
+            friendNames?[peer] = nil
+            usernames?[peer] = nil
+        }
         if contact.changed, !inGroups {
             // Nothing depends on the old card any more. A new link can bring the new one.
             contacts[peer] = nil

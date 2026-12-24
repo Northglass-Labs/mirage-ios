@@ -92,10 +92,10 @@ private final class VideoGrant: Sendable {
     }
 }
 
-private extension VideoMetadata {
+extension VideoMetadata {
     init(_ descriptor: VideoDescriptor) {
         self.init(quality: descriptor.quality, durationMS: descriptor.durationMS, hasAudio: descriptor.hasAudio,
-                  caption: descriptor.caption)
+                  caption: descriptor.caption, drawing: descriptor.drawing)
     }
 }
 
@@ -248,8 +248,8 @@ final class Viewer: NSObject {
     }
     /// A video is loading. Nobody has seen any of it yet.
     var isWaitingForFrame: Bool { playing != nil && appeared == nil }
-    /// The text of the video, once there is a picture under it.
-    var caption: SnapCaption? { isWaitingForFrame ? nil : video?.caption }
+    /// What was added to the video, once there is a picture under it.
+    var marks: SnapMarks { isWaitingForFrame ? SnapMarks() : video?.marks ?? SnapMarks() }
     var isPresenting: Bool { image != nil || video != nil }
     /// What is on screen, if its sender chose Save in chat.
     var savedItem: UUID? {

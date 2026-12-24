@@ -34,7 +34,7 @@ final class VideoPlayer {
     private let playback: VideoPlayback
     private let authorized: () -> Bool
     private let finished: (VideoPlayer, Bool) -> Void
-    var caption: SnapCaption? { metadata.caption }
+    var marks: SnapMarks { metadata.marks }
     /// Known once the clip is about to play.
     private(set) var picture: CGSize?
     private var started = false

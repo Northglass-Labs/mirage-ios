@@ -9,6 +9,7 @@ struct MessageRow: View {
     @State private var preview: CGImage?
     @State private var failed = false
     @State private var readFailed = false
+    @State private var liked = 0
     @ScaledMetric(relativeTo: .body) private var markerSize = 20.0
 
     private var savedImage: Bool { item.content == .photo(retention: .saved, seconds: nil) }
@@ -58,7 +59,7 @@ struct MessageRow: View {
                 if bubbled {
                     // The marks in the bubble say everything else.
                     if item.status == .failed, let status = item.status {
-                        Text(delivery(status)).font(.caption).foregroundStyle(.orange).padding(.horizontal, 5)
+                        Text(delivery(status)).font(.caption).foregroundStyle(Color.caution).padding(.horizontal, 5)
                     }
                 } else if item.isNotice {
                     metadata
@@ -93,10 +94,11 @@ struct MessageRow: View {
             }
         })
         .background {
-            RoundedRectangle(cornerRadius: 14).fill(.white.opacity(controls.highlighted == item.id ? 0.1 : 0))
+            RoundedRectangle(cornerRadius: 14).fill(.primary.opacity(controls.highlighted == item.id ? 0.1 : 0))
                 .padding(.horizontal, -8).padding(.vertical, -5)
                 .animation(.easeOut(duration: 0.3), value: controls.highlighted == item.id)
         }
+        .sensoryFeedback(.impact(weight: .light), trigger: liked)
         // Not for receipts, which would talk over the conversation.
         .onChange(of: item.status) { _, status in
             if let status, session.isViewing(item.conversation),
@@ -129,7 +131,7 @@ struct MessageRow: View {
 
     private func answer() {
         guard idle, session.setReply(item, in: item.conversation) else { return }
-        controls.replies += 1
+        controls.typing = true
     }
 
     /// The sender of a snap sees at once who in the group opened it. The others hold it to see.
@@ -142,6 +144,22 @@ struct MessageRow: View {
     private var menu: (() -> Void)? {
         guard item.takesReactions || item.canDelete || session.openNote(for: item) != nil else { return nil }
         return { openMenu() }
+    }
+
+    private var likes: (() -> Void)? {
+        guard item.takesReactions else { return nil }
+        return { like() }
+    }
+
+    /// Adds the default reaction, or takes it away again.
+    private func like() {
+        guard item.takesReactions, idle, session.isViewing(item.conversation) else { return }
+        let favorite = session.inbox.defaultReaction
+        Task {
+            guard await session.reactionSupport(for: item.id) == .ready else { return openMenu() }
+            liked += 1
+            await session.react(item.reaction(of: me) == favorite ? nil : favorite, to: item.id)
+        }
     }
 
     private func openMenu() {
@@ -201,12 +219,13 @@ struct MessageRow: View {
                     .frame(maxWidth: item.reply == nil ? nil : .infinity, alignment: .leading)
                     .trackVisibility($visible)
                     BubbleMarks(item: item).accessibilityHidden(true)
-                        .foregroundStyle(item.outgoing ? Color.ink.opacity(0.68) : Color.muted)
+                        .foregroundStyle(item.outgoing ? Color.onGlow.opacity(0.78) : .muted)
                 }
             }
             .padding(.horizontal, 15).padding(.top, 10).padding(.bottom, reactions == nil ? 10 : 15)
-            .foregroundStyle(item.outgoing ? Color.ink : .white)
-            .background(item.outgoing ? Color.glow : .white.opacity(0.1), in: bubble)
+            .foregroundStyle(item.outgoing ? Color.onGlow : .primary)
+            .background(item.outgoing ? Color.glow : .bubble, in: bubble)
+            .onTapGesture(count: 2, perform: like)
             .onLongPressGesture { menu?() }
             .accessibilityActions { spokenActions }
             .accessibilityHidden(!revealed)
@@ -218,7 +237,7 @@ struct MessageRow: View {
             let revealed = session.canReveal(item)
             inlinePhoto(revealed: revealed)
                 .trackVisibility($visible)
-                .mediaGestures(open: openSnap, menu: menu)
+                .mediaGestures(open: openSnap, menu: menu, twice: likes)
                 .accessibilityActions { spokenActions }
                 .allowsHitTesting(failed || revealed)
                 .accessibilityHidden(!failed && !revealed)
@@ -253,7 +272,7 @@ struct MessageRow: View {
                     .accessibilityValue(status.map { "\($0), \(value)" } ?? value)
                     .accessibilityAddTraits(.isButton)
                     .accessibilityAction { openSnap() }
-                    .mediaGestures(open: openSnap, menu: menu)
+                    .mediaGestures(open: openSnap, menu: menu, twice: likes)
                     .accessibilityActions { spokenActions }
             } else if let status = item.status {
                 opened(marker(delivery(status), video: video))
@@ -364,7 +383,7 @@ struct MessageRow: View {
         Text(item.sent, style: .time)
         if let status = item.status {
             Text(delivery(status))
-                .foregroundStyle(status == .failed ? .orange : Color.muted)
+                .foregroundStyle(status == .failed ? Color.caution : .muted)
         }
     }
 
@@ -409,7 +428,7 @@ struct MessageRow: View {
                         if displayed { await session.viewer.didDisplayInline(item) }
                     }
             } else if failed {
-                Label("Open photo", systemImage: "photo")
+                Label("Open Photo", systemImage: "photo")
                     .accessibilityAction { openSnap() }
             } else {
                 ProgressView()
@@ -418,7 +437,7 @@ struct MessageRow: View {
         .frame(width: 168, height: 218)
         .overlay(alignment: .bottom) { mediaMarks }
         .clipShape(bubble)
-        .overlay { bubble.stroke(.white.opacity(0.15)) }
+        .overlay { bubble.stroke(.primary.opacity(0.15)) }
         .contentShape(bubble)
     }
 
@@ -443,12 +462,12 @@ struct MessageRow: View {
                 if playback == .loop { Image(systemName: "repeat") }
                 Text(VideoElapsed.text(seconds)).monospacedDigit()
             }
-            .font(.caption.bold())
+            .font(.caption.bold()).foregroundStyle(.white)
             .padding(.horizontal, 9).padding(.vertical, 4)
             .background(.black.opacity(0.66), in: Capsule()).padding(10)
         }
         .clipShape(bubble)
-        .overlay { bubble.stroke(.white.opacity(0.15)) }
+        .overlay { bubble.stroke(.primary.opacity(0.15)) }
         .contentShape(bubble)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Open saved video")
@@ -456,7 +475,7 @@ struct MessageRow: View {
         .accessibilityAddTraits(.isButton)
         .accessibilityAction { openSnap() }
         .trackVisibility($visible)
-        .mediaGestures(open: openSnap, menu: menu)
+        .mediaGestures(open: openSnap, menu: menu, twice: likes)
         .accessibilityActions { spokenActions }
         .task(id: session.viewer.generation) { await loadPreview() }
     }
@@ -475,14 +494,14 @@ struct MessageRow: View {
     }
 
     private func marker(_ title: String, video: Bool, accessory: String? = nil, seconds: Int? = nil) -> some View {
-        let accent = video ? Color.glow : MediaGlyph.photoColor
+        let accent = video ? Color.glow : .photo
         return HStack(spacing: 7) {
             MediaGlyph(outgoing: item.outgoing, filled: item.outgoing ? item.openedLabel == nil : item.isUnread,
                        video: video, size: markerSize)
                 .foregroundStyle(accent)
             Text(title)
                 .font(.subheadline.weight(.semibold))
-                .foregroundStyle(item.status == .failed ? .orange : accent)
+                .foregroundStyle(item.status == .failed ? Color.caution : accent)
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityValue(video ? "Video" : "Photo")
             if let accessory {
@@ -579,7 +598,6 @@ private struct QuotedText: Layout {
 }
 
 struct MediaGlyph: View {
-    static let photoColor = Color(red: 1, green: 0.42, blue: 0.59)
     let outgoing: Bool
     let filled: Bool
     let video: Bool
@@ -610,7 +628,7 @@ struct MediaGlyph: View {
             if video && !outgoing {
                 Image(systemName: "play.fill")
                     .font(.system(size: size * 0.39))
-                    .foregroundStyle(filled ? Color.ink : Color.glow)
+                    .foregroundStyle(filled ? Color.onGlow : .glow)
             }
         }
         .frame(width: outgoing ? size * 1.15 : size, height: size)
@@ -626,13 +644,24 @@ private extension View {
         onScrollVisibilityChange(threshold: 0.0001) { visible.wrappedValue = $0 }
     }
 
-    // Holding media for its menu must never open it on release.
-    func mediaGestures(open: @escaping () -> Void, menu: (() -> Void)?) -> some View {
-        gesture(LongPressGesture().exclusively(before: TapGesture()).onEnded { result in
-            switch result {
-            case .first: menu?()
-            case .second: open()
-            }
-        })
+    // Holding media for its menu must never open it on release. With `twice`, a single tap waits to see
+    // whether another follows.
+    @ViewBuilder func mediaGestures(open: @escaping () -> Void, menu: (() -> Void)?, twice: (() -> Void)? = nil) -> some View {
+        if let twice {
+            gesture(LongPressGesture().exclusively(before: TapGesture(count: 2).exclusively(before: TapGesture())).onEnded { result in
+                switch result {
+                case .first: menu?()
+                case .second(.first): twice()
+                case .second(.second): open()
+                }
+            })
+        } else {
+            gesture(LongPressGesture().exclusively(before: TapGesture()).onEnded { result in
+                switch result {
+                case .first: menu?()
+                case .second: open()
+                }
+            })
+        }
     }
 }

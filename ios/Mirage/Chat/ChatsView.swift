@@ -40,75 +40,38 @@ struct ChatsView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 8) {
-                    heading
-                    Spacer(minLength: 4)
-                    actions
+        let rows = chats, requests = session.inbox.requests
+        TimelineView(.periodic(from: .now, by: 60)) { clock in
+            List {
+                if session.offline {
+                    Label("Sync interrupted. Retrying automatically.", systemImage: "arrow.clockwise")
+                        .font(.footnote).foregroundStyle(Color.muted)
+                        .listRowSeparator(.hidden).listRowBackground(Color.clear)
                 }
-                VStack(alignment: .leading, spacing: 10) {
-                    heading
-                    ViewThatFits(in: .horizontal) {
-                        HStack { actions }
-                        VStack(alignment: .leading) { actions }
+                if !requests.isEmpty { FriendRequestsView(requests: requests) }
+                Section {
+                    ForEach(session.inbox.creatingGroups, id: \.self) { title in
+                        Label("Creating \(title)…", systemImage: "clock")
+                    }
+                    ForEach(rows) { chat in
+                        ChatRow(chat: chat, now: clock.date)
+                            .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 12))
                     }
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .listRowBackground(Color.clear)
+                .listSectionSeparator(.hidden)
             }
-            .padding(.horizontal, 20).padding(.vertical, 14)
-
-            if session.offline {
-                Label("Sync interrupted. Retrying automatically.", systemImage: "arrow.clockwise")
-                    .font(.footnote).foregroundStyle(Color.muted).padding(.horizontal)
-            }
-            let rows = chats
-            ScrollView {
-                TimelineView(.periodic(from: .now, by: 60)) { clock in
-                    LazyVStack(spacing: 0) {
-                        if !session.inbox.requests.isEmpty {
-                            FriendRequestsView(requests: session.inbox.requests)
-                        }
-                        ForEach(session.inbox.creatingGroups, id: \.self) { title in
-                            Label("Creating \(title)…", systemImage: "clock").padding(.vertical)
-                        }
-                        ForEach(rows) { chat in
-                            ChatRow(chat: chat, now: clock.date)
-                        }
-                    }
-                    .padding(.horizontal, 16)
-                }
-            }
-            .refreshable { session.sync() }
-            .overlay {
-                if rows.isEmpty && session.inbox.creatingGroups.isEmpty && session.inbox.requests.isEmpty {
-                    ContentUnavailableView("No chats yet", systemImage: "bubble.left.and.bubble.right",
-                        description: Text("Add a friend to start sharing messages and photos."))
-                }
+            .listStyle(.plain)
+        }
+        .scrollContentBackground(.hidden)
+        .background(Color.ink.ignoresSafeArea())
+        .refreshable { session.sync() }
+        .overlay {
+            if rows.isEmpty && session.inbox.creatingGroups.isEmpty && requests.isEmpty {
+                ContentUnavailableView("No Chats Yet", systemImage: "bubble.left.and.bubble.right",
+                    description: Text("Add a friend to start sharing messages and photos."))
             }
         }
-    }
-
-    private var heading: some View {
-        Text("Chats").font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
-    }
-
-    @ViewBuilder private var actions: some View {
-        Button { session.path.append(.newGroup) } label: {
-            Label("New group", systemImage: "person.2.badge.plus")
-                .labelStyle(.iconOnly)
-                .font(.system(size: 19, weight: .semibold)).foregroundStyle(Color.glow)
-                .frame(width: 44, height: 44)
-                .background(Color.lagoon, in: Circle())
-                .contentShape(Rectangle())
-        }
-        Button { session.path.append(.add) } label: {
-            Label("Add friend", systemImage: "person.badge.plus")
-                .font(.subheadline.bold()).foregroundStyle(Color.ink)
-                .padding(.horizontal, 10).frame(minHeight: 44)
-                .background(Color.glow, in: Capsule())
-        }
-        .accessibilityLabel("Add a friend")
     }
 }
 
@@ -129,7 +92,7 @@ private struct ChatRow: View {
     private var opensSnaps: Bool { friend?.canSend != false && (activity?.snaps ?? 0) > 0 }
 
     private func enter() {
-        if let friend, !friend.canSend { session.path.append(.verify(friend.id)) }
+        if let friend, !friend.canSend { session.path.append(.profile(friend.id)) }
         else { session.path.append(.conversation(chat.id)) }
     }
 
@@ -137,12 +100,12 @@ private struct ChatRow: View {
         switch chat {
         case .friend(let friend, _):
             if friend.changed { return (friend.state, "exclamationmark.shield") }
-            guard friend.canSend else { return (friend.state, friend.waiting ? "clock" : "shield") }
-            return (friend.state, friend.verified ? "checkmark.shield" : "person.2")
+            guard friend.canSend else { return (friend.state, friend.unconfirmed ? "person.crop.circle.badge.questionmark" : "shield") }
+            return (friend.state, "person.2")
         case .group(let group):
             guard group.active else { return ("Archived group", "archivebox") }
             if let pending = group.pending { return (pending.label, "clock") }
-            if !group.missingChecks.isEmpty { return ("Verification needed", "exclamationmark.shield") }
+            if !group.missingChecks.isEmpty { return ("Safety number changed", "exclamationmark.shield") }
             return ("\(group.memberCount) members", "person.2")
         }
     }
@@ -153,21 +116,20 @@ private struct ChatRow: View {
     }
 
     @ViewBuilder private var icon: some View {
-        let blue = Color(red: 0.33, green: 0.70, blue: 1)
         let kind = activity?.kind
         switch kind {
         case .newMessage, .messageReceived:
             Image(systemName: kind == .newMessage ? "bubble.left.fill" : "bubble.left")
-                .foregroundStyle(blue)
+                .foregroundStyle(Color.message)
         case .photoSent, .videoSent, .messageSent:
-            let accent = kind == .videoSent ? Color.glow : MediaGlyph.photoColor
+            let accent = kind == .videoSent ? Color.glow : .photo
             MediaGlyph(outgoing: true, filled: activity?.opened == nil && (kind != .messageSent || activity?.stage != .read),
                        video: kind == .videoSent, size: iconSize)
-                .foregroundStyle(kind == .messageSent ? blue : accent)
+                .foregroundStyle(kind == .messageSent ? Color.message : accent)
         case .newSnap, .newVideo, .photoReceived, .videoReceived:
             let video = kind == .newVideo || kind == .videoReceived
             MediaGlyph(outgoing: false, filled: kind == .newSnap || kind == .newVideo, video: video, size: iconSize)
-                .foregroundStyle(video ? Color.glow : MediaGlyph.photoColor)
+                .foregroundStyle(video ? Color.glow : .photo)
         case .timer: Image(systemName: "timer")
         case .photoSaved, .videoSaved: Image(systemName: "square.and.arrow.down")
         case .failed: Image(systemName: "exclamationmark.circle")
@@ -197,7 +159,7 @@ private struct ChatRow: View {
         HStack(spacing: 8) {
             Text(chat.name)
                 .font(.title3.weight(unread > 0 ? .semibold : .medium))
-                .foregroundStyle(.white)
+                .foregroundStyle(.primary)
                 .lineLimit(typeSize.isAccessibilitySize ? nil : 2)
             if case .group(let group) = chat, activity != nil,
                !group.active || group.pending != nil || !group.missingChecks.isEmpty {
@@ -206,7 +168,7 @@ private struct ChatRow: View {
             if unread > 0 {
                 Text("\(unread)").font(.caption.bold()).monospacedDigit()
                     .padding(.horizontal, 6).frame(minWidth: 20, minHeight: 20).fixedSize()
-                    .background(Color.glow, in: Capsule()).foregroundStyle(Color.ink)
+                    .background(Color.glow, in: Capsule()).foregroundStyle(Color.onGlow)
             }
         }
     }
@@ -221,9 +183,10 @@ private struct ChatRow: View {
                 Text(subtitle).fontWeight(unread > 0 ? .semibold : .medium)
             }
             .font(.subheadline)
-            .foregroundStyle(friend?.changed == true || activity?.kind == .failed ? Color.orange : .muted)
+            .foregroundStyle(friend?.changed == true || activity?.kind == .failed ? Color.caution : .muted)
         }
         .multilineTextAlignment(.leading)
+        .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] }
     }
 
     var body: some View {
@@ -248,7 +211,7 @@ private struct ChatRow: View {
                     details
                     Spacer(minLength: 0)
                     if friend?.canSend == false {
-                        Image(systemName: "chevron.right").font(.footnote.bold()).foregroundStyle(Color.muted)
+                        Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(.tertiary)
                             .frame(width: 44)
                     }
                 }
@@ -261,7 +224,7 @@ private struct ChatRow: View {
                 Button { session.capture(for: .direct(friend.id)) } label: {
                     Image(systemName: "camera")
                         .font(.title3)
-                        .foregroundStyle(Color.muted.opacity(0.75))
+                        .foregroundStyle(Color.muted)
                         .frame(width: 44, height: 44)
                         .contentShape(Rectangle())
                 }
@@ -273,6 +236,7 @@ private struct ChatRow: View {
 }
 
 struct Initials: View {
+    @Environment(\.colorScheme) private var scheme
     let name: String
     var highlighted = false
     var diameter: CGFloat = 46
@@ -284,20 +248,30 @@ struct Initials: View {
         return (String(first) + last).uppercased()
     }
 
-    private var tint: Color {
+    private var tint: Color { Self.tint(of: name) }
+
+    static func tint(of name: String) -> Color {
         // Keep the same local name's tint across relaunches and row reordering.
         let hue = 206 + name.utf8.reduce(0) { (101 * $0 + Int($1)) % 131 }
         return Color(hue: Double(hue) / 360, saturation: 0.58, brightness: 0.96)
     }
 
+    static func ink(on tint: Color, in scheme: ColorScheme) -> Color {
+        scheme == .dark ? tint.mix(with: .white, by: 0.78) : tint.mix(with: .black, by: 0.62)
+    }
+
+    /// Of the tint, from one end of the circle to the other.
+    static func strengths(in scheme: ColorScheme) -> [Double] { [scheme == .dark ? 0.58 : 0.4, 0.22] }
+
     var body: some View {
         Text(letters)
-            .font(.system(.title3, design: .rounded, weight: .semibold))
+            // The circle doesn't grow with the text size, so neither do the letters in it.
+            .font(.system(size: diameter * 0.4, weight: .semibold, design: .rounded))
             .lineLimit(1).minimumScaleFactor(0.5).padding(4)
             .frame(width: diameter, height: diameter)
-            .foregroundStyle(tint.mix(with: .white, by: 0.78))
+            .foregroundStyle(Self.ink(on: tint, in: scheme))
             .background(
-                LinearGradient(colors: [tint.opacity(0.68), tint.opacity(0.22)],
+                LinearGradient(colors: Self.strengths(in: scheme).map { tint.opacity($0) },
                                startPoint: .topLeading, endPoint: .bottomTrailing),
                 in: Circle())
             .padding(4)

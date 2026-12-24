@@ -53,8 +53,10 @@ struct GroupIntroduction: Codable, Sendable {
     let recipient: UUID
     let title: String
     let roster: GroupAudience
-    /// Earlier builds leave it out and ignore it.
+    /// Earlier builds leave these out and ignore them.
     var icon: GroupEmoji?
+    /// Usernames as the creator knows them, never nicknames.
+    var names: [UUID: String]?
 }
 
 struct PreviousRoster: Codable, Sendable {

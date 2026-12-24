@@ -1,4 +1,5 @@
 import SignalKit
+import SwiftUI
 import Synchronization
 import XCTest
 @testable import Mirage
@@ -26,6 +27,7 @@ final class FriendLinkRoutingTests: XCTestCase {
             state.account = Account(card: card, credential: Data(repeating: 0, count: 32), pending: [])
             state.records = try engine.records()
             state.contacts[peer] = Contact(card: issuer, isFriend: true, linkConsent: UUID())
+            try state.setUsername("Avery", now: 1)
             return issuer
         }
         let relay = try Relay(base: origin) { _ in throw URLError(.notConnectedToInternet) }
@@ -34,6 +36,36 @@ final class FriendLinkRoutingTests: XCTestCase {
         session.active = true
         await session.refresh()
         return (session, try FriendLink(issuer: issuer, now: session.friendTime).url(origin: origin))
+    }
+
+    func testTheButtonsAboveChatsOpenTheirPages() async throws {
+        let (session, _) = try await fixture(try Vault(namespace: namespace), path: [])
+        session.page = .chats
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        // In a stack, as in the app. Without it, iOS 18 keeps the buttons in another property.
+        let home = NavigationStack { HomeView().toolbar(.hidden, for: .navigationBar) }
+        window.rootViewController = UIHostingController(rootView: home.environment(session))
+        window.isHidden = false
+        defer { window.isHidden = true }
+        func bars(in view: UIView) -> [UINavigationBar] {
+            view.subviews.flatMap { ($0 as? UINavigationBar).map { [$0] } ?? bars(in: $0) }
+        }
+        var chats: UINavigationItem?
+        for _ in 0..<200 where chats == nil {
+            try await Task.sleep(for: .milliseconds(10))
+            chats = bars(in: window).compactMap(\.topItem).first { $0.title == "Chats" }
+        }
+        let item = try XCTUnwrap(chats)
+        let buttons = (item.leftBarButtonItems ?? []) + (item.rightBarButtonItems ?? [])
+        XCTAssertEqual(buttons.map(\.accessibilityLabel), ["Settings", "Add Friend", "New Group"])
+        for (button, screen) in zip(buttons, [Screen.settings, .add, .newGroup]) {
+            session.path = []
+            let action = try XCTUnwrap(button.primaryAction)
+            action.performWithSender(button, target: nil)
+            action.performWithSender(button, target: nil)
+            XCTAssertEqual(session.path, [screen], "A fast second tap must not open it twice")
+        }
     }
 
     func testDirectSendMustRestoreTheDraftBeforeReviewCanNavigate() async throws {
@@ -92,6 +124,11 @@ final class FriendLinkRoutingTests: XCTestCase {
         session.active = true
         await session.reviewFriendLink()
         XCTAssertEqual(session.pendingFriendLink?.issuer.id, id)
+        XCTAssertEqual(session.path, [.add, .reviewLink])
+        session.path = [.add]
+        session.pasteFriendLink("\n \(try other.url(origin: origin).absoluteString)\n")
+        await session.reviewFriendLink()
+        XCTAssertEqual(session.pendingFriendLink?.issuer.id, id, "What was copied around a link doesn't matter")
         XCTAssertEqual(session.path, [.add, .reviewLink])
         session.pasteFriendLink("https://wrong.invalid/add#broken")
         XCTAssertNil(session.pendingFriendLink)

@@ -39,6 +39,7 @@ final class SnapSequenceTests: XCTestCase {
         let ids = [friend, other], me = me
         try await vault.transaction { state in
             state.account = Account(card: Card(id: me, identityKey: Data()), credential: Data(), pending: [])
+            state.username = Username(name: "Morgan", at: 2) // Links wait until there is one.
             for id in ids {
                 state.contacts[id] = Contact(card: Card(id: id, identityKey: Data()), isFriend: true,
                                              localVerified: true, remoteVerified: true)
@@ -137,6 +138,34 @@ final class SnapSequenceTests: XCTestCase {
         XCTAssertNil(session.alert)
         let read = try await vault.inspect { state, _ in state.history[text]?.seenAt }
         XCTAssertNil(read)
+    }
+
+    /// Beside the camera and a snap, the window is dark whatever was chosen. Everywhere else it isn't.
+    func testOnlyTheCameraAndSnapsDarkenTheWindow() async throws {
+        XCTAssertTrue(session.showsDarkPage, "Setup, until the account is known")
+        _ = try await snap(at: 100)
+        await session.refresh()
+        for page in HomePage.allCases {
+            session.page = page
+            XCTAssertEqual(session.showsDarkPage, page == .camera, "\(page)")
+        }
+        // Pushed from the camera's tab too.
+        for page in [HomePage.chats, .camera] {
+            session.page = page
+            for screen in [Screen.add, .settings, .newGroup, .conversation(chat), .profile(friend)] {
+                session.path = [screen]
+                XCTAssertFalse(session.showsDarkPage, "\(screen)")
+            }
+            session.path = [.conversation(chat), .capture(chat)]
+            XCTAssertTrue(session.showsDarkPage)
+        }
+        session.path = []
+        session.page = .chats
+        try await start()
+        XCTAssertTrue(session.showsDarkPage)
+        try await next()
+        XCTAssertFalse(session.showsSnaps)
+        XCTAssertFalse(session.showsDarkPage)
     }
 
     func testASecondTapNeverSkipsASnap() async throws {

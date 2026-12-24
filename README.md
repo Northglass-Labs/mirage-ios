@@ -6,6 +6,27 @@ Mirage is a SwiftUI messenger for a small circle of friends. Tap the shutter for
 
 This repository contains the iOS client, tests and relay protocol. You can explore the app offline using the simulator. Live messaging requires a compatible relay, which is operated separately.
 
+**New in Build 11**
+
+- **Light and dark.** Mirage follows the iPhone’s appearance. Choose one for Mirage alone in **Settings → Appearance**. The camera and opened snaps are always dark.
+- **System look.** Title bars, lists, sheets, menus, buttons and alerts are the system’s own.
+- **Paste.** A copied friend link or card opens in one tap.
+- **Chat timer.** Change it from a friend’s **Details** or **Group Details** too.
+
+**New in Build 10**
+
+- **Groups work right away.** Everyone can write as soon as their phone has the group. Each phone trusts the member list from the person who made it, until two people compare safety numbers.
+- **Usernames.** Choose one of up to 45 characters. Friends and people in your groups see it, and the relay never learns it. Give anyone a nickname that only you see.
+- **Profiles.** Tap a name to see the person’s username, the groups you share, the chat timer and **Verify Safety Number**.
+- **Add friends from a group.** Tap a member, then **Add Friend**.
+- **Write at once.** After you approve a request, you can send right away, and they are notified.
+- **Drawing.** Draw on a photo or video before sending it.
+- **Double-tap to react.** Choose the emoji in **Settings**.
+- **Paste a photo.** Hold the message field and paste a copied photo.
+- **Pinch to zoom** before a photo. Tap the number to go back.
+
+Ask everyone in a group to update together. Build 9 can’t send in a group until everyone there has compared codes, and it shows a video without its drawing.
+
 **New in Build 9**
 
 - **Receipts for texts.** The time, timer and checks are inside each message. Only the sender sees who read it.
@@ -13,11 +34,10 @@ This repository contains the iOS client, tests and relay protocol. You can explo
 - **Replies.** Drag any message right to answer it.
 - **Snaps in groups.** Hold one to see who opened it.
 - **Groups.** Give a group an emoji as its icon. Its timer is at the top now, as in a direct chat.
-- **Invites.** Put your friend’s name in the link. They start with it and can change it. The name on a request now stays with the friend after you approve it.
-- **Safety numbers.** The check says what it proves and what to do, step by step. It ends with a clear **Verified** on both phones.
+- **Safety numbers.** The check ends with a clear **Verified** on both phones.
 - **Tab bar.** It is the system’s own.
 
-Receipts for texts, replies, group icons and names in links need Build 9 on both phones.
+Receipts for texts, replies and group icons need Build 9 on both phones.
 
 **New in Build 8**
 
@@ -78,11 +98,11 @@ Hold the shutter and slide up to zoom in, slide down to zoom out, and release to
 
 Select your own team for Mirage and MirageNotify in **Signing & Capabilities**, and set the project’s `MIRAGE_APP_ID` build setting to a unique bundle identifier. The notification extension derives its own from it. In the Mirage target’s **Build Settings**, add the user-defined setting `MIRAGE_RELAY_URL` with the HTTPS base URL of your test relay. Every relay URL must omit credentials, queries and fragments. For friend links, also omit the port and path. Use a bare HTTPS origin such as `https://relay.example`. The value is embedded in the app. Keep signing settings local.
 
-Enable a device passcode, install the app from Xcode and tap **Get started**. Mirage creates a new device account without a code. If setup is interrupted, tap **Retry setup** on the same phone. Updating an existing account preserves its identity. To connect in person, choose **Chats → Add a friend → Add in person**, exchange cards and verify each other’s codes. A group supports up to 16 people, including the creator. Members can verify each other for the group without becoming direct contacts.
+Enable a device passcode, install the app from Xcode, choose a username and tap **Get Started**. Mirage creates a new device account without a code. If setup is interrupted, tap **Retry Setup** on the same phone. Updating an existing account preserves its identity. To connect in person, tap the add friend button in **Chats**, then **Add in Person**, exchange cards and compare safety numbers. A group supports up to 16 people, including the creator. Comparing is optional there and counts everywhere.
 
-To connect remotely, choose **Add a friend**, enter your friend’s name if you like, then tap **Share link** and send the single-use link privately. Anyone who has the link can read that name. The other person uses **Paste link** to review the link and send a request. You can approve or decline it in **Chats**. Both the request and your approval must happen within 24 hours of link creation. Anyone with the link can request a connection, and names are self-reported. After connecting you can compare codes separately to verify identity.
+To connect remotely, tap the add friend button, add a note for yourself if you like, then tap **Share Link** and send the single-use link privately. Anyone who has the link can read your username. The other person copies it and taps **Paste** to review the link and send a request. You can approve or decline it in **Chats**. Both the request and your approval must happen within 24 hours of link creation. Anyone with the link can request a connection, and names are self-reported. After connecting you can compare safety numbers separately to verify identity.
 
-**Paste link** works without Universal Links. To open links directly in the app, enable Associated Domains for your app ID, copy the [entitlements template](ios/Configuration/Mirage.entitlements.example) to a local `.entitlements` file and point `CODE_SIGN_ENTITLEMENTS` at that copy. Set `MIRAGE_FRIEND_LINK_HOST` to the matching hostname alone (for example, `relay.example`). The host must serve an `apple-app-site-association` file for your app and the `/add` path. After moving a relay to a new address, keep the old one working, set it as `MIRAGE_FORMER_RELAY_URL` and list both hosts in the entitlements.
+**Paste** works without Universal Links. To open links directly in the app, enable Associated Domains for your app ID, copy the [entitlements template](ios/Configuration/Mirage.entitlements.example) to a local `.entitlements` file and point `CODE_SIGN_ENTITLEMENTS` at that copy. Set `MIRAGE_FRIEND_LINK_HOST` to the matching hostname alone (for example, `relay.example`). The host must serve an `apple-app-site-association` file for your app and the `/add` path. After moving a relay to a new address, keep the old one working, set it as `MIRAGE_FORMER_RELAY_URL` and list both hosts in the entitlements.
 
 For notifications, add Push Notifications and App Groups to both app IDs and use local copies of the app template and the [extension template](ios/Configuration/MirageNotify.entitlements.example). The relay also needs an Apple push key. Leave out the entitlements you don’t use. Without them Mirage works, but doesn’t notify.
 
@@ -105,7 +125,7 @@ xcodebuild test -project ios/Mirage.xcodeproj -scheme Mirage \
   -parallel-testing-enabled NO
 ```
 
-To build Mirage 0.1.1 (9) for a device without signing, run this command.
+To build Mirage 0.1.1 (11) for a device without signing, run this command.
 
 ```sh
 xcodebuild build -project ios/Mirage.xcodeproj -scheme Mirage \

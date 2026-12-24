@@ -52,13 +52,13 @@ enum PhotoCodec {
                            key: key.withUnsafeBytes { Data($0) })
     }
 
-    /// The same photo with text drawn into it, under a new key.
-    static func adding(_ caption: SnapCaption, to photo: SealedPhoto) throws -> SealedPhoto {
-        try seal(flattened(render(photo), scale: 1, caption: caption))
+    /// The same photo with a drawing and text in it, under a new key.
+    static func adding(_ marks: SnapMarks, to photo: SealedPhoto) throws -> SealedPhoto {
+        try seal(flattened(render(photo), scale: 1, marks: marks))
     }
 
     /// sRGB pixels with transparency on white.
-    private static func flattened(_ image: CGImage, scale: Double, caption: SnapCaption? = nil) throws -> CGImage {
+    private static func flattened(_ image: CGImage, scale: Double, marks: SnapMarks? = nil) throws -> CGImage {
         let bounds = CGRect(x: 0, y: 0, width: max(1, (Double(image.width) * scale).rounded()),
                             height: max(1, (Double(image.height) * scale).rounded()))
         guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
@@ -71,10 +71,10 @@ enum PhotoCodec {
         context.fill(bounds)
         context.interpolationQuality = .high
         context.draw(image, in: bounds)
-        if let caption {
+        if let marks {
             context.translateBy(x: 0, y: bounds.height)
             context.scaleBy(x: 1, y: -1)
-            CaptionLayout(caption, picture: bounds.size).draw(in: context)
+            marks.draw(in: context, picture: bounds.size)
         }
         guard let pixels = context.makeImage() else { throw Failure.encodingFailed }
         return pixels

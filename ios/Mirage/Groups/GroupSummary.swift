@@ -9,7 +9,10 @@ struct GroupSummary: Identifiable, Sendable {
     let active: Bool
     let isCreator: Bool
     let canSend: Bool
+    /// Members with a different key than this phone knows.
     let missingChecks: [UUID]
+    /// Members this phone has no connection with yet. It needs one with everyone.
+    let connecting: [String]
     let pending: GroupChange.Operation?
 
     init?(_ group: GroupState, state: LocalState, activity: ChatActivity?) {
@@ -27,6 +30,9 @@ struct GroupSummary: Identifiable, Sendable {
         missingChecks = group.active ? roster.members.map(\.id).filter {
             $0 != me.id && !state.canMessage($0, in: .group(roster.id))
         } : []
+        let strangers = group.active ? state.strangers(in: [roster.id]).map(\.id) : []
+        let names = strangers.isEmpty ? [:] : state.groupDisplayNames(including: Set(strangers))
+        connecting = strangers.compactMap { names[$0] }.sorted()
     }
 }
 
@@ -35,6 +41,7 @@ struct GroupDetails: Sendable {
     struct Person: Identifiable, Sendable {
         let id: UUID
         let name: String
+        let username: String?
         let localName: String?
         let isMe: Bool
         let creator: Bool
@@ -45,12 +52,8 @@ struct GroupDetails: Sendable {
         let waiting: Bool
         let comparedByThem: Bool
         let changed: Bool
-
-        var status: String {
-            if changed { return "Identity changed" }
-            if canSend { return compared ? "Verified" : "Connected" }
-            return waiting ? "Waiting for verification" : "Needs verification"
-        }
+        /// Whether this phone can ask them to be friends.
+        let takesOffers: Bool
     }
 
     let roster: GroupAudience
@@ -64,7 +67,6 @@ struct GroupDetails: Sendable {
 
     var id: UUID { roster.id }
     var creator: Person? { members.first(where: \.creator) }
-    var needsChecks: Bool { members.contains { !$0.canSend } }
     func name(_ id: UUID) -> String { names[id] ?? "Member · \(id.uuidString.prefix(6))" }
 
     init?(_ id: UUID, state: LocalState) {
@@ -82,8 +84,7 @@ struct GroupDetails: Sendable {
         removing = request?.target?.id
         canAddMembers = group.active && group.creator == me.id && request == nil && group.pendingPolicy == nil &&
             group.roster.members.allSatisfy { person in
-                person.id == me.id || (state.contacts[person.id]?.card == person.card &&
-                    state.contacts[person.id]?.trusted(in: id) == true)
+                person.id == me.id || state.canMessage(person.id, in: .group(id))
             }
 
         var ids = Set(roster.members.map(\.id))
@@ -96,13 +97,13 @@ struct GroupDetails: Sendable {
             let peer = member.id, contact = state.contacts[peer]
             let review = group.active ? try? state.review(for: member.card, in: id) : nil
             let localProof = review.map { group.proofs.contains($0.proof) } == true
-            return Person(id: peer, name: names[peer] ?? "Member", localName: state.friendNames?[peer],
+            return Person(id: peer, name: names[peer] ?? "Member", username: state.usernames?[peer]?.name, localName: state.friendNames?[peer],
                           isMe: peer == me.id, creator: peer == group.creator, friend: contact?.isFriend == true,
                           review: review, canSend: peer == me.id || state.canMessage(peer, in: .group(id)),
-                          compared: contact?.comparedLocally == true || localProof, waiting: localProof,
-                          comparedByThem: contact?.remoteVerified == true
-                            || review.map { group.proofs.contains($0.proof.reversed) } == true,
-                          changed: peer != me.id && (contact?.changed == true || contact?.card != member.card))
+                          compared: state.compared(with: peer), waiting: localProof,
+                          comparedByThem: state.compared(by: peer),
+                          changed: peer != me.id && (contact?.changed == true || contact?.card != member.card),
+                          takesOffers: state.takesOffers(peer))
         }
         // Only the last committed transition in this period, never a pending
         // edit, an old period, or an introduction's historical participant list.
@@ -129,7 +130,7 @@ extension LocalState {
     // friends, so picking one of two namesakes never drops the distinguishing ID.
     func groupDisplayNames(including extra: Set<UUID> = [], friendsOnly: Bool = false) -> [UUID: String] {
         guard let me = account?.card.id else { return [:] }
-        let labels = friendNames ?? [:]
+        let labels = knownNames
         var ids = friendsOnly ? Set(contacts.values.filter(\.isFriend).map(\.card.id))
                               : extra.union(labels.keys).union(contacts.keys)
         ids.insert(me)

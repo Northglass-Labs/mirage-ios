@@ -270,7 +270,7 @@ extension LocalState {
             guard let last = membership(of: peer, covering: media, now: now) else { return false }
             let grant = GroupMessageContext(groupID: last.roster.id, revision: last.roster.revision, messageID: notice,
                                             sender: last.sender, owner: last.owner)
-            guard grant.verified(by: saver, proofs: last.proofs) else { return false }
+            guard grant.matches(saver) else { return false }
             context = grant
         } else {
             guard canMessage(peer, in: media.thread) else { return false }
@@ -314,15 +314,15 @@ extension LocalState {
     /// The newest roster in which both still have the membership they had when it was sent. Someone who has left,
     /// even to return, may have saved it first, so their last one counts for as long as it does for messages.
     private func membership(of peer: UUID, covering media: SentMedia, now: Int64)
-        -> (roster: GroupAudience, proofs: Set<GroupProof>, sender: GroupMember, owner: GroupMember)? {
+        -> (roster: GroupAudience, sender: GroupMember, owner: GroupMember)? {
         guard case .group(let id) = media.thread, let sent = media.revision, let group = groups[id],
               let me = account?.card else { return nil }
         let earlier = group.previous.filter { $0.expiresAt.timeIntervalSince1970 * 1000 > Double(now) }
-            .reversed().map { ($0.roster, $0.proofs) }
-        for (roster, proofs) in (group.active ? [(group.roster, group.proofs)] : []) + earlier {
+            .reversed().map(\.roster)
+        for roster in (group.active ? [group.roster] : []) + earlier {
             guard let sender = roster.member(peer), let owner = roster.member(me.id), owner.card == me,
                   owner.period == media.period, sender.startRevision <= sent, sent <= roster.revision else { continue }
-            return (roster, proofs, sender, owner)
+            return (roster, sender, owner)
         }
         return nil
     }

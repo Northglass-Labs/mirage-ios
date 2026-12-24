@@ -128,6 +128,7 @@ final class IntegrationTests: XCTestCase {
         try await checkSavedMedia(fixture)
         try await checkLiveConnection(fixture)
         try await exerciseFriendLink(fixture)
+        try await checkGroupOffer(fixture)
         for name in ["worker.log", "debug.log", "xcode.log"] {
             let log = try Data(contentsOf: root.appending(path: name))
             XCTAssertFalse(log.isEmpty)
@@ -140,7 +141,7 @@ final class IntegrationTests: XCTestCase {
         evidence += stored
         for emoji in [directEmoji, groupEmoji] { hide(emoji) }
         // What a phone shows about a save, and the names inside the encrypted event.
-        for text in ["saved your photo", "Saved your photo", "mirage-chat-event-v1", "savedConfirmed"] { hide(text) }
+        for text in ["saved your photo", "Saved your photo", "mirage-chat-event-v1", "savedConfirmed", "friendOffer"] { hide(text) }
         for id in namespaces {
             let device = try XCTUnwrap(DeviceKey(account: id.uuidString).load())
             sensitive.append(device.withUnsafeBytes { Data($0) })
@@ -221,7 +222,8 @@ final class IntegrationTests: XCTestCase {
         let issuer = try await drew.state().enrolled().card
         let claimant = try await casey.state().enrolled().card
         let other = try await bob.state().enrolled().card
-        // Alice stays away, so the mark for the text sent over the live connection waits all along.
+        // Alice stays away. The mark for the text sent over the live connection waits all along, and then
+        // each of the others tells Alice their new username.
         let away = try await Client(aliceNamespace, endpoint).state().enrolled().card.id
         // Only link creation and preview use the HTTPS origin. Fail closed if either tries I/O.
         let local = try Relay(base: fixture.linkOrigin) { _ in throw Relay.Failure.invalidEndpoint }
@@ -230,8 +232,11 @@ final class IntegrationTests: XCTestCase {
         let forwarded = Pairing(vault: bob.vault, relay: local)
         let now = Int64(Date().timeIntervalSince1970 * 1000)
         let name = "Casey \(UUID())", secondName = "Bob \(UUID())", label = "For \(UUID())"
-        let url = try await source.issueLink(now: now, label: label)
+        let issuerName = "Drew \(UUID())"
+        try await drew.pairing.setUsername(issuerName)
+        let url = try await source.issueLink(now: now, note: label)
         let link = try await recipient.previewLink(url, now: now)
+        XCTAssertTrue(link.username == issuerName)
         let preview = try await casey.state()
         XCTAssertTrue(preview.friendOutbox.isEmpty && preview.contacts[issuer.id] == nil)
         try await casey.pairing.request(link, name: name)
@@ -244,7 +249,7 @@ final class IntegrationTests: XCTestCase {
             XCTFail("A request alone granted chat access")
         } catch Pairing.Failure.notReady {}
         try await casey.sync()
-        evidence += try await inspect(endpoint, packets: [add.deliveryID], marks: [away: 1])
+        evidence += try await inspect(endpoint, packets: [add.deliveryID], marks: [away: 2])
         try await drew.sync()
         let claimed = try await drew.state()
         let request = try XCTUnwrap(claimed.pendingFriendRequests?[add.requestID])
@@ -267,7 +272,7 @@ final class IntegrationTests: XCTestCase {
         let rejected = Array(try await bob.state().friendOutbox.keys)
         XCTAssertEqual(rejected.count, 2)
         try await bob.sync()
-        evidence += try await inspect(endpoint, packets: rejected, marks: [away: 1])
+        evidence += try await inspect(endpoint, packets: rejected, marks: [away: 4])
         try await drew.sync()
         let reviewed = try await drew.state()
         XCTAssertEqual(reviewed.pendingFriendRequests?.count, 1)
@@ -280,16 +285,22 @@ final class IntegrationTests: XCTestCase {
         try await drew.pairing.decide(reviewID, approve: true)
         let approving = try await drew.state()
         let acceptance = try XCTUnwrap(approving.friendOutbox.values.first)
-        XCTAssertEqual(approving.contacts[claimant.id]?.canSend, false)
+        XCTAssertTrue(approving.contacts[claimant.id]?.canSend == true && approving.awaitsFriendConfirmation(claimant.id))
+        // Nobody has to wait for the other phone. This goes out right behind the approval.
+        let early = "Early text \(UUID())"
+        let firstText = try await drew.exchange.sendText(early, to: claimant.id, expectedPolicy: .initial)
         try await drew.sync()
-        evidence += try await inspect(endpoint, packets: rejected + [acceptance.deliveryID], marks: [away: 1])
+        evidence += try await inspect(endpoint, packets: rejected + [acceptance.deliveryID, firstText], marks: [away: 4])
         try await casey.sync()
+        let welcomed = try await casey.state()
+        XCTAssertTrue(welcomed.history.values.contains { $0.peer == issuer.id && $0.content == .text(early) })
+        XCTAssertTrue(welcomed.name(of: issuer.id) == issuerName && claimed.name(of: claimant.id) == nil)
         // Sync uploads the automatic confirmation before returning.
         let client = drew.pairing.relay.authenticated(try approving.enrolled())
         let list = try await client.post(.list, Empty(), as: Listing.self)
         let ack = try XCTUnwrap(list.entries.first { $0.sender == claimant.id })
         XCTAssertFalse(ack.hasAttachment)
-        evidence += try await inspect(endpoint, packets: rejected + [ack.deliveryID], marks: [away: 1])
+        evidence += try await inspect(endpoint, packets: rejected + [ack.deliveryID], marks: [away: 4, issuer.id: 1])
         try await drew.sync()
         try await bob.sync()
         let loser = try await bob.state()
@@ -304,7 +315,7 @@ final class IntegrationTests: XCTestCase {
             try await from.sync()
             // Casey's phone has already told Drew's that the first text arrived.
             evidence += try await inspect(endpoint, packets: rejected + [text],
-                                          marks: peer == claimant.id ? [away: 1] : [away: 1, peer: 1])
+                                          marks: peer == claimant.id ? [away: 4] : [away: 4, peer: 1])
             try await to.sync()
             let received = try await to.state()
             XCTAssertTrue(received.history.values.contains {
@@ -312,13 +323,59 @@ final class IntegrationTests: XCTestCase {
             })
             sensitive.append(Data(body.utf8))
         }
-        evidence += try await inspect(endpoint, packets: rejected, marks: [away: 1, claimant.id: 1])
+        evidence += try await inspect(endpoint, packets: rejected, marks: [away: 4, claimant.id: 1])
         try await checkLinkVideo(endpoint, casey: casey, drew: drew, bob: bob, rejected: rejected, away: away)
         sensitive += [link.challenge, cancelled.challenge, spare.challenge, Data(name.utf8),
-                      Data(secondName.utf8), Data(label.utf8)]
+                      Data(secondName.utf8), Data(label.utf8), Data(issuerName.utf8), Data(early.utf8)]
         for shared in [url, revoked, spareURL] {
             sensitive.append(Data(try XCTUnwrap(shared.fragment).utf8))
         }
+    }
+
+    /// Two people who know each other only from a group become friends there. Nobody compares anything.
+    private func checkGroupOffer(_ fixture: Fixture) async throws {
+        let endpoint = fixture.endpoint
+        let alice = try Client(aliceNamespace, endpoint), bob = try Client(bobNamespace, endpoint)
+        let casey = try Client(caseyNamespace, endpoint)
+        let b = try await bob.state().enrolled().card.id, c = try await casey.state().enrolled().card.id
+        let creatorName = "Alice \(UUID())", title = "Second group \(UUID())"
+        try await alice.pairing.setUsername(creatorName)
+        let id = try await alice.groups.create(title: title, peers: [b, c])
+        for phone in [alice, bob, casey, bob, casey] { try await phone.sync() }
+        let before = try await bob.state(), other = try await casey.state()
+        XCTAssertTrue((try? before.audience(for: id)) != nil && (try? other.audience(for: id)) != nil)
+        XCTAssertFalse(before.compared(with: c) || before.canMessage(c, in: .direct(c)))
+        let named = try await casey.state().username?.name, asking = try await bob.state().username?.name
+        XCTAssertTrue(named != nil && before.name(of: c) == named)
+        XCTAssertTrue(asking != nil && other.name(of: b) == asking)
+
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        try await bob.vault.transaction { try $0.offerFriendship(to: c, in: id, now: now) }
+        try await bob.sync()
+        evidence.append(try await snapshot(endpoint))
+        try await casey.sync()
+        let asked = try await casey.state()
+        let request = try XCTUnwrap(asked.pendingFriendRequests?.values.first { $0.group == id })
+        XCTAssertTrue(request.requester.id == b && request.name == asking)
+        try await casey.pairing.decide(try XCTUnwrap(request.reviewID), approve: true)
+        let body = "From the group \(UUID())"
+        _ = try await casey.exchange.sendText(body, to: b, expectedPolicy: .initial)
+        try await casey.sync()
+        evidence.append(try await snapshot(endpoint))
+        for phone in [bob, casey] { try await phone.sync() }
+        let friends = try await bob.state(), back = try await casey.state()
+        XCTAssertTrue(friends.history.values.contains { $0.conversation == .direct(c) && $0.content == .text(body) })
+        XCTAssertTrue(friends.contacts[c]?.canSend == true && back.contacts[b]?.canSend == true)
+        XCTAssertFalse(back.awaitsFriendConfirmation(b) || friends.compared(with: c) || back.compared(with: b))
+        evidence.append(try await snapshot(endpoint))
+        for text in [creatorName, title, body] { hide(text) }
+    }
+
+    /// Everything that the relay holds now, for the scan at the end.
+    private func snapshot(_ endpoint: URL) async throws -> Data {
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        return try await session.data(from: endpoint.appending(path: "inspection")).0
     }
 
     private func checkLinkVideo(_ endpoint: URL, casey: Client, drew: Client, bob: Client,
@@ -348,11 +405,11 @@ final class IntegrationTests: XCTestCase {
         let list = try await drew.pairing.relay.authenticated(recipient).post(.list, Empty(), as: Listing.self)
         XCTAssertTrue(list.entries.contains { $0.sender == author && $0.deliveryID == delivery && $0.hasAttachment })
         evidence += try await inspect(endpoint, packets: rejected, recipients: [peer], video: send, parts: clip.manifest.parts,
-                                      marks: [away: 1])
+                                      marks: [away: 4])
         try await bob.expectVideoDenied(delivery)
         for _ in clip.manifest.parts { try await drew.sync() }
         try await drew.expectVideoDenied(delivery)
-        evidence += try await inspect(endpoint, packets: rejected, video: send, marks: [away: 1, author: 1])
+        evidence += try await inspect(endpoint, packets: rejected, video: send, marks: [away: 4, author: 1])
 
         let received = try await drew.state()
         let friend = try XCTUnwrap(received.contacts[author])
@@ -517,32 +574,24 @@ final class IntegrationTests: XCTestCase {
             id = try await alice.groups.create(title: title, peers: [sender, caseyID])
         }
 
-        // No creator client runs while the other members verify, set the
-        // timer, exchange messages and consume the first recipient's replay.
+        // No creator client runs while the other members set the timer, exchange messages and consume
+        // the first recipient's replay. They have never compared anything.
         let policy = ChatPolicy(duration: .oneHour, revision: 1, author: sender)
         let text: UUID, replay: UUID, staleMessage: UUID
         do {
             let bob = try Client(bobNamespace, endpoint)
             try await bob.sync()
             try await casey.sync()
-            try await bob.verify(casey, in: id)
-            let pending = try await bob.state()
-            XCTAssertThrowsError(try pending.audience(for: id))
-            let proof = try XCTUnwrap(pending.groups[id]?.pendingConfirmations.first?.confirmation)
-            try await bob.sync()
-            evidence += try await inspect(endpoint, packets: [proof.messageID], group: id, recipients: [caseyID],
-                                          verificationPeer: caseyID)
-            try await casey.sync()
-            try await bob.sync()
-
             let verified = try await bob.state()
+            XCTAssertFalse(verified.compared(with: caseyID))
+            XCTAssertEqual(verified.groups[id]?.pendingConfirmations.isEmpty, true)
             let bobFriends = Inbox(verified).friends.map(\.id)
             XCTAssertFalse(bobFriends.contains(caseyID))
             XCTAssertTrue(verified.canMessage(caseyID, in: .group(id)))
             XCTAssertFalse(verified.canMessage(caseyID, in: .direct(caseyID)))
             do {
                 _ = try await bob.exchange.sendText(body, to: caseyID, expectedPolicy: .initial)
-                XCTFail("Group verification granted DM access")
+                XCTFail("A shared group granted DM access")
             } catch Pairing.Failure.notReady {}
             let initial = try verified.audience(for: id)
             XCTAssertEqual(initial.policy, .initial)
@@ -599,7 +648,7 @@ final class IntegrationTests: XCTestCase {
         XCTAssertEqual(failed.progress?.requiresReview, true)
         XCTAssertNil(stopped.groupOutbox[staleMessage])
         XCTAssertFalse(stopped.attachmentIDs.contains(failed.id))
-        XCTAssertThrowsError(try stopped.audience(for: id))
+        XCTAssertEqual(Set(try stopped.audience(for: id).members.map(\.id)), [creator, sender, drewID])
         // Bob and Alice each told Casey that the reply arrived, before the removal.
         evidence += try await inspect(endpoint, marks: [caseyID: 2])
 
@@ -607,8 +656,14 @@ final class IntegrationTests: XCTestCase {
         let joined = try await drew.state()
         XCTAssertEqual(try joined.roster(for: id).policy, policy)
         XCTAssertTrue(joined.history.isEmpty && joined.inbox.isEmpty)
+        // These two do compare. Builds before 10 wait for this confirmation.
         try await bob.verify(drew, in: id)
-        for phone in [bob, drew, bob] { try await phone.sync() }
+        let compared = try await bob.state()
+        let proof = try XCTUnwrap(compared.groups[id]?.pendingConfirmations.first?.confirmation)
+        try await bob.sync()
+        evidence += try await inspect(endpoint, packets: [proof.messageID], group: id, recipients: [drewID],
+                                      verificationPeer: drewID, marks: [caseyID: 2])
+        for phone in [drew, bob] { try await phone.sync() }
         let revised = try await bob.state().audience(for: id)
         XCTAssertEqual(Set(revised.members.map(\.id)), [creator, sender, drewID])
         let freshMessage = try await bob.exchange.sendGroup(.text(fresh), expected: revised)
@@ -815,7 +870,11 @@ final class IntegrationTests: XCTestCase {
         let text = "Caption 🌘 \(UUID())"
         hide(text)
         let caption = try XCTUnwrap(SnapCaption(text: text, y: 0.7))
-        let (clip, metadata, marker) = try await video(sender.vault.videoFiles, quality: .hd30, parts: 65, caption: caption)
+        let drawing = try XCTUnwrap(SnapDrawing([.init(color: [255, 59, 48], width: 0.01, points: (0..<900).map {
+            CGPoint(x: Double($0 % 97) / 200, y: $0.isMultiple(of: 2) ? 0.1 : 0.9)
+        })]))
+        let (clip, metadata, marker) = try await video(sender.vault.videoFiles, quality: .hd30, parts: 65, caption: caption,
+                                                       drawing: drawing)
         let parts = clip.manifest.parts
         _ = try await sender.exchange.sendVideo(clip, draft: metadata, to: .direct(b), playback: .loop, retention: .saved,
                                                 expectedPolicy: policy, audience: nil)
@@ -858,7 +917,7 @@ final class IntegrationTests: XCTestCase {
         let received = try await phone.state()
         let id = try XCTUnwrap(received.videos.first { $0.value.deliveryID == delivery }?.key)
         let copy = try XCTUnwrap(received.video(for: id, in: .direct(a), now: Date()))
-        XCTAssertTrue(copy.manifest == clip.manifest && copy.key == clip.key && copy.caption == caption)
+        XCTAssertTrue(copy.manifest == clip.manifest && copy.key == clip.key && copy.caption == caption && copy.drawing == drawing)
         XCTAssertTrue(copy.quality == .hd30 && copy.width == 1920 && copy.height == 1080 && copy.hasAudio)
         let end = Int64(try copy.manifest.validate())
         let local = SealedVideo(manifest: copy.manifest, key: copy.key, assetID: id)
@@ -879,7 +938,7 @@ final class IntegrationTests: XCTestCase {
     // A legal MP4 free-space box takes a short, playable fixture across the
     // first part boundary without holding a movie-sized buffer in memory.
     private func video(_ files: VideoFiles, quality: VideoQuality = .hd60, parts: Int = 2,
-                       caption: SnapCaption? = nil) async throws -> (SealedVideo, VideoMetadata, Data) {
+                       caption: SnapCaption? = nil, drawing: SnapDrawing? = nil) async throws -> (SealedVideo, VideoMetadata, Data) {
         let draft = try await SyntheticScenario.movie(files, quality: quality, audio: true)
         let padding = UInt32((parts - 1) * VideoManifest.partSize)
         let marker = Data(UUID().uuidString.utf8)
@@ -903,7 +962,7 @@ final class IntegrationTests: XCTestCase {
         }
         sensitive += privateBytes
         let metadata = VideoMetadata(quality: draft.quality, durationMS: draft.durationMS, hasAudio: draft.hasAudio,
-                                     caption: caption)
+                                     caption: caption, drawing: drawing)
         return (sealed, metadata, marker)
     }
 
@@ -1103,7 +1162,7 @@ final class IntegrationTests: XCTestCase {
         for field in ["quality", "hasAudio", "durationMS", "playback", "retention", "mediaType", "codec",
                       "dynamicRange", "width", "height", "fps", "bitRate", "audioCodec", "audioBitRate",
                       "caption", "takesSaveNotices", "reaction", "emoji", "notice", "notices", "savedConfirmed",
-                      "marks", "stage", "seen", "delivered"] {
+                      "marks", "stage", "seen", "delivered", "drawing", "username", "nickname"] {
             XCTAssertFalse(routing.contains("\"\(field)\""), "Plaintext media field in relay storage")
         }
         if let send = reserved ?? video {

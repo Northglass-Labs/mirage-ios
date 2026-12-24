@@ -10,6 +10,8 @@ struct FriendDelivery: Codable, Equatable, Sendable {
     let expiresAt: Int64
     let packet: Packet
     let isAcknowledgement: Bool?
+    /// Whether the other phone may show a notification.
+    var alerts: Bool?
 }
 
 /// This immutable transcript is repeated inside every Signal message. Neither
@@ -37,8 +39,11 @@ extension FriendBinding {
 
 struct FriendControl: Codable, Sendable {
     enum Action: Codable, Sendable {
-        case request(challenge: Data, name: String)
-        case accept, decline
+        /// `named` is when they chose the name. Builds before 10 leave it out, and then the other phone
+        /// knows that this one would take the news of an acceptance for a new request.
+        case request(challenge: Data, name: String, named: Int64? = nil)
+        case accept(name: Username? = nil)
+        case decline
         case acknowledgement(acceptanceID: UUID)
     }
 
@@ -95,8 +100,9 @@ extension Exchange {
         let queue = try await vault.transaction { state in
             guard state.isCurrentAccount(account) else { throw Pairing.Failure.identityChanged }
             state.pruneFriendLinks(now: clock.milliseconds)
+            state.answerKnownOffers(now: clock.milliseconds)
             return state.friendOutbox.values.sorted {
-                let left = state.isFriendAcknowledgement($0), right = state.isFriendAcknowledgement($1)
+                let left = state.opensChat($0), right = state.opensChat($1)
                 return left == right ? $0.expiresAt < $1.expiresAt : left
             }
         }
@@ -105,16 +111,16 @@ extension Exchange {
         for item in queue {
             try Task.checkCancellation()
             do {
-                let (ready, asks) = try await vault.inspect { state, _ in
+                let (ready, alerts) = try await vault.inspect { state, _ in
                     (state.isCurrentAccount(account) && state.canUploadFriend(item, now: clock.milliseconds)
-                        && (state.isFriendAcknowledgement(item) || !state.awaitsFriendConfirmation(item.peer.id)),
-                     state.pendingFriendRequests?[item.requestID]?.requester == account.card)
+                        && (state.opensChat(item) || !state.awaitsFriendConfirmation(item.peer.id)),
+                     item.alerts ?? (state.pendingFriendRequests?[item.requestID]?.requester == account.card))
                 }
                 guard ready else { continue }
                 let envelope = Envelope(deliveryID: item.deliveryID.relayID, recipient: item.peer.id.relayID,
                                         expiresAt: item.expiresAt, kind: item.packet.kind, packet: item.packet.bytes,
                                         attachmentID: nil, ciphertext: nil, sender: nil,
-                                        alert: asks ? true : nil)
+                                        alert: alerts ? true : nil)
                 let rejected: Bool
                 do {
                     _ = try await client.post(.send, envelope, as: Empty.self)

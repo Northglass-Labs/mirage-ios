@@ -10,6 +10,8 @@ struct PushNames: Codable, Equatable {
         let sender: UUID
         var group: UUID?
         let media: Bool
+        /// Missing from a relay that doesn't tell photos from videos.
+        var video: Bool?
     }
 
     /// Where a notification carries its sealed note.
@@ -19,8 +21,9 @@ struct PushNames: Codable, Equatable {
     var friends: [UUID: String] = [:]
     var members: [UUID: String] = [:]
     var groups: [UUID: String] = [:]
-    /// They can already write, but this phone hasn't heard that the friendship is complete.
-    var approved: Set<UUID> = []
+    /// People this phone asked to be friends with. The first they send is their yes.
+    /// Missing in a file from before Build 10.
+    var asked: [UUID: String]?
 
     init(key: Data = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }) { self.key = key }
 
@@ -31,19 +34,25 @@ struct PushNames: Codable, Equatable {
         return try? JSONDecoder().decode(Note.self, from: clear)
     }
 
-    /// Leaves the plain text of the relay where this phone knows no better.
-    func describe(_ note: Note, in content: UNMutableNotificationContent) {
-        let what = note.media ? "Sent a photo or video" : "New message"
+    /// Leaves the plain text of the relay where this phone knows no better. `first` is false while an
+    /// earlier notification from the same chat is still there.
+    func describe(_ note: Note, first: Bool = true, in content: UNMutableNotificationContent) {
+        let what = !note.media ? "New message"
+            : note.video.map { $0 ? "Sent a video" : "Sent a photo" } ?? "Sent a photo or video"
         content.threadIdentifier = (note.group ?? note.sender).uuidString
         if let group = note.group {
             guard let title = groups[group] else { return }
             content.title = title
             content.body = members[note.sender].map { "\($0): \(what)" } ?? what
+        } else if let name = asked?[note.sender] {
+            content.title = name
+            content.body = first && !note.media ? "Accepted your friend request" : what
         } else if let name = friends[note.sender] {
             content.title = name
             content.body = what
-        } else if !note.media, !approved.contains(note.sender) {
+        } else if !note.media {
             // Nobody else can write, so it is a friend request.
+            if let name = members[note.sender] { content.title = name }
             content.body = "New friend request"
         }
     }

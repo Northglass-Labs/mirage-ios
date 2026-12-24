@@ -195,7 +195,7 @@ private extension LocalState {
                 bytes = try JSONEncoder().encode(GroupPacket(version: 1, context: context(for: target),
                                                              deliveryID: delivery, issuedAt: issuedAt,
                                                              expiresAt: expiry, payload: payload, reply: reply,
-                                                             icon: groups[id]?.icon))
+                                                             icon: groups[id]?.icon, name: username))
             }
             let copy = try ControlPacket(engine.seal(bytes, to: peer))
             guard (1...65_536).contains(copy.packet.count) else { throw Relay.Failure.status(413) }

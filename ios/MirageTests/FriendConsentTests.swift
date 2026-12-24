@@ -53,7 +53,7 @@ final class FriendConsentTests: XCTestCase {
     }
 
     private func issue(_ issuer: GroupPhone, age: Int64 = 0) async throws -> FriendLink {
-        let url = try await pairing(issuer).issueLink(now: now - age, label: "School")
+        let url = try await pairing(issuer).issueLink(now: now - age, note: "School")
         return try FriendLink.parse(url, origin: base, now: now)
     }
 
@@ -121,7 +121,8 @@ final class FriendConsentTests: XCTestCase {
         let (_, reviewID) = try await start(a, b)
         try await pairing(a).decide(reviewID, approve: true)
         let before = try await a.state()
-        XCTAssertEqual(before.contacts[b.id]?.canSend, false)
+        XCTAssertEqual(before.contacts[b.id]?.canSend, true, "They can be written to at once")
+        XCTAssertTrue(before.awaitsFriendConfirmation(b.id), "But nothing overtakes the approval")
         XCTAssertTrue(before.pendingFriendRequests?.isEmpty == true)
         XCTAssertTrue(before.friendInvites?.isEmpty == true)
         let acceptance = try await outgoing(a)
@@ -173,7 +174,7 @@ final class FriendConsentTests: XCTestCase {
         let time = now
         try await b.vault.transaction { $0.finishFriendDelivery(ack, uploaded: true, now: time) }
 
-        // A later request can't replace the name this phone gave them.
+        // A nickname outlasts what they call themselves.
         try await a.vault.transaction { $0.friendNames = [b.id: "My Luc"] }
         let link = try await issue(a)
         try await pairing(b).request(link, name: "Other")
@@ -183,6 +184,24 @@ final class FriendConsentTests: XCTestCase {
         try await pairing(a).decide(try XCTUnwrap(request?.reviewID), approve: true)
         inbox = Inbox(try await a.state())
         XCTAssertEqual(inbox.friends.map(\.name), ["My Luc"])
+        XCTAssertEqual(inbox.friends.map(\.username), ["Other"])
+    }
+
+    func testSomeoneNewCannotPassForAFriend() async throws {
+        let a = try await phone(), b = try await phone(), friend = UUID()
+        _ = try await start(a, b)
+        var state = try await a.state()
+        XCTAssertNil(FriendRequests(state).incoming.first?.suffix)
+        state.contacts[friend] = Contact(card: Card(id: friend, identityKey: a.card.identityKey), isFriend: true)
+        for (name, nickname) in [("Luc", nil), ("LÚC", nil), ("Someone", "luc")] {
+            state.usernames = [friend: Username(name: name, at: 2), b.id: Username(name: "Luc", at: 2)]
+            state.friendNames = nickname.map { [friend: $0] }
+            let review = try XCTUnwrap(FriendRequests(state).incoming.first)
+            XCTAssertEqual(review.name, "Luc")
+            XCTAssertEqual(review.suffix, String(b.id.uuidString.prefix(6)), name)
+        }
+        state.friendNames = [friend: "Someone else"]
+        XCTAssertNil(FriendRequests(state).incoming.first?.suffix, "They show under the nickname")
     }
 
     func testDeclinedNameIsNotKept() async throws {
@@ -190,7 +209,7 @@ final class FriendConsentTests: XCTestCase {
         let (_, reviewID) = try await start(a, b)
         try await pairing(a).decide(reviewID, approve: false)
         let state = try await a.state()
-        XCTAssertNil(state.friendNames?[b.id])
+        XCTAssertNil(state.name(of: b.id))
     }
 
     func testTimelyAcceptanceCanFinishAfterLinkExpiryWithoutExtendingReceiptWindow() async throws {
@@ -211,10 +230,87 @@ final class FriendConsentTests: XCTestCase {
         XCTAssertEqual(ack.expiresAt, acceptance.expiresAt)
         let tooLate = try await receive(ack, from: b, at: a, time: ack.expiresAt)
         XCTAssertFalse(tooLate)
-        let waiting = try await a.state()
-        XCTAssertEqual(waiting.contacts[b.id]?.canSend, false)
         let inTime = try await receive(ack, from: b, at: a, time: ack.expiresAt - 1)
         XCTAssertTrue(inTime)
+    }
+
+    func testAnApprovalThatNobodyConfirmsEndsTheConnection() async throws {
+        for older in [false, true] {
+            let a = try await phone(), b = try await phone()
+            let (_, reviewID) = try await start(a, b)
+            let grant = UUID()
+            if older { try await a.vault.transaction { 
+                $0.contacts[b.id]?.linkConsent = grant
+                $0.contacts[b.id]?.isFriend = true
+            } }
+            try await pairing(a).decide(reviewID, approve: true)
+            let approval = try await outgoing(a)
+            let sent = try await a.exchange.sendText("Hello", to: b.id, expectedPolicy: .initial)
+            let stamp = now, before = UUID()
+            try await a.vault.transaction { state in
+                // From a friendship that ended earlier.
+                state.record(.text("Old"), id: before, peer: b.id, issuedAt: stamp - 3_600_000, outgoing: true, policy: nil)
+                state.history[before]?.status = .sent
+                state.finishFriendDelivery(approval, uploaded: true, now: stamp)
+                XCTAssertFalse(state.awaitsFriendConfirmation(b.id), "The text follows the approval")
+                if let item = state.contacts[b.id]?.outbox.first { state.finish(item, peer: b.id, status: .sent) }
+                state.pruneFriendLinks(now: approval.expiresAt - 1)
+                XCTAssertEqual(state.contacts[b.id]?.canSend, true)
+                XCTAssertEqual(state.history[sent]?.status, .sent)
+                state.pruneFriendLinks(now: approval.expiresAt)
+            }
+            let state = try await a.state()
+            let friend = try XCTUnwrap(Inbox(state).friends.first)
+            XCTAssertEqual(friend.canSend, older, "What an earlier link gave them stays")
+            XCTAssertEqual(friend.unconfirmed, !older)
+            XCTAssertEqual(state.history[sent]?.status, older ? .sent : .failed)
+            XCTAssertEqual(state.history[before]?.status, .sent)
+            guard !older else { continue }
+            XCTAssertEqual(friend.state, "Hasn’t connected")
+
+            // A new invite makes up for it.
+            let link = try await issue(a)
+            try await b.vault.transaction { state in
+                state.friendOutbox = [:]
+                state.pendingFriendRequests = [:]
+            }
+            try await pairing(b).request(link, name: "Luc")
+            let again = try await outgoing(b)
+            let claimed = try await receive(again, from: b, at: a)
+            XCTAssertTrue(claimed)
+            let review = try await a.state().pendingFriendRequests?[again.requestID]?.reviewID
+            try await pairing(a).decide(XCTUnwrap(review), approve: true)
+            let renewed = try await a.state()
+            let back = try XCTUnwrap(Inbox(renewed).friends.first)
+            XCTAssertTrue(back.canSend)
+            XCTAssertFalse(back.unconfirmed)
+        }
+    }
+
+    func testAnApprovalTheRelayRefusesEndsTheConnection() async throws {
+        let a = try await phone(), b = try await phone()
+        let (_, reviewID) = try await start(a, b)
+        try await pairing(a).decide(reviewID, approve: true)
+        let approval = try await outgoing(a)
+        let sent = try await a.exchange.sendText("Hello", to: b.id, expectedPolicy: .initial)
+        let stamp = now
+        try await a.vault.transaction { $0.finishFriendDelivery(approval, uploaded: false, now: stamp) }
+        let state = try await a.state()
+        XCTAssertEqual(Inbox(state).friends.map(\.state), ["Hasn’t connected"])
+        XCTAssertEqual(state.history[sent]?.status, .failed)
+        XCTAssertEqual(state.contacts[b.id]?.outbox.isEmpty, true)
+    }
+
+    func testAnApprovalFromBuild9OpensTheChatAfterTheUpdate() async throws {
+        let a = try await phone(), b = try await phone()
+        let (_, reviewID) = try await start(a, b)
+        try await pairing(a).decide(reviewID, approve: true)
+        let stamp = now
+        try await a.vault.transaction { state in
+            state.contacts[b.id]?.linkConsent = nil
+            state.pruneFriendLinks(now: stamp)
+            XCTAssertEqual(state.contacts[b.id]?.canSend, true)
+        }
     }
 
     func testDeclineAndCancellationConsumeTheClaim() async throws {
@@ -446,7 +542,7 @@ final class FriendConsentTests: XCTestCase {
             XCTAssertFalse(try state.receiveFriendControl(packet, from: b.id, delivery: control.deliveryID,
                                                          expiry: end, now: now))
         }
-        XCTAssertEqual(state.contacts[b.id]?.canSend, false)
+        XCTAssertEqual(state.friendWaits?.count, 1, "Still not confirmed")
         XCTAssertTrue(state.canUploadFriend(acceptance, now: now))
         state.account = Account(card: a.card, credential: Data([2]), pending: [])
         XCTAssertFalse(state.canUploadFriend(acceptance, now: now))

@@ -27,7 +27,8 @@ final class GroupTrustTests: XCTestCase {
         let aBundle = try alice.bootstrap(), bBundle = try bob.bootstrap()
         let me = Card(id: a, identityKey: aBundle.identityKey)
         let peer = Card(id: b, identityKey: bBundle.identityKey)
-        let creator = Card(id: UUID(), identityKey: Data([1]))
+        let founder = try SignalEngine(id: UUID(), records: .init(), pins: [:]).bootstrap()
+        let creator = Card(id: try XCTUnwrap(UUID(uuidString: founder.owner)), identityKey: founder.identityKey)
         let members = [me, peer, creator].map { GroupMember(card: $0, period: UUID()) }
         let groups = [first, second].map {
             GroupState(title: "Friends", creator: creator.id,
@@ -36,9 +37,12 @@ final class GroupTrustTests: XCTestCase {
         func phone(_ namespace: UUID, _ card: Card, _ records: SignalRecords,
                    _ other: Card, _ claim: PublicBundle) async throws -> Phone {
             let vault = try Vault(namespace: namespace)
+            let engine = SignalEngine(id: card.id, records: records, pins: [creator.id: creator.identityKey])
+            try engine.establish(founder)
+            let connected = try engine.records()
             try await vault.transaction { state in
                 state.account = Account(card: card, credential: Data(), pending: [])
-                state.records = records
+                state.records = connected
                 state.contacts[creator.id] = Contact(card: creator, isFriend: true,
                                                       localVerified: true, remoteVerified: true)
                 state.observe(other)
@@ -105,11 +109,10 @@ final class GroupTrustTests: XCTestCase {
         XCTAssertNil(returned.notice)
     }
 
-    func testRejoiningPeerProducesOneNoticeWithoutRestoringVerification() async throws {
+    func testRejoiningPeerProducesOneNoticeAndKeepsTheGroupOpen() async throws {
         let (a, b, _) = try await phones()
+        _ = try await verify(a, b, in: first)
         var state = try await a.vault.inspect { state, _ in state }
-        let scoped = try state.groupProof(for: b.card, in: first)
-        state.groups[first]?.proofs = [scoped, scoped.reversed]
         XCTAssertTrue(Inbox(state).groups.first { $0.id == first }?.canSend == true)
         let roster = try state.roster(for: first)
         var members = roster.members
@@ -118,50 +121,53 @@ final class GroupTrustTests: XCTestCase {
         let details = try XCTUnwrap(GroupDetails(first, state: state))
         let summary = try XCTUnwrap(Inbox(state).groups.first { $0.id == first })
         XCTAssertEqual(details.notice, "\(details.name(b.card.id)) rejoined this group.")
-        XCTAssertEqual(summary.missingChecks, [b.card.id])
-        XCTAssertFalse(summary.canSend)
+        XCTAssertEqual(summary.missingChecks, [])
+        XCTAssertTrue(summary.canSend)
+        XCTAssertEqual(details.members.first { $0.id == b.card.id }?.compared, true, "Their key is the same")
+        state.suspend(b.card.id)
+        let blocked = try XCTUnwrap(Inbox(state).groups.first { $0.id == first })
+        XCTAssertEqual(blocked.missingChecks, [b.card.id])
+        XCTAssertFalse(blocked.canSend)
     }
 
-    func testGroupPermissionIsLocal() async throws {
+    func testMembershipLetsPeopleWriteOnlyInTheirGroups() async throws {
         let (a, b, creator) = try await phones()
         let bob = b.card.id
+        let before = try await a.vault.transaction { $0 }
+        XCTAssertTrue(before.canMessage(creator.id, in: .group(first)))
+        XCTAssertTrue(before.canMessage(bob, in: .group(first)), "The creator vouches for them")
+        XCTAssertFalse(before.canMessage(bob, in: .direct(bob)))
+        XCTAssertFalse(before.canMessage(bob, in: .group(UUID())))
+        XCTAssertThrowsError(try before.audience(for: first), "Nothing could be sealed for them yet")
+        XCTAssertEqual(before.strangers(in: [first, second]).map(\.id), [bob])
         let proof = try await verify(a, b, in: first)
-        let pending = try await a.vault.transaction { $0 }
-        XCTAssertEqual(try pending.roster(for: first).members.count, 3)
-        XCTAssertThrowsError(try pending.audience(for: first))
-        XCTAssertTrue(pending.canMessage(creator.id, in: .group(first)))
-        XCTAssertFalse(pending.canMessage(bob, in: .group(first)))
-        XCTAssertFalse(Inbox(pending).friends.contains { $0.id == bob })
-        try await accept(proof, on: b)
-        let remoteOnly = try await b.vault.transaction { $0 }
-        XCTAssertFalse(remoteOnly.canMessage(a.card.id, in: .group(first)))
-        XCTAssertFalse(Inbox(remoteOnly).friends.contains { $0.id == a.card.id })
-        let reply = try await verify(b, a, in: first)
-        try await accept(reply, on: a)
         let state = try await Vault(namespace: left).transaction { $0 }
-        XCTAssertTrue(state.canMessage(bob, in: .group(first)))
-        XCTAssertFalse(state.canMessage(bob, in: .group(second)))
+        XCTAssertEqual(state.strangers(in: [first, second]), [])
+        for group in [first, second] { XCTAssertEqual(try state.audience(for: group).members.count, 3) }
         XCTAssertFalse(state.canMessage(bob, in: .direct(bob)))
-        XCTAssertFalse(Inbox(state).friends.contains { $0.id == bob })
         XCTAssertEqual(Inbox(state).friends.map(\.id), [creator.id])
-        XCTAssertEqual(try state.audience(for: first).members.count, 3)
-        XCTAssertThrowsError(try state.audience(for: second))
         XCTAssertTrue(state.contacts[bob]?.outbox.isEmpty == true)
-        XCTAssertTrue(state.records.hasSession(with: bob))
         let exchange = Exchange(vault: a.vault, relay: a.pairing.relay)
         do {
             _ = try await exchange.sendText("Direct", to: bob, expectedPolicy: .initial)
-            XCTFail("Group proof allowed direct send")
+            XCTFail("Group membership allowed direct send")
         } catch Pairing.Failure.notReady {}
+
+        // A stranger to the roster, or the same person with another key, gets nothing.
+        var other = state
+        let forged = try SignalEngine(id: bob, records: .init(), pins: [:]).bootstrap().identityKey
+        other.contacts[bob] = Contact(card: Card(id: bob, identityKey: forged))
+        XCTAssertFalse(other.canMessage(bob, in: .group(first)))
+
+        // Older builds still get their confirmations, one for each group.
         try await a.pairing.resend(b.card, in: first)
-        let group = first
-        let queued = try await a.vault.transaction { $0.groups[group]?.pendingConfirmations }
-        XCTAssertEqual(queued?.count, 2)
-        XCTAssertNotEqual(queued?.last?.confirmation.deliveryID, proof.confirmation.deliveryID)
-        do {
-            try await a.pairing.resend(b.card, in: second)
-            XCTFail("Resend granted a second scope")
-        } catch Pairing.Failure.identityChanged {}
+        let later = try await a.vault.transaction { $0 }
+        let queued = [first, second].map { later.groups[$0]?.pendingConfirmations.count }
+        XCTAssertEqual(queued, [2, 1])
+        try await accept(proof, on: b)
+        let remote = try await b.vault.transaction { $0 }
+        XCTAssertTrue(remote.compared(by: a.card.id))
+        XCTAssertFalse(remote.compared(with: a.card.id))
     }
 
     func testConfirmationCannotMoveBetweenGroupsOrBecomeDirect() async throws {
@@ -244,11 +250,9 @@ final class GroupTrustTests: XCTestCase {
         XCTAssertFalse(fresh.canMessage(peer, in: .direct(peer)))
     }
 
-    func testRejoinNeedsConfirmation() async throws {
+    func testAnOldConfirmationDoesNotCountAfterARejoin() async throws {
         let (a, b, _) = try await phones()
         let outbound = try await verify(a, b, in: first)
-        let inbound = try await verify(b, a, in: first)
-        try await accept(inbound, on: a)
         let state = try await a.vault.transaction { $0 }
         let original = try state.audience(for: first)
         for index in [0, 1] {
@@ -257,13 +261,12 @@ final class GroupTrustTests: XCTestCase {
                 let old = members[index]
                 members[index] = GroupMember(card: old.card, period: newPeriod ? UUID() : old.period,
                                              startRevision: newPeriod ? 1 : 3)
+                let roster = GroupAudience(id: first, revision: 3, members: members, policy: .initial)
                 var rejoined = state
-                rejoined.groups[first]?.roster = GroupAudience(id: first, revision: 3, members: members,
-                                                              policy: .initial)
-                XCTAssertThrowsError(try rejoined.audience(for: first))
-                XCTAssertFalse(rejoined.canMessage(b.card.id, in: .group(first)))
+                rejoined.groups[first]?.roster = roster
+                XCTAssertTrue(rejoined.canMessage(b.card.id, in: .group(first)))
                 var recipient = try await b.vault.transaction { $0 }
-                recipient.groups[first]?.roster = rejoined.groups[first]!.roster
+                recipient.groups[first]?.roster = roster
                 let received = try recipient.receiveGroupConfirmation(outbound.packet, expected: outbound.confirmation,
                                                                       relayExpiry: outbound.confirmation.expiresAt)
                 XCTAssertFalse(received)
@@ -306,13 +309,11 @@ final class GroupTrustTests: XCTestCase {
 
     func testPendingTimerReplacementRequiresRemainingPeersAndAuthorDeparture() async throws {
         let (a, b, _) = try await phones()
+        _ = try await verify(a, b, in: first)
         var state = try await a.vault.transaction { $0 }
         let departed = UUID()
         let unavailable = PolicyStamp(ChatPolicy(duration: .never, revision: 7, author: departed))
         state.groups[first]?.pendingPolicy = unavailable
-        XCTAssertThrowsError(try state.timerAudience(for: first))
-        let proof = try state.groupProof(for: b.card, in: first)
-        state.groups[first]?.proofs = [proof, proof.reversed]
         let proposal = try state.timerAudience(for: first)
         XCTAssertEqual(proposal.expectedPolicy, unavailable)
         XCTAssertEqual(proposal.audience.members.count, 3)

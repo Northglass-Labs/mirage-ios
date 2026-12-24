@@ -102,6 +102,11 @@ extension ChatItem {
 enum ReactionSupport: Sendable { case ready, needsUpdate, unavailable }
 
 extension LocalState {
+    mutating func setDefaultReaction(_ emoji: String) throws {
+        guard Emoji.isValid(emoji) else { throw Reaction.Failure.invalidEmoji }
+        defaultReaction = emoji
+    }
+
     func item(_ reference: ItemReference, in thread: ConversationID) -> ChatItem? {
         history.values.first { $0.conversation == thread && $0.reference == reference && !$0.isNotice }
     }

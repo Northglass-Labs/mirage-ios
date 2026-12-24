@@ -20,6 +20,8 @@ struct ChatPacket: Codable, Sendable {
     let payload: Payload
     /// What a text answers. Earlier builds leave it out and ignore it.
     var reply: ItemReference?
+    /// The sender's username, for anyone who missed a change.
+    var name: Username?
 
     static func isValidText(_ body: String) -> Bool {
         body.utf8.count <= 4_096 && !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -83,7 +85,8 @@ extension LocalState {
         }
         let id = UUID(), now = Int64(Date().timeIntervalSince1970 * 1000)
         let chat = ChatPacket(version: 1, deliveryID: id, senderID: me.id, recipientID: peer,
-                              issuedAt: now, expiresAt: now + Snap.lifetimeMilliseconds, payload: payload, reply: reply)
+                              issuedAt: now, expiresAt: now + Snap.lifetimeMilliseconds, payload: payload, reply: reply,
+                              name: username)
         let event = try chat.event(from: me, to: contact.card, delivery: id, relayExpiry: chat.expiresAt, now: now)
         guard event == nil ? contact.canConfirm : contact.canSend else { throw Pairing.Failure.notReady }
         let packet = try engine.seal(JSONEncoder().encode(chat), to: peer)
@@ -150,6 +153,7 @@ extension LocalState {
         } else {
             contacts[peer]?.remoteVerified = true
         }
+        adopt(chat.name, from: peer, now: now)
         records = try engine.records()
         receipts[.delivery(sender: peer, id: deliveryID)] = chat.expiresAt
         return true

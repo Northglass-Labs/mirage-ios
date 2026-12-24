@@ -292,7 +292,7 @@ final class FriendExchangeTests: XCTestCase {
         XCTAssertEqual(accepted.contacts[issuer.id]?.connectedByLink, true)
         let receipt = try XCTUnwrap(accepted.friendOutbox.values.first)
         let waiting = try await issuer.state()
-        XCTAssertEqual(waiting.contacts[requester.id]?.canSend, false)
+        XCTAssertEqual(waiting.friendWaits?.count, 1, "Not confirmed yet")
 
         _ = try await requester.exchange.sendText("Hello", to: issuer.id, expectedPolicy: .initial)
         let photo = try PhotoCodec.prepare(UIGraphicsImageRenderer(size: CGSize(width: 4, height: 4))
@@ -425,7 +425,7 @@ final class FriendExchangeTests: XCTestCase {
         XCTAssertTrue(state.history.values.contains { $0.content == .text("Later") })
     }
 
-    func testRejectedAcknowledgementFailsDependentGroupSendButKeepsIndependentProof() async throws {
+    func testRejectedAcknowledgementLeavesTheirGroupsAlone() async throws {
         let mailbox = GroupMailbox()
         let (owner, issuer, requester, _) = try await mailbox.phones(namespaces)
         let shared = try await owner.service.create(title: "Verified", peers: [issuer.id, requester.id])
@@ -452,11 +452,11 @@ final class FriendExchangeTests: XCTestCase {
         try await requester.sync()
         try await issuer.sync()
         let failed = try await requester.state()
-        XCTAssertFalse(failed.canMessage(issuer.id, in: .group(dependent)))
+        XCTAssertFalse(failed.canMessage(issuer.id, in: .direct(issuer.id)))
+        for id in [shared, dependent] { XCTAssertTrue(failed.canMessage(issuer.id, in: .group(id))) }
         XCTAssertEqual(failed.groups[shared]?.proofs, pending.groups[shared]?.proofs)
-        XCTAssertEqual(failed.history.values.first { $0.peer == dependent }?.status, .failed)
         let received = try await issuer.state()
-        XCTAssertEqual(received.history.values.map(\.peer), [shared])
+        XCTAssertEqual(Set(received.history.values.map(\.peer)), [shared, dependent])
     }
 
     func testRejectedAcknowledgementKeepsIndependentMutualComparison() async throws {
@@ -689,11 +689,11 @@ final class FriendExchangeTests: XCTestCase {
                 return body["alert"] as? Bool == true
             }
         }
-        // The request does. Its approval and the confirmations after it don't.
+        // The request and its approval do. The confirmations after them don't.
         try await reconnect(issuer, requester)
         let connecting = try await alerts()
-        XCTAssertGreaterThan(connecting.count, 1)
-        XCTAssertEqual(connecting, [true] + Array(repeating: false, count: connecting.count - 1))
+        XCTAssertGreaterThan(connecting.count, 2)
+        XCTAssertEqual(connecting, [true, true] + Array(repeating: false, count: connecting.count - 2))
 
         let photo = try PhotoCodec.prepare(SyntheticScenario.jpeg(), framing: CGSize(width: 1, height: 1))
         _ = try await requester.exchange.sendText("Hello", to: issuer.id, expectedPolicy: .initial)
@@ -725,7 +725,7 @@ final class FriendExchangeTests: XCTestCase {
         XCTAssertEqual(state.contacts[requester.id]?.card, requester.card)
         XCTAssertEqual(state.contacts[requester.id]?.isFriend, false)
         XCTAssertEqual(state.contacts[requester.id]?.outbox.isEmpty, true)
-        XCTAssertNil(state.friendNames?[requester.id])
+        XCTAssertNil(state.name(of: requester.id))
         XCTAssertTrue(Inbox(state).friends.allSatisfy { $0.id != requester.id })
         do { try await pairing(issuer).removeFriend(requester.card); XCTFail("Removed twice") } catch {}
 
@@ -754,7 +754,36 @@ final class FriendExchangeTests: XCTestCase {
             XCTAssertEqual(state.removedFriends?.isEmpty, true)
         }
         let mutes = await inbox.mutes
-        XCTAssertEqual(mutes, [[], nil, [], nil])
+        XCTAssertEqual(mutes, [[], nil], "The second time, this phone asked them itself")
+    }
+
+    func testWhatFollowsTheApprovalArrivesWithIt() async throws { try await writeBehindTheApproval(reversed: false) }
+
+    func testWhatFollowsTheApprovalCanBeListedFirst() async throws { try await writeBehindTheApproval(reversed: true) }
+
+    private func writeBehindTheApproval(reversed: Bool) async throws {
+        let (_, issuer, requester, _) = try await GroupMailbox().phones(namespaces)
+        let add = try await request(issuer, requester)
+        try await sync(requester)
+        try await sync(issuer)
+        let review = try await issuer.state().pendingFriendRequests?[add.requestID]?.reviewID
+        try await pairing(issuer).decide(XCTUnwrap(review), approve: true)
+        let photo = try PhotoCodec.prepare(SyntheticScenario.jpeg(), framing: CGSize(width: 1, height: 1))
+        _ = try await issuer.exchange.sendText("Hi", to: requester.id, expectedPolicy: .initial)
+        _ = try await issuer.exchange.send(photo, to: requester.id, seconds: nil, retention: .saved, expectedPolicy: .initial)
+        for _ in 0..<2 { try await sync(issuer) }
+        let sent = try await issuer.state()
+        XCTAssertEqual(sent.history.values.map(\.status), [.sent, .sent])
+        XCTAssertEqual(sent.friendWaits?.count, 1, "Not confirmed yet")
+        if reversed { await inbox.reverse() }
+        for _ in 0..<2 { try await sync(requester) }
+        let received = try await requester.state()
+        XCTAssertEqual(received.contacts[issuer.id]?.canSend, true)
+        XCTAssertEqual(texts(received), ["Hi"])
+        XCTAssertEqual(received.history.count, 2)
+        for phone in [issuer, requester] { try await sync(phone) }
+        let confirmed = try await issuer.state()
+        XCTAssertEqual(confirmed.friendWaits?.isEmpty, true)
     }
 
     func testMessagesSentWhileANewRequestIsDecidedArriveOnceItIsApproved() async throws {
@@ -770,11 +799,12 @@ final class FriendExchangeTests: XCTestCase {
         let review = try await issuer.state().pendingFriendRequests?[add.requestID]?.reviewID
         try await pairing(issuer).decide(XCTUnwrap(review), approve: true)
         let approved = try await PushNames().naming(Inbox(issuer.state()))
-        XCTAssertEqual(approved.approved, [requester.id], "They can write before this phone hears back")
+        XCTAssertNotNil(approved.friends[requester.id], "They can write before this phone hears back")
+        let asking = try await PushNames().naming(Inbox(requester.state()))
+        XCTAssertEqual(asking.asked?.count, 0, "They still hold the friendship")
         for phone in [issuer, requester, issuer, issuer] { try await sync(phone) }
         let state = try await issuer.state()
         let names = PushNames().naming(Inbox(state))
-        XCTAssertEqual(names.approved, [])
         XCTAssertNotNil(names.friends[requester.id])
         XCTAssertEqual(state.history.values.map(\.content), [.text("Hello again")])
     }

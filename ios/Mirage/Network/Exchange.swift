@@ -168,6 +168,7 @@ actor Exchange {
             let result = try await groups.refreshGroups()
             refreshed = result.ready
             failure = failure ?? result.failure
+            try await groups.connectMembers(account: account, ready: refreshed)
             try await groups.uploadConfirmations(account: account, clock: clock, ready: refreshed)
         } catch { failure = failure ?? error }
         do { try await uploadGroups(account: account, clock: clock, ready: refreshed) }

@@ -11,10 +11,10 @@ final class GroupFlowTests: XCTestCase {
         app.launch()
         XCTAssertTrue(app.buttons["Chats"].waitForExistence(timeout: 6))
         app.buttons["Chats"].tap()
-        XCTAssertTrue(app.buttons["Add a friend"].exists)
-        let newGroup = app.buttons["New group"]
+        XCTAssertTrue(app.buttons["Add Friend"].exists)
+        let newGroup = app.buttons["New Group"]
         XCTAssertTrue(newGroup.exists)
-        XCTAssertEqual(newGroup.label, "New group")
+        XCTAssertEqual(newGroup.label, "New Group")
         XCTAssertEqual(newGroup.frame.width, 44, accuracy: 1)
         XCTAssertEqual(newGroup.frame.height, 44, accuracy: 1)
         return app
@@ -32,7 +32,7 @@ final class GroupFlowTests: XCTestCase {
         let title = app.navigationBars.buttons["Moonrise"]
         XCTAssertTrue(title.waitForExistence(timeout: 5))
         title.tap()
-        XCTAssertTrue(app.navigationBars["Group details"].waitForExistence(timeout: 4))
+        XCTAssertTrue(app.navigationBars["Group Details"].waitForExistence(timeout: 4))
     }
 
     func testCreateGroup() {
@@ -45,11 +45,11 @@ final class GroupFlowTests: XCTestCase {
         XCTAssertFalse(app.staticTexts["Private test message"].exists)
         XCTAssertFalse(app.images["Saved photo"].exists)
         snapshot("MixedChats")
-        app.buttons["New group"].tap()
-        let create = app.buttons["Create group"]
+        app.buttons["New Group"].tap()
+        let create = app.buttons["Create"]
         XCTAssertFalse(create.isEnabled)
         XCTAssertFalse(app.buttons["Leo Park"].isEnabled)
-        let title = app.textFields["Group name"]
+        let title = app.textFields["Group Name"]
         title.tap()
         title.typeText("Day hike\n")
         app.buttons["Maya Chen"].tap()
@@ -76,8 +76,8 @@ final class GroupFlowTests: XCTestCase {
 
     func testFirstGroupAtStandardCapacity() {
         let app = chats("chats")
-        app.buttons["New group"].tap()
-        let title = app.textFields["Group name"]
+        app.buttons["New Group"].tap()
+        let title = app.textFields["Group Name"]
         title.tap()
         title.typeText("Lake trip\n")
         app.buttons["Maya Chen"].tap()
@@ -85,12 +85,12 @@ final class GroupFlowTests: XCTestCase {
         XCTAssertTrue(app.staticTexts["3 of 16 people"].waitForExistence(timeout: 4))
         XCTAssertTrue(app.buttons["River"].isSelected)
         snapshot("FirstGroup")
-        app.buttons["Create group"].tap()
+        app.buttons["Create"].tap()
         let details = app.navigationBars.buttons["Lake trip"]
         XCTAssertTrue(details.waitForExistence(timeout: 5))
         details.tap()
         XCTAssertTrue(app.staticTexts["3 members"].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.buttons["Add members"].isEnabled)
+        XCTAssertTrue(app.buttons["Add Members"].isEnabled)
         XCTAssertEqual(app.buttons.matching(identifier: "Remove member").count, 2)
         snapshot("FirstGroupMembers")
     }
@@ -98,8 +98,8 @@ final class GroupFlowTests: XCTestCase {
     func testSameNameFriendsStayDistinctThroughCreationAndAddition() {
         let app = chats("groupNames")
         let first = "River · AB12001A", second = "River · AB12001B"
-        app.buttons["New group"].tap()
-        let title = app.textFields["Group name"]
+        app.buttons["New Group"].tap()
+        let title = app.textFields["Group Name"]
         title.tap()
         title.typeText("Riverside\n")
         let rivers = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'River'"))
@@ -116,13 +116,13 @@ final class GroupFlowTests: XCTestCase {
         XCTAssertTrue(preview.label.contains(second))
         XCTAssertFalse(preview.label.contains(first))
         snapshot("DuplicatePicker")
-        app.buttons["Create group"].tap()
+        app.buttons["Create"].tap()
         let details = app.navigationBars.buttons["Riverside"]
         XCTAssertTrue(details.waitForExistence(timeout: 5))
         details.tap()
         XCTAssertTrue(app.staticTexts[second].waitForExistence(timeout: 4))
         XCTAssertFalse(app.staticTexts[first].exists)
-        app.buttons["Add members"].tap()
+        app.buttons["Add Members"].tap()
         XCTAssertTrue(app.buttons[first].exists)
         XCTAssertFalse(app.buttons[second].exists)
         XCTAssertTrue(preview.label.contains(second))
@@ -132,7 +132,7 @@ final class GroupFlowTests: XCTestCase {
         XCTAssertTrue(preview.label.contains(first))
         XCTAssertTrue(preview.label.contains(second))
         snapshot("DuplicateAddition")
-        app.buttons["Add to group"].tap()
+        app.buttons["Add"].tap()
         XCTAssertTrue(app.staticTexts["4 members"].waitForExistence(timeout: 5))
         let removals = app.buttons.matching(identifier: "Remove member")
         for name in [first, second] {
@@ -146,11 +146,11 @@ final class GroupFlowTests: XCTestCase {
         let app = chats("groupCreator")
         details(app)
         XCTAssertFalse(app.buttons["Leave group"].exists)
-        app.buttons["Add members"].tap()
+        app.buttons["Add Members"].tap()
         app.buttons["Zoe Kim"].tap()
-        app.buttons["Add to group"].tap()
+        app.buttons["Add"].tap()
         XCTAssertTrue(app.staticTexts["4 members"].waitForExistence(timeout: 5))
-        XCTAssertFalse(app.buttons["Add members"].isEnabled)
+        XCTAssertFalse(app.buttons["Add Members"].isEnabled)
         snapshot("CreatorDetails")
         let remove = app.buttons.matching(identifier: "Remove member")
             .matching(NSPredicate(format: "value == %@", "Zoe Kim")).firstMatch
@@ -172,9 +172,9 @@ final class GroupFlowTests: XCTestCase {
         app.navigationBars.buttons["Moonrise"].tap()
         app.buttons["Close group"].tap()
         app.buttons["Close for everyone"].tap()
-        XCTAssertTrue(app.staticTexts["Archived group"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Archived Group"].waitForExistence(timeout: 5))
         XCTAssertFalse(app.buttons["Remove member"].exists)
-        XCTAssertFalse(app.buttons["Add members"].exists)
+        XCTAssertFalse(app.buttons["Add Members"].exists)
         app.navigationBars.buttons.firstMatch.tap()
         XCTAssertFalse(app.buttons["Send message"].isEnabled)
         XCTAssertTrue(app.staticTexts["Private test message"].waitForExistence(timeout: 5))
@@ -184,7 +184,7 @@ final class GroupFlowTests: XCTestCase {
         let app = chats("groupMember")
         details(app)
         XCTAssertFalse(app.buttons["Remove member"].exists)
-        XCTAssertFalse(app.buttons["Add members"].exists)
+        XCTAssertFalse(app.buttons["Add Members"].exists)
         XCTAssertFalse(app.buttons["Close group"].exists)
         XCTAssertTrue(app.buttons["Verify in group"].exists)
         XCTAssertTrue((app.buttons["Verify in group"].value as? String)?.hasPrefix("River · ") == true)
@@ -213,7 +213,7 @@ final class GroupFlowTests: XCTestCase {
         details(app)
         app.buttons["Leave group"].tap()
         app.buttons["Leave Moonrise"].tap()
-        XCTAssertTrue(app.staticTexts["Archived group"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Archived Group"].waitForExistence(timeout: 5))
         XCTAssertFalse(app.buttons["Verify in group"].exists)
         XCTAssertFalse(app.buttons["Leave group"].exists)
     }
@@ -239,12 +239,12 @@ final class GroupFlowTests: XCTestCase {
 
     func testLargeTypeAndDeniedCamera() {
         let app = chats("denied", large: true)
-        XCTAssertTrue(app.buttons["New group"].isHittable)
-        XCTAssertTrue(app.buttons["Add a friend"].isHittable)
+        XCTAssertTrue(app.buttons["New Group"].isHittable)
+        XCTAssertTrue(app.buttons["Add Friend"].isHittable)
         snapshot("LargeTypeChats")
-        app.buttons["New group"].tap()
-        XCTAssertFalse(app.buttons["Create group"].isEnabled)
-        XCTAssertTrue(app.textFields["Group name"].isHittable)
+        app.buttons["New Group"].tap()
+        XCTAssertFalse(app.buttons["Create"].isEnabled)
+        XCTAssertTrue(app.textFields["Group Name"].isHittable)
         snapshot("LargeTypePicker")
     }
 
@@ -326,7 +326,7 @@ final class GroupFlowTests: XCTestCase {
         XCTAssertTrue(app.buttons["Allow one replay"].isSelected)
         snapshot("ChangedReview")
         app.buttons["1 recipient"].tap()
-        app.buttons["Confirm changes"].tap()
+        app.buttons["Confirm"].tap()
         XCTAssertFalse(app.staticTexts["Sent to 1 of 1"].exists)
         app.buttons["Send to Lake trip"].tap()
         XCTAssertTrue(app.staticTexts["Sent to 1 of 1"].waitForExistence(timeout: 5))
@@ -334,7 +334,7 @@ final class GroupFlowTests: XCTestCase {
         XCTAssertEqual(field.value as? String, "Still there?")
         XCTAssertFalse(app.buttons["Send message"].isEnabled)
         app.buttons["1 recipient"].tap()
-        app.buttons["Confirm changes"].tap()
+        app.buttons["Confirm"].tap()
         XCTAssertTrue(app.buttons["Send message"].isEnabled)
         app.buttons["Send message"].tap()
         XCTAssertTrue(app.staticTexts["Still there?"].waitForExistence(timeout: 4))
@@ -361,7 +361,7 @@ final class GroupFlowTests: XCTestCase {
         snapshot("ChangedTimer")
         app.buttons["2 recipients"].tap()
         XCTAssertTrue(app.staticTexts["Chat timer · 7 days"].exists)
-        app.buttons["Confirm changes"].tap()
+        app.buttons["Confirm"].tap()
         app.buttons["Send message"].tap()
         XCTAssertTrue(app.staticTexts["Sent to 2 of 2"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts["Bring a jacket"].exists)
@@ -429,7 +429,7 @@ final class GroupFlowTests: XCTestCase {
         details(app)
         app.buttons["Close group"].tap()
         app.buttons["Close for everyone"].tap()
-        XCTAssertTrue(app.staticTexts["Archived group"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Archived Group"].waitForExistence(timeout: 5))
         app.navigationBars.buttons.firstMatch.tap()
         XCTAssertTrue(app.staticTexts["Private test message"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["Send message"].exists)

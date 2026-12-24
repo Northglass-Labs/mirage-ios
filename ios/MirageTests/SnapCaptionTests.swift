@@ -2,6 +2,7 @@ import CoreText
 import CryptoKit
 import ImageIO
 import SwiftUI
+import PencilKit
 import XCTest
 @testable import Mirage
 
@@ -177,7 +178,7 @@ final class SnapCaptionTests: XCTestCase {
     func testTextIsDrawnIntoThePhoto() throws {
         let photo = try whitePhoto(944, 2048)
         let caption = try caption("L", y: 0.25)
-        let sent = try PhotoCodec.adding(caption, to: photo)
+        let sent = try PhotoCodec.adding(SnapMarks(caption: caption), to: photo)
         XCTAssertNotEqual(sent.key, photo.key)
         let image = try PhotoCodec.render(sent)
         XCTAssertEqual([image.width, image.height], [944, 2048])
@@ -201,7 +202,7 @@ final class SnapCaptionTests: XCTestCase {
 
     func testPhotoWithTextStaysSmallAndClean() throws {
         let photo = try PhotoCodec.prepare(SyntheticScenario.jpeg(), framing: CGSize(width: 393, height: 852))
-        let sent = try PhotoCodec.adding(caption(samples[3]), to: photo)
+        let sent = try PhotoCodec.adding(SnapMarks(caption: caption(samples[3])), to: photo)
         XCTAssertLessThanOrEqual(sent.ciphertext.count, PhotoCodec.maximumCiphertextBytes)
         let jpeg = try AES.GCM.open(AES.GCM.SealedBox(combined: sent.ciphertext), using: SymmetricKey(data: sent.key))
         let source = try XCTUnwrap(CGImageSourceCreateWithData(jpeg as CFData, nil))
@@ -339,6 +340,7 @@ final class SnapCaptionTests: XCTestCase {
         XCTAssertTrue(surface(40, size.height / 2))
         XCTAssertFalse(surface(30, inset.top + 24), "Discard")
         XCTAssertFalse(surface(30, inset.top + 82), "Save to camera roll")
+        XCTAssertFalse(surface(30, inset.top + 140), "Draw")
         for index in 0..<4 { XCTAssertFalse(surface(size.width - 30, inset.top + 24 + CGFloat(index) * 50), "Side control \(index)") }
         // Nobody is chosen yet, so Send is disabled. It still isn't part of the picture.
         XCTAssertFalse(surface(size.width - 44, size.height - inset.bottom - 38), "Send")
@@ -360,6 +362,62 @@ final class SnapCaptionTests: XCTestCase {
         }
         find(CaptionSurface.Surface.self)?.move?(50)
         XCTAssertEqual(session.captionDraft.y, 0.5 + 50 / size.height, accuracy: 0.0001)
+    }
+
+    func testThePenDrawsAndDoneKeepsTheLines() async throws {
+        let (session, _) = try await review()
+        session.captionDraft.type("Hello")
+        session.captionDraft.finish()
+        let window = try show(session)
+        try await wait("the picture") { find(CaptionSurface.Surface.self)?.bounds.height == window.bounds.height }
+        XCTAssertTrue(session.canSaveReview)
+        session.drawingDraft.start()
+        XCTAssertFalse(session.canSaveReview)
+        try await wait("the canvas") { find(DrawingCanvas.Canvas.self)?.bounds.height == window.bounds.height }
+        XCTAssertNil(find(CaptionSurface.Surface.self), "A touch draws and doesn't type")
+        let canvas = try XCTUnwrap(find(DrawingCanvas.Canvas.self)), size = window.bounds.size
+        XCTAssertTrue(window.hitTest(CGPoint(x: size.width / 2, y: size.height / 2), with: nil)?.isDescendant(of: canvas) == true)
+        func line(_ y: CGFloat) -> PKStroke {
+            PKStroke(ink: PKInk(.monoline, color: .white), path: PKStrokePath(controlPoints: [40, 120, 200].map {
+                PKStrokePoint(location: CGPoint(x: $0, y: y), timeOffset: 0, size: CGSize(width: 7, height: 7), opacity: 1, force: 1,
+                              azimuth: 0, altitude: 1)
+            }, creationDate: .now))
+        }
+        canvas.drawing = PKDrawing(strokes: [line(200)])
+        canvas.delegate?.canvasViewDrawingDidChange?(canvas)
+        XCTAssertEqual(session.drawingDraft.drawing?.strokes.count, 1)
+        XCTAssertEqual(session.drawingDraft.drawing?.strokes[0].points[0].y ?? 0, 200 / size.height, accuracy: 0.001)
+        canvas.drawing = PKDrawing(strokes: [line(200), line(400)])
+        canvas.delegate?.canvasViewDrawingDidChange?(canvas)
+        XCTAssertEqual(session.drawingDraft.drawing?.strokes.count, 2)
+        session.drawingDraft.undo(on: CGRect(origin: .zero, size: size), limit: nil)
+        try await wait("the canvas to follow") { canvas.drawing.strokes.count == 1 }
+
+        session.drawingDraft.finish()
+        try await wait("the picture again") { find(DrawingCanvas.Canvas.self) == nil && find(CaptionSurface.Surface.self) != nil }
+        XCTAssertEqual(session.reviewMarks.drawing?.strokes.count, 1)
+        XCTAssertNotNil(session.reviewMarks.caption)
+        session.discardReview()
+        XCTAssertNil(session.drawingDraft.drawing)
+        XCTAssertTrue(session.drawingDraft.ink.strokes.isEmpty)
+    }
+
+    // A line across the screen must not go back to the chat.
+    func testSwipingBackWaitsWhileDrawing() async throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene), page = UIViewController(), canvas = DrawingCanvas.Canvas()
+        let navigation = UINavigationController(rootViewController: UIViewController())
+        navigation.pushViewController(page, animated: false)
+        window.rootViewController = navigation
+        window.isHidden = false
+        self.window = window
+        window.layoutIfNeeded()
+        let swipe = try XCTUnwrap(navigation.interactivePopGestureRecognizer)
+        XCTAssertTrue(swipe.isEnabled)
+        page.view.addSubview(canvas)
+        XCTAssertFalse(swipe.isEnabled)
+        canvas.removeFromSuperview()
+        XCTAssertTrue(swipe.isEnabled)
     }
 
     // Text dropped at the bottom has to come back.

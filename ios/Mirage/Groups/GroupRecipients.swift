@@ -8,55 +8,59 @@ struct GroupRecipients: View {
     let approve: (GroupDestination) -> Void
 
     var body: some View {
+        let current = session.destination(for: reviewed.id).flatMap { $0.details.active ? $0 : nil }
+        let change = current?.change(since: reviewed)
         NavigationStack {
-            ScrollView {
-                if let current = session.destination(for: reviewed.id), current.details.active {
-                    let change = current.change(since: reviewed)
-                    VStack(alignment: .leading, spacing: 18) {
-                        Text(current.title).font(.title2.bold()).accessibilityAddTraits(.isHeader)
-                        if let change {
-                            Label(change, systemImage: "exclamationmark.circle").foregroundStyle(.orange)
-                            if let notice = current.details.notice { Text(notice) }
-                        }
-                        Label("Chat timer · \(current.timerLabel)", systemImage: "timer")
-                            .foregroundStyle(Color.muted)
-                        Text(current.count).font(.headline)
-                        ForEach(current.recipients) { person in
-                            HStack(spacing: 12) {
-                                Initials(name: person.name)
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(person.name).font(.headline)
-                                    Text(person.status).font(.subheadline)
-                                        .foregroundStyle(person.canSend ? Color.muted : .orange)
-                                }
-                            }
-                        }
-                        if change != nil && current.canSend {
-                            Button("Confirm changes") {
-                                approve(current)
-                                dismiss()
-                            }
-                            .buttonStyle(PrimaryAction())
-                        } else if !current.canSend {
-                            Text("Check membership, verification and the timer in this chat before sending.")
-                                .foregroundStyle(Color.muted)
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(22)
+            Group {
+                if let current {
+                    List { sections(current, change: change) }.listPage()
                 } else {
-                    Text("This group isn’t available for sending.").padding()
+                    ContentUnavailableView("Not Available", systemImage: "person.2.slash",
+                                           description: Text("This group isn’t available for sending."))
                 }
             }
-            .background(Color.ink.ignoresSafeArea())
             .navigationTitle("Recipients").navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    let target = session.destination(for: reviewed.id)
-                    Button(target?.change(since: reviewed) == nil ? "Done" : "Cancel") { dismiss() }
+                if let current, change != nil {
+                    ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Confirm") {
+                            approve(current)
+                            dismiss()
+                        }
+                        .disabled(!current.canSend)
+                    }
+                } else {
+                    ToolbarItem(placement: .cancellationAction) { CloseButton { dismiss() } }
                 }
             }
         }
         .onAppear { session.sync() }
+    }
+
+    @ViewBuilder private func sections(_ current: GroupDestination, change: String?) -> some View {
+        if change != nil || !current.canSend {
+            Section {
+                if let change { Label(change, systemImage: "exclamationmark.circle").foregroundStyle(Color.caution) }
+                if change != nil, let notice = current.details.notice { Text(notice) }
+                if !current.canSend { Text("Check the group’s members and its timer before sending.") }
+            }
+        }
+        Section(current.title) {
+            LabeledContent("Chat Timer", value: current.timerLabel)
+        }
+        Section(current.count) {
+            ForEach(current.recipients) { person in
+                HStack(spacing: 12) {
+                    Initials(name: person.name, diameter: 40)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(person.name)
+                        if person.changed {
+                            Text("Safety number changed").font(.subheadline).foregroundStyle(Color.caution)
+                        }
+                    }
+                }
+            }
+        }
     }
 }

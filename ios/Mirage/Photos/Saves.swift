@@ -4,7 +4,7 @@ import SwiftUI
 @MainActor @Observable
 final class Saves {
     enum Request: Equatable {
-        case review(SnapCaption?)
+        case review(SnapMarks)
         case item(UUID)
     }
     enum Question: Equatable {
@@ -107,8 +107,8 @@ final class Saves {
 }
 
 private enum SaveSource: Sendable {
-    case photo(SealedPhoto, SnapCaption?)
-    case draft(VideoDraft, muted: Bool, SnapCaption?)
+    case photo(SealedPhoto, SnapMarks)
+    case draft(VideoDraft, muted: Bool, SnapMarks)
     case video(SealedVideo, VideoMetadata)
 }
 
@@ -118,27 +118,27 @@ private extension LocalState {
         switch item.savedKind {
         case .photo:
             let snap = try readablePhoto(item.id, at: now).0.snap
-            return .photo(SealedPhoto(ciphertext: try vault.read(item.id), digest: snap.digest, key: snap.key), nil)
+            return .photo(SealedPhoto(ciphertext: try vault.read(item.id), digest: snap.digest, key: snap.key), SnapMarks())
         case .video:
             var copy = self
             let (descriptor, _) = try copy.consumeVideo(item.id, in: item.conversation, now: now)
             return .video(SealedVideo(manifest: descriptor.manifest, key: descriptor.key, assetID: item.id),
-                          VideoMetadata(quality: descriptor.quality, durationMS: descriptor.durationMS,
-                                        hasAudio: descriptor.hasAudio, caption: descriptor.caption))
+                          VideoMetadata(descriptor))
         case nil: throw SaveNotice.Failure.unavailable
         }
     }
 }
 
 extension Session {
-    /// The photo or video in review, with its text and without sound if it is muted. It can still be sent.
-    func saveReview(caption: SnapCaption?) async {
+    /// The photo or video in review, with what was added to it and without sound if it is muted. It can
+    /// still be sent.
+    func saveReview() async {
         guard canSaveReview else { return }
-        await save(.review(caption))
+        await save(.review(reviewMarks))
     }
 
     var canSaveReview: Bool {
-        canReviewPhoto && !captionDraft.typing && videoReview?.submission == nil && !saves.busy
+        canReviewPhoto && !captionDraft.typing && !drawingDraft.active && videoReview?.submission == nil && !saves.busy
     }
 
     /// A photo or video that was sent as Save in chat.
@@ -257,12 +257,12 @@ extension Session {
         let source: SaveSource, access: ViewingAccess?
         var record: SaveRecord?, deadline: Date?
         switch request {
-        case .review(let caption):
+        case .review(let marks):
             guard canReviewPhoto, let review else { throw SaveNotice.Failure.unavailable }
             access = reviewAccess
             switch review {
-            case .photo(let draft): source = .photo(draft.photo, caption)
-            case .video(let video): source = .draft(video.draft, muted: video.muted, caption)
+            case .photo(let draft): source = .photo(draft.photo, marks)
+            case .video(let video): source = .draft(video.draft, muted: video.muted, marks)
             }
         case .item(let id):
             let now = wall()
@@ -307,12 +307,12 @@ extension Session {
             }
         }
         switch source {
-        case .photo(let photo, let caption):
-            try await roll.save(photo: photo, caption: caption)
-        case .draft(let draft, let muted, let caption):
-            try await roll.save(draft: draft, muted: muted, caption: caption, progress: progress)
+        case .photo(let photo, let marks):
+            try await roll.save(photo: photo, marks: marks)
+        case .draft(let draft, let muted, let marks):
+            try await roll.save(draft: draft, muted: muted, marks: marks, progress: progress)
         case .video(let video, let metadata):
-            try await roll.save(video: video, metadata: metadata, caption: metadata.caption, progress: progress)
+            try await roll.save(video: video, metadata: metadata, marks: metadata.marks, progress: progress)
         }
     }
 
@@ -365,7 +365,7 @@ struct SaveIcon: View {
     var body: some View {
         Image(systemName: saved ? "checkmark" : "square.and.arrow.down")
             .fontWeight(saved ? .bold : nil)
-            .foregroundStyle(saved ? AnyShapeStyle(Color.ink) : AnyShapeStyle(.foreground))
+            .foregroundStyle(saved ? AnyShapeStyle(Color.onGlow) : AnyShapeStyle(.foreground))
             .contentTransition(.symbolEffect(.replace.downUp))
             .background {
                 Circle().fill(Color.glow).frame(width: 40, height: 40)
@@ -402,7 +402,7 @@ struct SaveStatus: View {
             if saves.saved != nil, !saves.confirms(nil), !saves.confirms(session.viewer.savedItem) {
                 VStack {
                     Label("Saved to camera roll", systemImage: "checkmark.circle.fill")
-                        .font(.subheadline.weight(.semibold)).foregroundStyle(.white)
+                        .font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
                         .padding(.horizontal, 18).padding(.vertical, 12)
                         .background(Color.ink.opacity(0.94), in: Capsule())
                         .overlay(Capsule().strokeBorder(Color.glow.opacity(0.3)))
@@ -447,7 +447,7 @@ struct SaveStatus: View {
             }
         }
         .multilineTextAlignment(.center)
-        .foregroundStyle(.white)
+        .foregroundStyle(.primary)
         .padding(22)
         .background(Color.ink, in: RoundedRectangle(cornerRadius: 22))
         .overlay(RoundedRectangle(cornerRadius: 22).strokeBorder(Color.glow.opacity(0.22)))

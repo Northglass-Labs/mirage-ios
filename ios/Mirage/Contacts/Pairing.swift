@@ -110,21 +110,18 @@ struct Pairing: Sendable {
         }
     }
 
-    func issueLink(now: Int64) async throws -> URL {
-        try await issueLink(now: now, label: nil)
-    }
-
-    func issueLink(now: Int64, label: String?) async throws -> URL {
-        let name = label?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard name.isEmpty || FriendLink.canCarry(name) else { throw Failure.invalidInvite }
+    /// The note stays on this phone.
+    func issueLink(now: Int64, note: String = "") async throws -> URL {
+        let note = note.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard note.isEmpty || FriendLink.isValidName(note) else { throw Failure.invalidInvite }
         return try await vault.transaction { state in
             let issuer = try state.enrolled().card
             state.pruneFriendLinks(now: now)
-            guard (state.friendInvites?.count ?? 0) < 8 else { throw Failure.linkLimit }
-            let link = try FriendLink(issuer: issuer, name: name, now: now)
+            guard (state.friendInvites ?? [:]).values.count(where: { $0.group == nil }) < 8 else { throw Failure.linkLimit }
+            let link = try FriendLink(issuer: issuer, username: state.username?.name, now: now)
             let invite = FriendInvite(id: UUID(), issuer: issuer, challengeDigest: link.challengeDigest,
                                       issuedAt: link.issuedAt, expiresAt: link.expiresAt,
-                                      label: name.isEmpty ? nil : name)
+                                      label: note.isEmpty ? nil : note)
             if state.friendInvites == nil { state.friendInvites = [:] }
             state.friendInvites?[invite.id] = invite
             return try link.url(origin: relay.base)
@@ -148,12 +145,11 @@ struct Pairing: Sendable {
         }
     }
 
-    func addFriend(_ card: Card, name: String) async throws {
+    func addFriend(_ card: Card, name: String?) async throws {
         try await vault.transaction { state in
             _ = try state.fingerprint(for: card)
             state.befriend(card.id)
-            if state.friendNames == nil { state.friendNames = [:] }
-            state.friendNames?[card.id] = name
+            state.adopt(hearsay: name, for: card.id)
         }
     }
 
@@ -197,14 +193,23 @@ struct Pairing: Sendable {
                 try engine.establish(bundle)
             }
             contact.changed = false
+            contact.compared = true
             if let scope {
                 state.contacts[card.id] = contact
                 try state.queueGroupConfirmation(scope, using: engine)
+                // Builds before 10 want one for every group that the two share.
+                for id in state.groups.keys where id != scope.groupID {
+                    guard let proof = try? state.groupProof(for: card, in: id),
+                          state.groups[id]?.proofs.contains(proof) == false else { continue }
+                    try state.queueGroupConfirmation(proof, using: SignalEngine(id: account.card.id, records: state.records,
+                                                                                pins: [card.id: card.identityKey]))
+                }
             } else {
                 contact.localVerified = true
                 state.contacts[card.id] = contact
                 state.befriend(card.id)
                 try state.queueConfirmation(to: card, using: engine)
+                state.tellUsername(to: [card.id])
             }
             return true
         }

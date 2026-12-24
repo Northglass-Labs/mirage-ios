@@ -382,4 +382,19 @@ final class PairingTests: XCTestCase {
         XCTAssertTrue(batches.first == batches.dropFirst().first)
         XCTAssertEqual(batches.last?.first?.oneTimeID, 21)
     }
+
+    func testSafetyNumberInTwelveGroups() {
+        let number = (0..<60).map { String($0 % 10) }.joined()
+        let rows = SafetyNumber.rows(number)
+        XCTAssertEqual(rows.map(\.count), [4, 4, 4])
+        XCTAssertEqual(rows.joined().joined(), number)
+        XCTAssertEqual(SafetyNumber.rows("01234 56789\n01234"), [["01234", "56789", "01234"]])
+        XCTAssertEqual(SafetyNumber.rows(number, columns: 2).flatMap(\.self), rows.flatMap(\.self))
+        XCTAssertEqual(SafetyNumber.message(number), """
+            Our Mirage Safety Number:
+            01234 56789 01234 56789
+            01234 56789 01234 56789
+            01234 56789 01234 56789
+            """)
+    }
 }

@@ -1,5 +1,6 @@
 #if DEBUG
 @preconcurrency import AVFoundation
+import PencilKit
 import SwiftUI
 import Synchronization
 import SignalKit
@@ -9,7 +10,7 @@ enum SyntheticScenario: String {
     case groupCreator, groupMember, groupOffline, groupNames
     case friendOpen, friendExpired, friendChanged, friendDraft, friendInvites, friendRequests, groupLinked
     case friendSelf, friendUnenrolled, friendViewer, friendWhileAdding, friendVideo
-    case friendReplacement, friendInvalidReplacement, friendRetry, friendReconnect
+    case friendReplacement, friendInvalidReplacement, friendRetry, friendReconnect, username, friendAsked
 
     case reactions, groupReactions, receipts, groupReceipts, saved
     case libraryEmpty, library, libraryFailed
@@ -101,7 +102,10 @@ enum SyntheticScenario: String {
             default: try await groups.handle(request, offline: self == .groupOffline)
             }
         }
-        if ![.welcome, .setupRetry, .friendUnenrolled].contains(self) {
+        if self != .welcome, self != .setupRetry, self != .friendUnenrolled {
+            try await vault.transaction { state in
+                if self != .username { try state.setUsername("Sam", now: 1) }
+            }
             let me = UUID()
             let names = withGroup ?
                 ["Maya Chen", "River", "Zoe Kim", "Alex Morgan", "Leo Park"] +
@@ -134,6 +138,7 @@ enum SyntheticScenario: String {
                 state.records = try own.records()
                 state.account = Account(card: card, credential: Data(repeating: 0, count: 32), pending: [])
                 state.friendNames = Dictionary(uniqueKeysWithValues: zip(peers, names))
+                if self == .username { state.friendRequestName = "Sam" }
                 if [.friendOpen, .friendExpired, .friendDraft].contains(self) {
                     state.contacts[peers[0]] = Contact(card: state.contacts[peers[0]]!.card)
                     state.friendNames = nil
@@ -273,10 +278,20 @@ enum SyntheticScenario: String {
                 session.draft = try await Draft.prepare(Self.jpeg(), framing: CGSize(width: 390, height: 844))
             }
             let issuer = try await vault.inspect { state, _ in state.contacts.values.first!.card }
-            let link = try FriendLink(issuer: issuer, now: self == .friendExpired ? now - FriendLink.lifetime : now)
+            let link = try FriendLink(issuer: issuer, username: "River", now: self == .friendExpired ? now - FriendLink.lifetime : now)
             session.openFriendLink(try link.url(origin: relay.base))
+        case .friendAsked:
+            let card = Card(id: UUID(), identityKey: Data(repeating: 1, count: 33)), now = session.friendTime
+            try await vault.transaction { state in
+                let me = try state.enrolled().card
+                state.pendingFriendRequests = [card.id: PendingFriendRequest(
+                    id: card.id, inviteID: nil, issuer: card, requester: me, peerGeneration: UUID(), challengeDigest: Data(),
+                    issuedAt: now, expiresAt: now + FriendLink.lifetime, name: "Sam", named: 1)]
+                state.adopt(hearsay: "Maya Chen", for: card.id)
+            }
+            session.page = .chats
         case .friendInvites:
-            _ = try await session.pairing.issueLink(now: now, label: "Lake trip")
+            _ = try await session.pairing.issueLink(now: now, note: "Lake trip")
         case .friendSelf:
             session.openFriendLink(try await session.pairing.issueLink(now: now))
         case .friendUnenrolled:
@@ -287,7 +302,7 @@ enum SyntheticScenario: String {
             for (id, remote) in requesters {
                 let first = id.uuidString.hasPrefix("AB")
                 let url = try await session.pairing.issueLink(now: first ? now : now - 180_000,
-                                                              label: first ? "Lake trip" : "Book club")
+                                                              note: first ? "Lake trip" : "Book club")
                 try await Self.claim(url, id: id, remote: remote, issuer: vault, origin: relay.base, now: now)
             }
         case .libraryEmpty, .library, .libraryFailed:
@@ -302,7 +317,89 @@ enum SyntheticScenario: String {
             session.path = [.conversation(.group(try await vault.inspect { state, _ in state.groups.keys.first! }))]
         default: break
         }
+        await Self.show(in: session)
         return session
+    }
+
+    /// `-mirage-open` starts on another screen, for a screenshot.
+    static var opened: String? {
+        let args = ProcessInfo.processInfo.arguments
+        return args.firstIndex(of: "-mirage-open").flatMap { args.dropFirst($0 + 1).first }
+    }
+
+    @MainActor private static func show(in session: Session) async {
+        guard let screen = opened else { return }
+        await session.refresh()
+        session.page = .chats
+        let friend = session.inbox.friends.first?.id, group = session.inbox.groups.first?.id
+        switch screen {
+        case "add": session.path = [.add]
+        case "settings", "username": session.path = [.settings]
+        case "draw", "drawn", "sendto":
+            guard let photo = try? await Draft.prepare(jpeg(), framing: UIScreen.main.bounds.size) else { return }
+            session.draft = photo
+            session.captionDraft.type("Lake day")
+            session.captionDraft.finish()
+            let screen = CGRect(origin: .zero, size: UIScreen.main.bounds.size)
+            session.drawingDraft.draw(PKDrawing(strokes: (0..<4).map { index in
+                PKStroke(ink: PKInk(.monoline, color: DrawingDraft.colors[index + 2].value), path: PKStrokePath(controlPoints: (0...60).map {
+                    let place = CGPoint(x: 60 + 4.5 * Double($0), y: 250 + 90 * Double(index) + 40 * sin(Double($0) / 6))
+                    return PKStrokePoint(location: place, timeOffset: 0, size: CGSize(width: DrawingCanvas.inkWidth, height: DrawingCanvas.inkWidth),
+                                         opacity: 1, force: 1, azimuth: 0, altitude: 1)
+                }, creationDate: .now))
+            }), on: screen, limit: nil)
+            if self.opened == "draw" { session.drawingDraft.start() }
+        case "zoom":
+            session.page = .camera
+            Task {
+                for _ in 0..<30 where session.camera.state != .ready { try? await Task.sleep(for: .milliseconds(100)) }
+                session.camera.pinch(to: 1.7)
+            }
+        case "alert": session.alert = "This is what a message from Mirage looks like."
+        case "problem": session.alert = "Couldn’t create a link. Check your connection and storage, then try again."
+        case "stories": session.page = .stories
+        case "camera": session.page = .camera
+        case "later":
+            session.page = .camera
+            Task {
+                try? await Task.sleep(for: .seconds(6))
+                withAnimation { session.page = .chats }
+            }
+        case "half", "halfway":
+            // Between two pages, as while swiping. From the camera or from Chats.
+            if screen == "halfway" { session.page = .camera }
+            Task {
+                try? await Task.sleep(for: .seconds(1.5))
+                @MainActor func pager(in view: UIView) -> UIScrollView? {
+                    if let scroll = view as? UIScrollView, scroll.isPagingEnabled { return scroll }
+                    for inner in view.subviews { if let found = pager(in: inner) { return found } }
+                    return nil
+                }
+                for case let scene as UIWindowScene in UIApplication.shared.connectedScenes {
+                    guard let scroll = scene.windows.compactMap({ pager(in: $0) }).first else { continue }
+                    scroll.contentOffset.x = scroll.bounds.width * (screen == "half" ? 0.4 : 0.6)
+                }
+            }
+        case "newgroup", "picked": session.path = [.newGroup]
+        case "addmembers": session.path = group.map { [.addMembers($0)] } ?? []
+        case "inperson": session.path = [.add, .inPerson]
+        case "chat", "timer", "receipt", "menu": session.path = friend.map { [.conversation(.direct($0))] } ?? []
+        case "group", "grouptimer", "grouprecipients": session.path = group.map { [.conversation(.group($0))] } ?? []
+        case "profile": session.path = friend.map { [.profile($0)] } ?? []
+        case "number": session.path = friend.map { [.profile($0)] } ?? []
+        case "details": session.path = group.map { [.groupDetails($0)] } ?? []
+        case "member":
+            guard let group else { return }
+            session.path = [.groupDetails(group)]
+            // The members are known once the app is active, which waits for this.
+            Task {
+                for _ in 0..<30 where session.destination(for: group) == nil { try? await Task.sleep(for: .milliseconds(100)) }
+                guard let people = session.destination(for: group)?.details.members,
+                      let person = people.first(where: { !$0.isMe && !$0.friend }) ?? people.first(where: { !$0.isMe }) else { return }
+                session.path.append(.member(group: group, peer: person.id))
+            }
+        default: break
+        }
     }
 
     /// Opens a chat with photos already chosen. Only the system picker is skipped.
@@ -370,7 +467,8 @@ enum SyntheticScenario: String {
         let relay = try Relay(base: origin) { _ in (200, try JSONEncoder().encode(bundle)) }
         let pairing = Pairing(vault: remote, relay: relay)
         let link = try await pairing.previewLink(url, now: now)
-        try await pairing.request(link, name: "River")
+        try await pairing.setUsername("River")
+        try await pairing.request(link)
         let request = try await remote.inspect { state, _ in state.friendOutbox.values.first! }
         _ = try await receive(request, at: issuer)
     }

@@ -154,9 +154,13 @@ struct CaptureView: View {
                 shutter
             }
         }
+        // Inside the shape below, which would otherwise take its touches. A swipe would then change the
+        // page and lose the clip.
         .background {
-            if locked { ZoomSurface(zoom: camera.zoom, lens: camera.lens) { camera.zoomVideo(travel: $0) } }
+            if locked { ZoomSurface(zoom: camera.zoom, lens: camera.base) { camera.zoomVideo(travel: $0) } }
         }
+        .contentShape(Rectangle())
+        .gesture(PinchZoom(camera: camera, enabled: owner == nil && camera.state == .ready))
     }
 
     private var captureButton: some View {
@@ -186,7 +190,7 @@ struct CaptureView: View {
                     if recording {
                         Label("Recording without sound", systemImage: "mic.slash.fill")
                     } else {
-                        Button("Video without sound", systemImage: "mic.slash.fill") { silent = false }
+                        Button("Video Without Sound", systemImage: "mic.slash.fill") { silent = false }
                             .accessibilityHint("Enable the microphone for the next recording")
                             .disabled(busy)
                     }
@@ -199,7 +203,10 @@ struct CaptureView: View {
                     .allowsHitTesting(false)
             }
             // A held shutter leaves no finger for it, but a locked recording does.
-            if !camera.lenses.isEmpty, !busy || state.phase == .locked { LensPicker(camera: camera) }
+            if !busy || state.phase == .locked {
+                if camera.pinched != nil { ZoomReadout(camera: camera) }
+                else if !camera.lenses.isEmpty { LensPicker(camera: camera) }
+            }
             ZStack {
                 captureButton
                 if recording { RecordingLock(locked: state.phase == .locked, progress: travel.lock) }
@@ -226,8 +233,9 @@ struct CaptureView: View {
         }
         .disabled(camera.state != .ready)
         .padding(.horizontal, 30).padding(.bottom, 26)
-        .alert("Microphone unavailable", isPresented: $offerSilent) {
-            Button("Record without sound") { silent = true }
+        .tint(.glow)
+        .alert("Microphone Unavailable", isPresented: $offerSilent) {
+            Button("Record Without Sound") { silent = true }
             Button("Open Settings") {
                 #if DEBUG
                 if camera.synthetic != nil { return }
@@ -240,6 +248,7 @@ struct CaptureView: View {
                 "Try again or choose silent video and start recording again." :
                 "Allow microphone access in Settings or choose silent video and start recording again.")
         }
+        .systemButtons()
     }
 
     private var unavailable: some View {
@@ -259,7 +268,7 @@ struct CaptureView: View {
                         UIApplication.shared.open(URL(string: UIApplication.openSettingsURLString)!)
                     }.frame(minHeight: 44)
                 } else {
-                    Button("Try again") { Task { if live { await restart() } } }.frame(minHeight: 44)
+                    Button("Try Again") { Task { if live { await restart() } } }.frame(minHeight: 44)
                 }
             }
             .frame(maxWidth: .infinity)

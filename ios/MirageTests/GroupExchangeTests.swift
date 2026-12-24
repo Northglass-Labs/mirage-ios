@@ -42,8 +42,6 @@ final class GroupExchangeTests: XCTestCase {
         try await b.verify(c, in: roster.id)
         try await c.sync()
         try await b.sync()
-        let pending = try await c.state()
-        XCTAssertFalse(pending.canMessage(b.id, in: .group(roster.id)))
         return (a, b, c, roster)
     }
 
@@ -87,9 +85,10 @@ final class GroupExchangeTests: XCTestCase {
         XCTAssertEqual(state.history.values.map(\.content), [.text("old membership")])
         XCTAssertEqual(state.history.values.first?.group?.sender, roster.member(b.id))
         XCTAssertEqual(group.previous.first?.proofs.count, 2)
-        XCTAssertTrue(group.proofs.isEmpty)
-        XCTAssertFalse(state.canMessage(b.id, in: .group(roster.id)))
-        XCTAssertThrowsError(try state.audience(for: roster.id))
+        // This phone repeats its own check for the new membership. Theirs was for the old one.
+        XCTAssertEqual(group.proofs.map(\.sender.id), [c.id])
+        XCTAssertEqual(group.proofs.first?.recipient, group.roster.member(b.id))
+        XCTAssertNoThrow(try state.audience(for: roster.id))
     }
 
     func testLateProofAndMissedTimerAfterRecipientRemovalStayInArchive() async throws {
@@ -173,7 +172,6 @@ final class GroupExchangeTests: XCTestCase {
         try await c.sync()
         let stale = try await c.state()
         XCTAssertTrue(stale.history.isEmpty && stale.inbox.isEmpty)
-        XCTAssertFalse(stale.canMessage(b.id, in: .group(id)))
         try await mail.restore(latest)
         await mail.fail("contentFirst")
         try await c.sync()
@@ -186,11 +184,11 @@ final class GroupExchangeTests: XCTestCase {
         case .rejoined:
             XCTAssertEqual(group.roster.member(c.id)?.startRevision, 4)
             XCTAssertNotEqual(group.roster.member(c.id)?.period, roster.member(c.id)?.period)
-            XCTAssertThrowsError(try state.audience(for: id))
+            XCTAssertNoThrow(try state.audience(for: id))
         }
         XCTAssertEqual(group.previous.first?.proofs.count, 2)
-        XCTAssertTrue(group.proofs.isEmpty)
-        XCTAssertFalse(state.canMessage(b.id, in: .group(id)))
+        XCTAssertEqual(group.proofs.map(\.sender.id), departure == .rejoined ? [c.id] : [])
+        XCTAssertEqual(state.canMessage(b.id, in: .group(id)), departure == .rejoined)
         XCTAssertEqual(state.history.count, 2)
         XCTAssertEqual(state.inbox.count, 1)
         for item in state.history.values {
@@ -663,6 +661,42 @@ final class GroupExchangeTests: XCTestCase {
         XCTAssertEqual(try after.roster(for: roster.id).policy, ChatPolicy(duration: .oneDay, revision: 2, author: a.id))
     }
 
+    func testTheTimerCanBeSeenAndChangedInTheChatAndOnItsDetails() async throws {
+        let (a, b, _, roster) = try await setup()
+        let session = Session(vault: a.vault, relay: a.relay, camera: Camera())
+        let group = ConversationID.group(roster.id), friend = ConversationID.direct(b.id)
+        session.active = true
+        for (path, duration) in [([Screen.conversation(group)], ChatDuration.oneHour),
+                                 ([.conversation(group), .groupDetails(roster.id)], .never)] {
+            session.path = path
+            await session.refresh()
+            XCTAssertTrue(session.showsTimer(of: group))
+            XCTAssertFalse(session.showsTimer(of: friend))
+            let expected = try XCTUnwrap(session.destination(for: roster.id)?.timerAudience)
+            let sent = await session.sendGroup(.timer(duration), expected: expected)
+            XCTAssertTrue(sent)
+            try await a.sync()
+            await session.refresh()
+            XCTAssertEqual(session.timer(of: group), duration)
+        }
+        _ = try await session.exchange.setDuration(.sevenDays, for: b.id)
+        for page in [Screen.profile(b.id), .member(group: roster.id, peer: b.id)] {
+            session.path = [.conversation(group), .groupDetails(roster.id), page]
+            await session.refresh()
+            XCTAssertTrue(session.showsTimer(of: friend))
+            XCTAssertFalse(session.showsTimer(of: group))
+            XCTAssertEqual(session.timer(of: friend), .sevenDays)
+        }
+        // Not from anywhere else.
+        let expected = try XCTUnwrap(session.destination(for: roster.id)?.timerAudience)
+        for page in [Screen.member(group: roster.id, peer: b.id), .settings, .conversation(.direct(b.id)), .groupDetails(UUID())] {
+            session.path = [page]
+            XCTAssertFalse(session.showsTimer(of: group))
+            let sent = await session.sendGroup(.timer(.oneDay), expected: expected)
+            XCTAssertFalse(sent)
+        }
+    }
+
     func testReviewCannotSurviveSuspensionEvenWhenSameCardVerifiedAgain() async throws {
         let (a, b, _, roster) = try await setup()
         let session = Session(vault: a.vault, relay: a.relay, camera: Camera())
@@ -999,7 +1033,7 @@ final class GroupExchangeTests: XCTestCase {
         var state = try await c.state()
         XCTAssertThrowsError(try state.receiveGroupConfirmation(sealed, expected: forged,
                                                                relayExpiry: forged.expiresAt, now: now))
-        XCTAssertFalse(state.canMessage(b.id, in: .group(roster.id)))
+        XCTAssertFalse(state.compared(by: b.id))
     }
 
     func testSameLogicalIDAcrossThreadsAndFreshDuplicateSeal() async throws {

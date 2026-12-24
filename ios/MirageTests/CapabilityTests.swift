@@ -80,6 +80,8 @@ final class CapabilityTests: XCTestCase {
         let caption = SnapCaption(text: "Hello", y: 0.5)
         for quality in VideoQuality.allCases {
             XCTAssertEqual(VideoMetadata(quality: quality, durationMS: 1_000, hasAudio: true, caption: caption).capability, .build7)
+            let drawing = SnapDrawing([.init(color: [0, 0, 0], width: 0.01, points: [.zero])])
+            XCTAssertEqual(VideoMetadata(quality: quality, durationMS: 1_000, hasAudio: true, drawing: drawing).capability, .build7)
         }
         XCTAssertEqual(Capability.video.rawValue, 1)
         XCTAssertEqual(Capability.build7.rawValue, 2)

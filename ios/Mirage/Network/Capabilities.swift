@@ -8,7 +8,7 @@ enum Capability: Int, Codable, Sendable {
 }
 
 extension VideoMetadata {
-    var capability: Capability { quality == .hd30 || caption != nil ? .build7 : .video }
+    var capability: Capability { quality == .hd30 || !marks.isEmpty ? .build7 : .video }
 }
 
 private struct CapabilityQuery: Encodable { let version: Int; let ids: [String] }

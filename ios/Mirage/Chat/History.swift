@@ -43,11 +43,8 @@ struct GroupMessageContext: Codable, Equatable, Sendable {
             roster.member(sender.id) == sender && roster.member(owner.id) == owner
     }
 
-    func verified(by contact: Contact, proofs: Set<GroupProof>) -> Bool {
-        guard !contact.changed, contact.card == sender.card else { return false }
-        let proof = GroupProof(groupID: groupID, sender: sender, recipient: owner)
-        return contact.trusted(in: groupID) || (proofs.contains(proof) && proofs.contains(proof.reversed))
-    }
+    /// The roster that this context belongs to vouches for the card.
+    func matches(_ contact: Contact) -> Bool { !contact.changed && contact.card == sender.card }
 }
 
 struct ChatItem: Identifiable, Codable, Sendable, Equatable {

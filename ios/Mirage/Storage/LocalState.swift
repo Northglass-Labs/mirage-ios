@@ -33,11 +33,17 @@ struct LocalState: Codable, Sendable {
     /// The user has read once what a copy in the camera roll means.
     var cameraRollExplained: Bool?
     var videoQuality: VideoQuality? // Saved by Build 6. Nothing reads it now.
+    /// Nicknames that this phone gave people. Nobody else sees them.
     var friendNames: [UUID: String]?
+    /// What the person calls themselves. It outlives an account, which gets a new ID.
+    var username: Username?
+    var usernames: [UUID: Username]?
     var friendInvites: [UUID: FriendInvite]?
     var friendScanCursor: UUID?
     var pendingFriendRequests: [UUID: PendingFriendRequest]?
-    var friendRequestName: String?
+    /// What a double tap adds. Nil until the owner has chosen one.
+    var defaultReaction: String?
+    var friendRequestName: String? // Before Build 10, the name in the last request. A start for the username.
     var friendWaits: [UUID: FriendWait]?
     private var friendDeliveries: [UUID: FriendDelivery]?
     var friendOutbox: [UUID: FriendDelivery] {
@@ -169,6 +175,10 @@ struct Contact: Codable, Sendable {
     // These two checks are only for direct pairing.
     var localVerified = false
     var remoteVerified = false
+    /// The owner of this phone compared safety numbers with this card, whether as a friend or in a group.
+    var compared: Bool?
+    /// They never confirmed a friendship that this phone had approved.
+    var unconfirmed: Bool?
     var policy = ChatPolicy.initial
     var outbox: [Outgoing] = []
     /// How many packets went out past one that couldn't be sent. Nil once nothing is left to send.
@@ -198,6 +208,8 @@ extension Contact {
         suspensionGeneration = try values.decodeIfPresent(UUID.self, forKey: .suspensionGeneration) ?? UUID()
         localVerified = try values.decode(Bool.self, forKey: .localVerified)
         remoteVerified = try values.decode(Bool.self, forKey: .remoteVerified)
+        compared = try values.decodeIfPresent(Bool.self, forKey: .compared)
+        unconfirmed = try values.decodeIfPresent(Bool.self, forKey: .unconfirmed)
         linkConsent = try values.decodeIfPresent(UUID.self, forKey: .linkConsent)
         keptGroups = try values.decodeIfPresent(Set<UUID>.self, forKey: .keptGroups)
         policy = try values.decode(ChatPolicy.self, forKey: .policy)
@@ -310,19 +322,17 @@ extension LocalState {
     func viewingGrant(for context: GroupMessageContext) -> UUID? {
         guard let group = groups[context.groupID], let contact = contacts[context.sender.id],
               context.owner.card == account?.card, context.sender.id != context.owner.id else { return nil }
-        let current = group.active && context.matches(group.roster) && context.verified(by: contact, proofs: group.proofs)
-        guard current || group.previous.contains(where: {
-            context.matches($0.roster) && context.verified(by: contact, proofs: $0.proofs)
-        }) else { return nil }
+        let current = group.active && context.matches(group.roster)
+        guard context.matches(contact), current || group.previous.contains(where: { context.matches($0.roster) })
+        else { return nil }
         return contact.suspensionGeneration
     }
 
     // A suspension rotates the sender generation. Commit a renewed grant with
-    // the mutual check, even if nobody opens the thread before a departure.
+    // the check that ends it, even if nobody opens the thread before a departure.
     mutating func renewViewingGrants(after previous: LocalState) {
         guard !groups.isEmpty,
-              groups.contains(where: { $0.value.proofs != previous.groups[$0.key]?.proofs }) ||
-              contacts.contains(where: { $0.value.canSend && previous.contacts[$0.key]?.canSend != true })
+              contacts.contains(where: { !$0.value.changed && previous.contacts[$0.key]?.changed == true })
         else { return }
         for item in history.values {
             guard let oldGrant = item.senderGeneration, let context = item.group,
@@ -343,9 +353,7 @@ extension LocalState {
         if item.outgoing { return context.sender == context.owner }
         guard context.sender.id != me.id, let contact = contacts[context.sender.id],
               contact.card == context.sender.card, !contact.changed else { return false }
-        if group.active, context.matches(group.roster) {
-            return context.verified(by: contact, proofs: group.proofs)
-        }
+        if group.active, context.matches(group.roster) { return true }
         // A removed phone may never see the admission revision in its roster.
         // Only this authenticated copy's persisted grant survives the archive.
         return item.senderGeneration == contact.suspensionGeneration

@@ -241,11 +241,11 @@ final class CameraRollTests: XCTestCase {
     func testPhotoIsTheOneMirageSends() async throws {
         let photo = try photo(), roll = CameraRoll(library: library, files: files)
         let caption = try XCTUnwrap(SnapCaption(text: "Hello", y: 0.5))
-        try await roll.save(photo: photo, caption: nil)
-        try await roll.save(photo: photo, caption: caption)
+        try await roll.save(photo: photo, marks: SnapMarks())
+        try await roll.save(photo: photo, marks: SnapMarks(caption: caption))
         let saved = await library.photos
         XCTAssertEqual(saved.count, 2)
-        for (jpeg, sent) in zip(saved, [photo, try PhotoCodec.adding(caption, to: photo)]) {
+        for (jpeg, sent) in zip(saved, [photo, try PhotoCodec.adding(SnapMarks(caption: caption), to: photo)]) {
             let image = try PhotoCodec.render(sent)
             let source = try XCTUnwrap(CGImageSourceCreateWithData(jpeg as CFData, nil))
             let decoded = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
@@ -269,7 +269,7 @@ final class CameraRollTests: XCTestCase {
         XCTAssertNotNil(marked.range(of: Data("River".utf8)))
         let sealed = try XCTUnwrap(AES.GCM.seal(marked, using: key).combined)
         let received = SealedPhoto(ciphertext: sealed, digest: Data(SHA256.hash(data: sealed)), key: key.withUnsafeBytes { Data($0) })
-        try await CameraRoll(library: library, files: files).save(photo: received, caption: nil)
+        try await CameraRoll(library: library, files: files).save(photo: received, marks: SnapMarks())
         let jpeg = try await unwrap(library.photos.first)
         XCTAssertNil(jpeg.range(of: Data("River".utf8)))
         let source = try XCTUnwrap(CGImageSourceCreateWithData(jpeg as CFData, nil))
@@ -284,8 +284,8 @@ final class CameraRollTests: XCTestCase {
     func testVideoWithoutTextIsNotEncodedAgain() async throws {
         let draft = try await TestClip.record(files), sealed = try seal(draft.url)
         let roll = CameraRoll(library: library, files: files)
-        try await roll.save(draft: draft, muted: false, caption: nil)
-        try await roll.save(video: sealed, caption: nil)
+        try await roll.save(draft: draft, muted: false, marks: SnapMarks())
+        try await roll.save(video: sealed, marks: SnapMarks())
         let saved = await library.videos
         XCTAssertEqual(saved.count, 2)
         for copy in saved {
@@ -306,7 +306,7 @@ final class CameraRollTests: XCTestCase {
     func testMutedReviewIsSavedWithoutSound() async throws {
         let draft = try await TestClip.record(files)
         for caption in [nil, SnapCaption(text: "Hello", y: 0.5)] {
-            try await CameraRoll(library: library, files: files).save(draft: draft, muted: true, caption: caption)
+            try await CameraRoll(library: library, files: files).save(draft: draft, muted: true, marks: SnapMarks(caption: caption))
         }
         let saved = await library.videos
         XCTAssertEqual(saved.count, 2)
@@ -322,7 +322,7 @@ final class CameraRollTests: XCTestCase {
             let name = "\(angle) \(front)"
             let draft = try await TestClip.record(files, angle: angle, front: front)
             let steps = Shared<[Double]>([])
-            try await CameraRoll(library: library, files: files).save(video: try seal(draft.url), caption: caption) { step in
+            try await CameraRoll(library: library, files: files).save(video: try seal(draft.url), marks: SnapMarks(caption: caption)) { step in
                 steps.update { $0.append(step) }
             }
             let copy = try await unwrap(library.videos.last)
@@ -381,7 +381,7 @@ final class CameraRollTests: XCTestCase {
         try await export.export(to: marked, as: .mp4)
         XCTAssertNotNil(try Data(contentsOf: marked).range(of: Data("River".utf8)))
         for caption in [nil, SnapCaption(text: "Hello", y: 0.5)] {
-            try await CameraRoll(library: library, files: files).save(video: try seal(marked), caption: caption)
+            try await CameraRoll(library: library, files: files).save(video: try seal(marked), marks: SnapMarks(caption: caption))
             let copy = try await unwrap(library.videos.last)
             try await check(copy, against: draft.url)
             let bytes = try Data(contentsOf: copy)
@@ -393,7 +393,7 @@ final class CameraRollTests: XCTestCase {
         for quality in [VideoQuality.hd60, .uhd30] {
             let draft = try await TestClip.record(files, quality: quality, audio: false)
             try await CameraRoll(library: library, files: files)
-                .save(draft: draft, muted: false, caption: try XCTUnwrap(SnapCaption(text: "Hello", y: 0.5)))
+                .save(draft: draft, muted: false, marks: SnapMarks(caption: try XCTUnwrap(SnapCaption(text: "Hello", y: 0.5))))
             let copy = try await unwrap(library.videos.last)
             try await check(copy, against: draft.url, sound: false, quality.rawValue)
             let video = try await unwrap(asset(copy).loadTracks(withMediaType: .video).first)
@@ -404,12 +404,40 @@ final class CameraRollTests: XCTestCase {
         }
     }
 
+    func testADrawingIsInTheCopyWhereThePlayerShowsIt() async throws {
+        let red: [UInt8] = [255, 59, 48]
+        let drawing = try XCTUnwrap(SnapDrawing([
+            .init(color: red, width: 0.06, points: [CGPoint(x: 0.1, y: 0.15), CGPoint(x: 0.4, y: 0.15)]),
+            .init(color: red, width: 0.06, points: [CGPoint(x: 0.1, y: 0.8)])
+        ]))
+        for (angle, front) in [(90, false), (0, false), (180, false), (90, true)] as [(CGFloat, Bool)] {
+            let name = "\(angle) \(front)"
+            let draft = try await TestClip.record(files, angle: angle, front: front, audio: false)
+            try await CameraRoll(library: library, files: files).save(draft: draft, muted: false, marks: SnapMarks(drawing: drawing))
+            let copy = try await frame(try unwrap(await library.videos.last)), before = try await frame(draft.url)
+            XCTAssertEqual([copy.width, copy.height], [before.width, before.height], name)
+            // Places count in heights of the picture.
+            let scale = Double(copy.height) / Double(copy.width)
+            for place in [CGPoint(x: 0.25, y: 0.15), CGPoint(x: 0.1, y: 0.8)] {
+                let color = copy.color(place.x * scale, place.y)
+                XCTAssertGreaterThan(color[0], 200, name)
+                XCTAssertLessThan(max(color[1], color[2]), 110, name)
+            }
+            for place in [CGPoint(x: 0.25, y: 0.25), CGPoint(x: 0.4, y: 0.8), CGPoint(x: 0.25, y: 0.5)] {
+                for (new, old) in zip(copy.color(place.x * scale, place.y), before.color(place.x * scale, place.y)) {
+                    XCTAssertEqual(new, old, accuracy: 5, "\(name) \(place)")
+                }
+            }
+            draft.discard()
+        }
+    }
+
     // The band's place alone would not show text that is mirrored or upside down.
     func testTextInTheCopyReadsAsThePlayerDrawsIt() async throws {
         let caption = try XCTUnwrap(SnapCaption(text: "Fly to Jura", y: 0.4))
         for (angle, front) in [(90, false), (0, false), (180, false), (90, true)] as [(CGFloat, Bool)] {
             let draft = try await TestClip.record(files, angle: angle, front: front, audio: false)
-            try await CameraRoll(library: library, files: files).save(draft: draft, muted: false, caption: caption)
+            try await CameraRoll(library: library, files: files).save(draft: draft, muted: false, marks: SnapMarks(caption: caption))
             let copy = try await frame(try unwrap(await library.videos.last))
             var expected = try await frame(draft.url)
             let layout = CaptionLayout(caption, picture: expected.size), height = CGFloat(expected.height)
@@ -456,7 +484,7 @@ final class CameraRollTests: XCTestCase {
         }
         let original = try await start(draft.url)
         for caption in [nil, SnapCaption(text: "Hello", y: 0.5)] {
-            try await CameraRoll(library: library, files: files).save(draft: draft, muted: false, caption: caption)
+            try await CameraRoll(library: library, files: files).save(draft: draft, muted: false, marks: SnapMarks(caption: caption))
             let copy = try await start(try unwrap(await library.videos.last))
             for (new, old) in zip(copy, original) { XCTAssertEqual(new, old, accuracy: 0.002) }
         }
@@ -491,7 +519,7 @@ final class CameraRollTests: XCTestCase {
                 }
                 let roll = CameraRoll(library: library, files: files, record: told.record)
                 do {
-                    if isVideo { try await roll.save(video: video, caption: nil) } else { try await roll.save(photo: photo, caption: nil) }
+                    if isVideo { try await roll.save(video: video, marks: SnapMarks()) } else { try await roll.save(photo: photo, marks: SnapMarks()) }
                     XCTAssertFalse(fails)
                 } catch { XCTAssertTrue(fails, "\(error)") }
                 XCTAssertEqual(told.outcome.value, [!fails])
@@ -505,7 +533,7 @@ final class CameraRollTests: XCTestCase {
         await library.whileAdding(nil)
         let refused = CameraRoll(library: library, files: files, record: SaveRecord { throw SaveNotice.Failure.unavailable }
             finish: { _, _ in XCTFail("Nothing was prepared") })
-        do { try await refused.save(video: video, caption: nil); XCTFail("Refused") } catch SaveNotice.Failure.unavailable {}
+        do { try await refused.save(video: video, marks: SnapMarks()); XCTFail("Refused") } catch SaveNotice.Failure.unavailable {}
         let attempts = await library.attempts
         XCTAssertEqual(attempts, 4)
         XCTAssertEqual(try scratch(), [draft.url.lastPathComponent])
@@ -519,7 +547,7 @@ final class CameraRollTests: XCTestCase {
                 let roll = CameraRoll(library: library, files: files, allowed: { allowed.value }, record: told.record)
                 let task = Task {
                     while job.value == nil { await Task.yield() }
-                    try await roll.save(video: video, caption: caption) { step in
+                    try await roll.save(video: video, marks: SnapMarks(caption: caption)) { step in
                         guard step > 0.5 else { return }
                         if cancels { job.value?.cancel() } else { allowed.value = false }
                     }
@@ -543,7 +571,7 @@ final class CameraRollTests: XCTestCase {
         await library.whileAdding { job.value?.cancel() }
         let task = Task {
             while job.value == nil { await Task.yield() }
-            try await roll.save(video: video, caption: nil)
+            try await roll.save(video: video, marks: SnapMarks())
         }
         job.value = task
         try await task.value
@@ -562,11 +590,11 @@ final class CameraRollTests: XCTestCase {
         for kind in 0..<3 {
             do {
                 switch kind {
-                case 0: try await low.save(video: video, caption: nil)
-                case 1: try await low.save(draft: draft, muted: false, caption: nil)
+                case 0: try await low.save(video: video, marks: SnapMarks())
+                case 1: try await low.save(draft: draft, muted: false, marks: SnapMarks())
                 default:
                     try await CameraRoll(library: library, files: VideoFiles(root: root) { _ in 1_000 }, record: told.record)
-                        .save(photo: photo, caption: nil)
+                        .save(photo: photo, marks: SnapMarks())
                 }
                 XCTFail("Full")
             } catch CocoaError.fileWriteOutOfSpace {}
@@ -587,7 +615,7 @@ final class CameraRollTests: XCTestCase {
         let roll = CameraRoll(library: library, files: VideoFiles(root: root) { _ in 50_000_000 })
         for caption in [nil, SnapCaption(text: "Hello", y: 0.5)] {
             do {
-                try await roll.save(video: video, metadata: metadata, caption: caption)
+                try await roll.save(video: video, metadata: metadata, marks: SnapMarks(caption: caption))
                 XCTFail("There are no parts")
             } catch { XCTAssertEqual(CameraRoll.isOutOfSpace(error), caption != nil, "\(error)") }
         }
@@ -612,7 +640,7 @@ final class CameraRollTests: XCTestCase {
         draft.discard()
         let seen = Shared<[String: Bool]>([:]), folder = files.scratch
         for caption in [nil, SnapCaption(text: "Hello", y: 0.5)] {
-            try await CameraRoll(library: library, files: files).save(video: video, caption: caption) { _ in
+            try await CameraRoll(library: library, files: files).save(video: video, marks: SnapMarks(caption: caption)) { _ in
                 for name in (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? [] where name.hasSuffix(".mp4") {
                     let values = try? folder.appending(path: name).resourceValues(forKeys: [.isExcludedFromBackupKey])
                     seen.update { $0[name] = values?.isExcludedFromBackup == true }

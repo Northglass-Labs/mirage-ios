@@ -359,7 +359,7 @@ final class SavesTests: XCTestCase {
             }
             let caption = session.captionDraft.caption
             let new = Task {
-                if copying { await session.saveReview(caption: caption) } else { await session.saveItem(id) }
+                if copying { await session.saveReview() } else { await session.saveItem(id) }
             }
             try await wait("the newer save") { copying ? (session.saves.progress ?? 0) > 0.2 : second.value != nil }
             first.value?.resume()
@@ -446,15 +446,15 @@ final class SavesTests: XCTestCase {
         session.captionDraft.type("Hello")
         session.captionDraft.start()
         XCTAssertFalse(session.canSaveReview, "Text is being typed")
-        await session.saveReview(caption: session.captionDraft.caption)
+        await session.saveReview()
         await expect(asked: 0, added: 0)
         session.captionDraft.finish()
         let caption = try XCTUnwrap(session.captionDraft.caption)
-        await session.saveReview(caption: caption)
+        await session.saveReview()
         XCTAssertNotNil(session.saves.saved)
         await expect(asked: 1, added: 1)
         let saved = try await unwrap(library.photos.first)
-        XCTAssertEqual(saved, try PhotoCodec.copy(PhotoCodec.adding(caption, to: photo)))
+        XCTAssertEqual(saved, try PhotoCodec.copy(PhotoCodec.adding(SnapMarks(caption: caption), to: photo)))
         XCTAssertEqual(session.draft?.photo, photo)
         XCTAssertEqual(session.captionDraft.caption, caption)
         XCTAssertTrue(session.canSaveReview)
@@ -471,7 +471,7 @@ final class SavesTests: XCTestCase {
         let session = try await session(b)
         let clip = try await reviewVideo(session)
         session.videoReview?.toggleMute()
-        await session.saveReview(caption: session.captionDraft.caption)
+        await session.saveReview()
         XCTAssertNil(session.alert)
         XCTAssertNil(session.saves.progress)
         await expect(asked: 1, added: 1)
@@ -504,7 +504,7 @@ final class SavesTests: XCTestCase {
             session.alert = nil
             let clip = try await reviewVideo(session)
             let caption = try XCTUnwrap(session.captionDraft.caption)
-            let save = Task { await session.saveReview(caption: caption) }
+            let save = Task { await session.saveReview() }
             try await wait(name) { (session.saves.progress ?? 0) > 0.2 }
             XCTAssertTrue(session.saves.covers)
             end()
@@ -715,7 +715,7 @@ final class SavesTests: XCTestCase {
         await library.deny()
         let photo = try photo()
         session.draft = Draft(photo: photo, image: try PhotoCodec.render(photo))
-        await session.saveReview(caption: nil)
+        await session.saveReview()
         XCTAssertEqual(session.saves.question, .settingsInReview(.photo))
         XCTAssertEqual(session.saves.question?.title, "Mirage can’t save to your camera roll")
         XCTAssertEqual(session.saves.question?.message.hasSuffix(
@@ -724,7 +724,7 @@ final class SavesTests: XCTestCase {
         session.saves.question = nil
         session.discardReview()
         _ = try await reviewVideo(session)
-        await session.saveReview(caption: nil)
+        await session.saveReview()
         XCTAssertEqual(session.saves.question?.message.hasSuffix(
             "Opening Settings discards this video. To keep it, send it as Save in chat first."), true)
         await expect(asked: 2, added: 0)
@@ -738,7 +738,7 @@ final class SavesTests: XCTestCase {
         await library.whileAsking {
             await session.sendPhoto(to: b.id, seconds: nil, retention: .once, expectedPolicy: nil)
         }
-        await session.saveReview(caption: nil)
+        await session.saveReview()
         XCTAssertNotNil(session.draft)
         await expect(asked: 1, added: 1)
         session.discardReview()
@@ -746,7 +746,7 @@ final class SavesTests: XCTestCase {
         await library.whileAsking {
             await session.sendVideo(playback: .once, retention: .once, to: .direct(b.id), audience: nil, policy: nil)
         }
-        await session.saveReview(caption: session.captionDraft.caption)
+        await session.saveReview()
         XCTAssertTrue(session.videoReview?.draft === clip)
         XCTAssertNil(session.alert)
         await expect(asked: 2, added: 2)
@@ -762,7 +762,7 @@ final class SavesTests: XCTestCase {
             await session.refresh()
             _ = try await reviewVideo(session)
             session.alert = nil
-            let save = Task { await session.saveReview(caption: session.captionDraft.caption) }
+            let save = Task { await session.saveReview() }
             try await wait("a start") { (session.saves.progress ?? 0) > 0.2 }
             session.path = []
             session.alert = reason
@@ -798,7 +798,7 @@ final class SavesTests: XCTestCase {
                 session.setActive(true)
             }
         }
-        await session.saveReview(caption: nil)
+        await session.saveReview()
         XCTAssertNil(session.alert)
         await expect(asked: 1, added: 1)
         XCTAssertNotNil(session.draft)
@@ -821,13 +821,13 @@ final class SavesTests: XCTestCase {
                 app.isIdleTimerDisabled = true // A recording began.
             }
         }
-        await session.saveReview(caption: nil)
+        await session.saveReview()
         XCTAssertTrue(app.isIdleTimerDisabled)
         app.isIdleTimerDisabled = false
         session.discardReview()
         _ = try await reviewVideo(session)
         await library.whileAdding { await MainActor.run { XCTAssertTrue(app.isIdleTimerDisabled) } }
-        await session.saveReview(caption: nil)
+        await session.saveReview()
         XCTAssertFalse(app.isIdleTimerDisabled)
         await expect(asked: 2, added: 2)
     }
@@ -841,7 +841,7 @@ final class SavesTests: XCTestCase {
             if inReview { _ = try await reviewVideo(session) }
             let caption = session.captionDraft.caption
             let save = Task {
-                if inReview { await session.saveReview(caption: caption) } else { await session.saveItem(id) }
+                if inReview { await session.saveReview() } else { await session.saveItem(id) }
             }
             try await wait("a start") { (session.saves.progress ?? 0) > 0.2 }
             session.setActive(false)
@@ -863,7 +863,7 @@ final class SavesTests: XCTestCase {
         let session = try await session(b)
         _ = try await reviewVideo(session)
         await library.fail(PHPhotosError(.notEnoughSpace))
-        await session.saveReview(caption: nil)
+        await session.saveReview()
         XCTAssertEqual(session.alert, "There isn’t enough free space on this iPhone to save this.")
     }
 
@@ -872,17 +872,17 @@ final class SavesTests: XCTestCase {
         let session = try await session(b, explained: false)
         _ = try await reviewVideo(session)
         let caption = try XCTUnwrap(session.captionDraft.caption)
-        await session.saveReview(caption: caption)
+        await session.saveReview()
         session.saves.cancel()
         XCTAssertNil(session.saves.question)
-        await session.saveReview(caption: caption)
+        await session.saveReview()
         await library.whileAsking {
             // The answer to this one has been given.
             await session.saves.cancel()
             let covered = await session.saves.covers
             XCTAssertTrue(covered)
         }
-        let save = Task { await session.confirmFirstSave(.review(caption)) }
+        let save = Task { await session.confirmFirstSave(.review(SnapMarks(caption: caption))) }
         try await wait("a start") { (session.saves.progress ?? 0) > 0.2 }
         session.saves.cancel()
         await save.value
@@ -892,7 +892,7 @@ final class SavesTests: XCTestCase {
         await library.whileAdding {
             await session.saves.cancel()
         }
-        await session.saveReview(caption: caption)
+        await session.saveReview()
         XCTAssertNotNil(session.saves.saved)
         await expect(asked: 2, added: 1)
     }

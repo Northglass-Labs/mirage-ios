@@ -102,6 +102,13 @@ extension LocalState {
             throw Relay.Failure.invalidResponse
         }
         groups[id] = group
+        if fresh {
+            for (person, name) in introduction.names ?? [:] where audience.member(person) != nil {
+                adopt(hearsay: name, for: person)
+            }
+            let known = Set(old?.roster.members.map(\.id) ?? [])
+            tellUsername(to: audience.members.map(\.id).filter { !known.contains($0) && contacts[$0]?.isFriend != true })
+        }
         return true
     }
 
@@ -141,16 +148,13 @@ extension LocalState {
             return
         }
         let proof = GroupProof(groupID: head.groupID, sender: sender, recipient: recipient)
-        let verified = ([group.proofs] + group.previous.map(\.proofs)).contains {
-            $0.contains(proof) && $0.contains(proof.reversed)
-        }
         // The validated head supplies the stamp for membership changes even
-        // when a proof is pending or the setting used a discarded session.
+        // when a member's key changed or the setting used a discarded session.
         // Keep content paused and discard any speculative Signal changes.
         if PolicyStamp(previousPolicy) > PolicyStamp(base) { group.roster.policy = previousPolicy }
         group.pendingPolicy = head.policy
         guard let contact = contacts[peer], contact.card == sender.card, !contact.changed,
-              contact.trusted(in: head.groupID) || verified, let trusted = try? checkIdentity(packet, from: peer) else { return }
+              let trusted = try? checkIdentity(packet, from: peer) else { return }
         guard trusted else { throw GroupIdentityWarning(peer: peer) }
         let engine = SignalEngine(id: me.id, records: records, pins: [peer: sender.card.identityKey])
         guard let bytes = try? engine.open(packet, from: peer),

@@ -10,8 +10,10 @@ struct ChatEvent: Codable, Sendable {
         // Every notice since the last answer. Missing only in one stored before they were sent together.
         case savedConfirmed(notices: [UUID]?)
         // Never stored in an event. Builds 7 and 8 take it from the relay and ignore it.
-        // In a group, a change of its icon goes along.
-        case marks([ItemMark], icon: GroupEmoji? = nil)
+        // In a group, a change of its icon goes along. So does the sender's username, always.
+        case marks([ItemMark], icon: GroupEmoji? = nil, name: Username? = nil)
+        // Only in a group. Builds before 10 drop it.
+        case friendOffer(FriendOffer)
     }
 
     private static let prefix = Data("mirage-chat-event-v1\0".utf8)
@@ -144,6 +146,8 @@ extension LocalState {
             return reaches(pending) && pending.delivered != true && (pending.renewUntil ?? 0) > now
                 && build7Peers?.contains(pending.peer) == true && pending.save.map({ $0.until <= now }) != false
         case .marks: return false
+        case .friendOffer(let offer):
+            return pendingFriendRequests?[offer.id] != nil && reaches(pending) && pending.expiresAt > now
         case .savedConfirmed:
             // A packet that may have been sent already is only sent again. It isn't another answer.
             return reaches(pending) && pending.expiresAt > now && build7Peers?.contains(pending.peer) == true
@@ -164,14 +168,23 @@ extension LocalState {
             case .savedConfirmed(let notices):
                 if notices == nil || !reaches(pending) || pending.expiresAt <= now { pendingEvents?[key] = nil }
             case .marks: pendingEvents?[key] = nil
+            case .friendOffer(let offer):
+                guard pendingFriendRequests?[offer.id] == nil || !reaches(pending) || pending.expiresAt <= now else { continue }
+                withdraw(offer, key: key)
             }
         }
         heldEvents = heldEvents?.filter { isCurrent($0.value, now: now) }
     }
 
+    /// It never left this phone, so the owner can ask again.
+    mutating func withdraw(_ offer: FriendOffer, key: String) {
+        pendingEvents?[key] = nil
+        pendingFriendRequests?[offer.id] = nil
+    }
+
     mutating func prepareEvent(_ key: String, account: Account, ready: Set<UUID>, now: Int64) throws -> Envelope? {
         guard isCurrentAccount(account), var pending = pendingEvents?[key], isDue(pending, now: now),
-              let contact = contacts[pending.peer], !awaitsFriendConfirmation(pending.peer) else { return nil }
+              let contact = contacts[pending.peer], reaches(pending.peer) else { return nil }
         var groupID: UUID?
         if case .group(let group) = pending.thread {
             groupID = group
@@ -186,7 +199,7 @@ extension LocalState {
             packet = frozen
         } else {
             switch pending.kind {
-            case .reaction, .marks: break
+            case .reaction, .marks, .friendOffer: break
             case .saved, .savedConfirmed:
                 // It may have waited for most of its day.
                 pending.renew(now: now)
@@ -205,7 +218,9 @@ extension LocalState {
                 receipts[.saveAnswer(to: peer)] = now + SaveNotice.answerInterval
             }
         }
-        return packet.delivery(to: peer, id: pending.deliveryID, expiresAt: pending.expiresAt)
+        var envelope = packet.delivery(to: peer, id: pending.deliveryID, expiresAt: pending.expiresAt)
+        if case .friendOffer = pending.kind { envelope.alert = true }
+        return envelope
     }
 
     /// The relay took this delivery or never will. Either way a save notice waits out its day.
@@ -231,7 +246,7 @@ extension LocalState {
         } catch {
             // A save notice comes again in a new delivery. The others have only this one.
             switch event.kind {
-            case .reaction, .marks: throw error
+            case .reaction, .marks, .friendOffer: throw error
             case .saved, .savedConfirmed: return true
             }
         }
@@ -242,12 +257,16 @@ extension LocalState {
             // An emoji this phone doesn't know never becomes valid, so trying again can't help.
             guard reaction.emoji.map(Emoji.isValid) != false else { return true }
             key = PendingEvent.reactionKey(reference, in: event.thread, for: peer)
+        case .friendOffer:
+            guard event.groupID != nil else { return true }
+            key = "offer/\(peer.relayID)"
         case let .saved(notice, _, _):
             key = "saved/\(peer.relayID)/\(notice.relayID)"
         case let .savedConfirmed(notices):
             for notice in notices ?? [] { confirmNotice(notice, by: peer, in: event.thread) }
             return true
-        case .marks(let marks, let icon):
+        case .marks(let marks, let icon, let name):
+            adopt(name, from: peer, now: now)
             if case .group(let id) = event.thread { adopt(icon, for: id, from: peer, now: now) }
             acceptMarks(marks, from: peer, in: event.thread, until: expiry, now: now, ready: ready)
             return true
@@ -295,6 +314,12 @@ extension LocalState {
         case .reaction(let item, let choice): (reference, reaction) = (item, choice)
         case .saved(let notice, let item, let kind):
             return acceptSave(of: item, kind, notice: notice, event: event, now: now) || arriving?.contains(peer) == false
+        case .friendOffer(let offer):
+            guard let group = event.groupID else { return true }
+            // The change that brought them into the group may still be on its way.
+            guard canMessage(peer, in: .group(group)) else { return arriving?.contains(peer) == false }
+            review(offer, from: peer, in: group, now: now)
+            return true
         case .savedConfirmed, .marks: return true
         }
         guard let item = item(reference, in: event.thread) else {
@@ -324,10 +349,12 @@ extension Exchange {
                 guard let envelope = try await vault.transaction({ state in
                     try state.prepareEvent(key, account: account, ready: ready, now: clock.milliseconds)
                 }) else { continue }
+                var rejected = false
                 do {
                     _ = try await client.post(.send, envelope, as: Empty.self)
                 } catch Relay.Failure.status(let code) where [400, 409, 413].contains(code) {
                     // A terminal rejection cannot be retried with a new Signal message.
+                    rejected = true
                 } catch Relay.Failure.status(429) {
                     // This person's copy waits, even if a newer choice took its place during the request.
                     try await vault.transaction { state in
@@ -336,11 +363,15 @@ extension Exchange {
                     }
                     throw Relay.Failure.status(429)
                 }
-                try await vault.transaction { state in
+                try await vault.transaction { [rejected] state in
                     // A newer choice may have taken this place during the request.
                     guard state.isCurrentAccount(account),
                           state.pendingEvents?[key]?.deliveryID.relayID == envelope.deliveryID else { return }
-                    state.finishDelivery(of: key)
+                    if rejected, case .friendOffer(let offer) = state.pendingEvents?[key]?.kind {
+                        state.withdraw(offer, key: key)
+                    } else {
+                        state.finishDelivery(of: key)
+                    }
                 }
             } catch { failure = failure ?? error }
         }

@@ -12,5 +12,10 @@
     <string>Mirage records sound for the videos you choose to send.</string>
     <key>NSPhotoLibraryAddUsageDescription</key>
     <string>Mirage saves the photos and videos you choose to your camera roll.</string>
+    <key>UILaunchScreen</key>
+    <dict>
+        <key>UIColorName</key>
+        <string>Launch</string>
+    </dict>
 </dict>
 </plist>

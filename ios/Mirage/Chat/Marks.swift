@@ -23,6 +23,7 @@ struct PendingMarks: Codable, Sendable {
         let expiresAt: Int64
         let marks: [ItemMark]
         var icon: GroupEmoji?
+        var tellsName: Bool?
         let packet: ControlPacket
     }
 
@@ -35,10 +36,12 @@ struct PendingMarks: Codable, Sendable {
     let thread: ConversationID
     var waiting: [ItemMark] = []
     var icon: GroupEmoji?
+    /// This person hasn't heard the current username. It goes along with every packet, but this makes one go.
+    var tellsName: Bool?
     var sending: Delivery?
     var retry: VideoRetry?
 
-    var isEmpty: Bool { waiting.isEmpty && icon == nil && sending == nil }
+    var isEmpty: Bool { waiting.isEmpty && icon == nil && tellsName != true && sending == nil }
 
     static func key(_ peer: UUID, in thread: ConversationID) -> String {
         switch thread {
@@ -57,6 +60,7 @@ struct PendingMarks: Codable, Sendable {
     mutating func unseal() {
         waiting = (sending?.marks ?? []) + waiting
         icon = icon ?? sending?.icon
+        tellsName = tellsName ?? sending?.tellsName
         sending = nil
     }
 }
@@ -172,7 +176,7 @@ extension LocalState {
               pending.retry.map({ $0.after <= now }) != false,
               let contact = contacts[pending.peer], contact.suspensionGeneration == pending.generation,
               build7Peers?.contains(pending.peer) == true, canMessage(pending.peer, in: pending.thread),
-              !awaitsFriendConfirmation(pending.peer) else { return nil }
+              reaches(pending.peer) else { return nil }
         var groupID: UUID?
         if case .group(let group) = pending.thread {
             groupID = group
@@ -186,16 +190,19 @@ extension LocalState {
         pending.unseal()
         let marks = Array(pending.waiting.prefix(PendingMarks.limit))
         let icon = pending.icon
-        guard !marks.isEmpty || icon != nil else { return nil }
+        let tellsName = pending.tellsName
+        guard !marks.isEmpty || icon != nil || tellsName == true else { return nil }
         let event = ChatEvent(deliveryID: UUID(), issuedAt: now, expiresAt: now + Snap.lifetimeMilliseconds,
-                              sender: account.card.id, recipient: pending.peer, groupID: groupID, kind: .marks(marks, icon: icon))
+                              sender: account.card.id, recipient: pending.peer, groupID: groupID,
+                              kind: .marks(marks, icon: icon, name: username))
         let engine = SignalEngine(id: account.card.id, records: records, pins: [pending.peer: contact.card.identityKey])
         let packet = try ControlPacket(engine.seal(event.encode(), to: pending.peer))
         records = try engine.records()
         pending.waiting.removeFirst(marks.count)
         pending.icon = nil
+        pending.tellsName = nil
         pending.sending = .init(id: event.deliveryID, expiresAt: event.expiresAt, marks: marks, icon: icon,
-                                packet: packet)
+                                tellsName: tellsName, packet: packet)
         pendingMarks?[key] = pending
         return packet.delivery(to: pending.peer, id: event.deliveryID, expiresAt: event.expiresAt)
     }

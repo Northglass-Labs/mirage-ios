@@ -49,6 +49,12 @@ struct LensZoom: Equatable, Sendable {
         self.factors = factors.count > 1 ? factors : []
     }
 
+    /// How far a pinch goes. Beyond three times the longest lens a photo is only a blur.
+    func range(minimum: CGFloat, maximum: CGFloat) -> ClosedRange<CGFloat> {
+        let low = minimum * multiplier, high = maximum * multiplier
+        return low...max(low, min(high, max(6, 3 * (factors.last ?? 1))))
+    }
+
     static func text(_ factor: CGFloat) -> String {
         Double(factor).formatted(.number.precision(.fractionLength(0...1))) + "×"
     }
@@ -88,6 +94,11 @@ final class Camera {
     private(set) var lenses: [CGFloat] = []
     /// The chosen one. A slide zooms in from here. It stays until the camera is flipped.
     private(set) var lens: CGFloat = 1
+    /// Set while a pinch has moved away from the lens, before a photo or recording.
+    private(set) var pinched: CGFloat?
+    /// Where a slide zooms in from, and what a recording goes back to.
+    var base: CGFloat { pinched ?? lens }
+    @ObservationIgnored private var pinchRange: ClosedRange<CGFloat> = 1...1
     @ObservationIgnored private var maximumZoom: CGFloat = 1
     fileprivate let surface = CameraSurface.Surface()
     @ObservationIgnored private var vault: Vault?
@@ -158,6 +169,7 @@ final class Camera {
             do { try simulateLens(); state = .ready }
             catch { state = .unavailable }
             flashAvailable = state == .ready && !front
+            pinchRange = front ? 1...6 : 0.5...12
             offer(state == .ready && !front ? [0.5, 1, 2, 4] : [])
             return
         }
@@ -170,12 +182,14 @@ final class Camera {
         }
         guard request == generation else { return }
         flashAvailable = setup.flash
+        pinchRange = setup.range
         offer(setup.lenses)
         state = setup.ready ? .ready : .unavailable
     }
 
     private func offer(_ factors: [CGFloat]) {
         lenses = factors
+        pinched = nil
         if !factors.contains(lens) { lens = 1 }
         if videoID == nil { zoom = lens }
     }
@@ -183,11 +197,31 @@ final class Camera {
     func choose(lens factor: CGFloat) {
         guard state == .ready, lenses.contains(factor), finishing == nil else { return }
         lens = factor
+        pinched = nil
+        show(factor)
+    }
+
+    private func show(_ factor: CGFloat) {
         zoom = factor
         #if DEBUG
         if synthetic != nil { return }
         #endif
         device.choose(lens: factor)
+    }
+
+    func pinch(to factor: CGFloat) {
+        guard state == .ready, videoID == nil, finishing == nil, factor.isFinite else { return }
+        let factor = min(max(factor, pinchRange.lowerBound), pinchRange.upperBound)
+        guard factor != zoom else { return }
+        pinched = factor == lens ? nil : factor
+        show(factor)
+    }
+
+    /// Back to the lens from before the pinch.
+    func endPinch() {
+        guard state == .ready, pinched != nil, finishing == nil else { return }
+        pinched = nil
+        show(lens)
     }
 
     func toggleFlash() {
@@ -197,7 +231,7 @@ final class Camera {
 
     func zoomVideo(travel: CGFloat) {
         guard let id = videoID, finishing == nil else { return }
-        let factor = lens * RecordingZoom.factor(travel: travel, maximum: maximumZoom / lens)
+        let factor = base * RecordingZoom.factor(travel: travel, maximum: maximumZoom / base)
         guard factor != zoom else { return }
         zoom = factor
         #if DEBUG
@@ -437,7 +471,7 @@ final class Camera {
         filmed = false
         finishing = nil
         maximumZoom = 1
-        zoom = lens
+        zoom = base
         for observer in interruptions { NotificationCenter.default.removeObserver(observer) }
         interruptions.removeAll()
     }
@@ -553,14 +587,15 @@ private final class CaptureDevice: NSObject, AVCapturePhotoCaptureDelegate, @unc
     }
 
     func start(front: Bool, zoom: CGFloat,
-               unavailable: @escaping @MainActor @Sendable () -> Void) async -> (ready: Bool, flash: Bool, lenses: [CGFloat]) {
+               unavailable: @escaping @MainActor @Sendable () -> Void) async
+        -> (ready: Bool, flash: Bool, lenses: [CGFloat], range: ClosedRange<CGFloat>) {
         await withCheckedContinuation { continuation in
             queue.async { [self] in
                 self.unavailable = nil
                 discardRecording()
                 if session.isRunning { session.stopRunning() }
                 guard let device = Self.camera(front: front), let input = try? AVCaptureDeviceInput(device: device) else {
-                    return continuation.resume(returning: (false, false, []))
+                    return continuation.resume(returning: (false, false, [], 1...1))
                 }
                 session.beginConfiguration()
                 session.sessionPreset = .photo
@@ -569,7 +604,7 @@ private final class CaptureDevice: NSObject, AVCapturePhotoCaptureDelegate, @unc
                 if session.outputs.isEmpty, session.canAddOutput(output) { session.addOutput(output) }
                 session.commitConfiguration()
                 guard !session.inputs.isEmpty, output.connection(with: .video) != nil else {
-                    return continuation.resume(returning: (false, false, []))
+                    return continuation.resume(returning: (false, false, [], 1...1))
                 }
                 lensZoom = front ? .single : LensZoom(
                     multiplier: device.displayVideoZoomFactorMultiplier,
@@ -584,7 +619,9 @@ private final class CaptureDevice: NSObject, AVCapturePhotoCaptureDelegate, @unc
                 let ready = checkPhotoSession()
                 let flash = ready && device.isFlashAvailable && output.supportedFlashModes.contains(.on)
                     && device.isTorchAvailable && device.isTorchModeSupported(.on)
-                continuation.resume(returning: (ready, flash, lensZoom.factors))
+                continuation.resume(returning: (ready, flash, lensZoom.factors, lensZoom.range(
+                    minimum: device.minAvailableVideoZoomFactor,
+                    maximum: min(device.activeFormat.videoMaxZoomFactor, device.maxAvailableVideoZoomFactor))))
             }
         }
     }

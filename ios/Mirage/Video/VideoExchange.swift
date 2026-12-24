@@ -6,6 +6,8 @@ struct VideoMetadata: Sendable {
     let durationMS: Int
     let hasAudio: Bool
     var caption: SnapCaption?
+    var drawing: SnapDrawing?
+    var marks: SnapMarks { SnapMarks(drawing: drawing, caption: caption) }
 }
 
 private struct VideoAudience: Equatable, Sendable {
@@ -142,7 +144,7 @@ extension LocalState {
                                              context: context, messageID: message, deliveryID: UUID(), issuedAt: now,
                                              expiresAt: expiry, quality: draft.quality, hasAudio: draft.hasAudio,
                                              durationMS: draft.durationMS, retention: retention, playback: playback,
-                                             policy: policy, openToken: token, caption: draft.caption)
+                                             policy: policy, openToken: token, caption: draft.caption, drawing: draft.drawing)
             try descriptor.validate(sender: me, recipient: peer, context: context, now: now)
             // Find out now if it can't be sealed. The real packet is sealed after the upload,
             // so this one is dropped and the session stays as it was.

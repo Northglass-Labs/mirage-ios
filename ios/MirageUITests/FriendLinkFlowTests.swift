@@ -56,9 +56,9 @@ final class FriendLinkFlowTests: XCTestCase {
         name.typeText("Fern")
         XCUIDevice.shared.press(.home)
         app.activate()
-        XCTAssertTrue(app.buttons["Review new link"].waitForExistence(timeout: 4))
+        XCTAssertTrue(app.buttons["Review New Link"].waitForExistence(timeout: 4))
         XCTAssertFalse(app.buttons["Add"].exists)
-        app.buttons["Review new link"].tap()
+        app.buttons["Review New Link"].tap()
         XCTAssertTrue(app.staticTexts["Account · EF3400"].waitForExistence(timeout: 4))
         XCTAssertEqual(name.value as? String, "Fern")
         app.buttons["Add"].tap()
@@ -79,7 +79,7 @@ final class FriendLinkFlowTests: XCTestCase {
         XCTAssertTrue(app.staticTexts["Link unavailable"].waitForExistence(timeout: 4))
         XCTAssertFalse(app.buttons["Add"].exists)
         app.buttons["Back to Chats"].tap()
-        XCTAssertTrue(app.buttons["Add a friend"].waitForExistence(timeout: 4))
+        XCTAssertTrue(app.buttons["Add Friend"].waitForExistence(timeout: 4))
         XCTAssertFalse(app.staticTexts["Waiting for approval"].exists)
     }
 
@@ -90,10 +90,10 @@ final class FriendLinkFlowTests: XCTestCase {
         name.tap()
         name.typeText("Fern")
         app.buttons["Add"].tap()
-        XCTAssertTrue(app.buttons["Try again"].waitForExistence(timeout: 4))
+        XCTAssertTrue(app.buttons["Try Again"].waitForExistence(timeout: 4))
         XCTAssertEqual(name.value as? String, "Fern")
         XCTAssertFalse(app.staticTexts["Link unavailable"].exists)
-        app.buttons["Try again"].tap()
+        app.buttons["Try Again"].tap()
         XCTAssertTrue(app.staticTexts["Waiting for approval"].waitForExistence(timeout: 5))
     }
 
@@ -102,7 +102,7 @@ final class FriendLinkFlowTests: XCTestCase {
         XCTAssertTrue(app.staticTexts["Connected"].waitForExistence(timeout: 6))
         XCTAssertFalse(app.staticTexts["Verified"].exists)
         XCTAssertFalse(app.staticTexts["Waiting for approval"].exists)
-        app.buttons["Request again"].tap()
+        app.buttons["Request Again"].tap()
         let name = app.textFields["Your first name"]
         XCTAssertTrue(name.waitForExistence(timeout: 4))
         name.tap()
@@ -162,7 +162,7 @@ final class FriendLinkFlowTests: XCTestCase {
             XCTAssertTrue(unavailable, fixture)
             XCTAssertFalse(app.buttons["Add"].exists)
             app.buttons["Back to Chats"].tap()
-            XCTAssertTrue(app.buttons["Add a friend"].waitForExistence(timeout: 5))
+            XCTAssertTrue(app.buttons["Add Friend"].waitForExistence(timeout: 5))
             XCTAssertFalse(app.buttons["Send photo to River"].exists)
             if fixture == "friendChanged" {
                 XCTAssertEqual(app.buttons["River"].value as? String, "Identity changed")
@@ -175,7 +175,7 @@ final class FriendLinkFlowTests: XCTestCase {
         let app = launch("friendUnenrolled")
         XCTAssertTrue(app.alerts["Mirage"].waitForExistence(timeout: 6))
         app.alerts.buttons["OK"].tap()
-        XCTAssertTrue(app.buttons["Get started"].waitForExistence(timeout: 6))
+        XCTAssertTrue(app.buttons["Get Started"].waitForExistence(timeout: 6))
         XCTAssertFalse(app.buttons["Chats"].exists)
         XCTAssertFalse(app.buttons["Add"].exists)
     }
@@ -184,7 +184,7 @@ final class FriendLinkFlowTests: XCTestCase {
         let app = launch("friendWhileAdding")
         XCTAssertTrue(app.buttons["Chats"].waitForExistence(timeout: 6))
         app.buttons["Chats"].tap()
-        app.buttons["Add a friend"].tap()
+        app.buttons["Add Friend"].tap()
         let label = app.textFields["Label for you (optional)"]
         label.tap()
         label.typeText("Book club")
@@ -227,10 +227,10 @@ final class FriendLinkFlowTests: XCTestCase {
         let app = launch("friendInvites", large: true)
         XCTAssertTrue(app.buttons["Chats"].waitForExistence(timeout: 6))
         app.buttons["Chats"].tap()
-        app.buttons["Add a friend"].tap()
+        app.buttons["Add Friend"].tap()
         XCTAssertTrue(app.buttons["Share a link"].waitForExistence(timeout: 4))
         XCTAssertTrue(app.buttons["Paste link"].exists)
-        XCTAssertTrue(app.buttons["Add in person"].exists)
+        XCTAssertTrue(app.buttons["Add in Person"].exists)
         snapshot("FriendLinksLarge")
         app.swipeUp()
         let cancel = app.buttons["Cancel link"]
@@ -239,7 +239,7 @@ final class FriendLinkFlowTests: XCTestCase {
         XCTAssertTrue(cancel.waitForNonExistence(timeout: 4))
         app.swipeDown()
         app.buttons["Paste link"].tap()
-        let link = app.textFields["Friend link"]
+        let link = app.textFields["Friend Link"]
         link.tap()
         link.typeText("https://wrong.invalid/add#bad")
         app.buttons["Review link"].tap()
@@ -251,11 +251,11 @@ final class FriendLinkFlowTests: XCTestCase {
         let app = launch("groupLinked")
         XCTAssertTrue(app.buttons["Chats"].waitForExistence(timeout: 6))
         app.buttons["Chats"].tap()
-        let newGroup = app.buttons["New group"]
+        let newGroup = app.buttons["New Group"]
         XCTAssertTrue(newGroup.wait(for: \.isHittable, toEqual: true, timeout: 4))
         newGroup.tap()
         // Chats also has a River button, with activity in its accessibility value.
-        XCTAssertTrue(app.textFields["Group name"].waitForExistence(timeout: 4))
+        XCTAssertTrue(app.textFields["Group Name"].waitForExistence(timeout: 4))
         XCTAssertTrue(app.buttons["River"].waitForExistence(timeout: 4))
         XCTAssertTrue(app.buttons["River"].isEnabled)
         XCTAssertEqual(app.buttons["River"].value as? String, "Connected")

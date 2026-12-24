@@ -79,7 +79,7 @@ final class GroupServiceTests: XCTestCase {
         let newcomerHistory = state.history
         XCTAssertTrue(newcomerHistory.isEmpty)
         XCTAssertTrue(state.inbox.isEmpty)
-        XCTAssertThrowsError(try state.audience(for: group))
+        XCTAssertNoThrow(try state.audience(for: group), "They can write at once")
         try await d.service.leave(group)
         let left = try await d.state()
         XCTAssertFalse(try XCTUnwrap(left.groups[group]).active)
@@ -457,7 +457,7 @@ final class GroupServiceTests: XCTestCase {
         await mail.fail("proof")
         do { try await c.sync() } catch Relay.Failure.invalidResponse {}
         let untrusted = try await c.state()
-        XCTAssertThrowsError(try untrusted.audience(for: group))
+        XCTAssertFalse(untrusted.compared(by: b.id))
         try await c.sync()
         try await b.sync()
         for (phone, peer) in [(b, c), (c, b)] {
@@ -473,9 +473,12 @@ final class GroupServiceTests: XCTestCase {
         try await a.service.replace(reduced, peers: [b.id, c.id])
         try await b.sync(now: Date() + 90_000)
         let refreshed = try await b.state()
-        XCTAssertThrowsError(try refreshed.audience(for: group))
-        XCTAssertEqual(try refreshed.roster(for: group).member(c.id)?.startRevision, 3)
-        XCTAssertTrue(refreshed.groups[group]?.proofs.isEmpty == true)
+        XCTAssertNoThrow(try refreshed.audience(for: group))
+        let returned = try XCTUnwrap(refreshed.roster(for: group).member(c.id))
+        XCTAssertEqual(returned.startRevision, 3)
+        // Only this phone's own check is repeated.
+        XCTAssertEqual(refreshed.groups[group]?.proofs.map(\.sender.id), [b.id])
+        XCTAssertEqual(refreshed.groups[group]?.proofs.first?.recipient, returned)
     }
 
     func testRejectBadIntroducerAndRollback() async throws {

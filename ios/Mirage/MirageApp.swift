@@ -52,6 +52,8 @@ struct MirageApp: App {
     @Environment(\.scenePhase) private var phase
     @State private var privacy = PrivacyCover()
     @State private var launch = AppLaunch()
+    @AppStorage(Appearance.key) private var appearance = Appearance.system
+    @State private var system = UIUserInterfaceStyle.unspecified
     private var session: Session? { launch.session }
 
     var body: some Scene {
@@ -66,11 +68,12 @@ struct MirageApp: App {
                     } description: {
                         Text("Set a device passcode, unlock this iPhone and check your storage and relay configuration.")
                     } actions: {
-                        Button("Try again", action: recover)
+                        Button("Try Again", action: recover)
                     }
                 } else { ProgressView() }
             }
-            .preferredColorScheme(.dark)
+            .background { WindowStyle(style: dark ? .dark : appearance.style) { system = $0 } }
+            .environment(\.pageScheme, appearance.scheme(system: system))
             .tint(.glow)
             .task { await start() }
             .onOpenURL(perform: launch.open)
@@ -89,6 +92,9 @@ struct MirageApp: App {
             }
         }
     }
+
+    /// Mirage opens with the camera, so it's dark until then too.
+    private var dark: Bool { session?.loaded != true || session?.showsDarkPage != false }
 
     private func recover() {
         guard UIApplication.shared.isProtectedDataAvailable else { return }
@@ -111,38 +117,38 @@ struct MirageApp: App {
     }
 }
 
+extension Session {
+    /// Setup, the camera, what it took and an opened snap.
+    var showsDarkPage: Bool {
+        if inbox.card == nil || showsSnaps { return true }
+        guard inbox.username != nil else { return false }
+        if case .capture = path.last { return true }
+        return path.isEmpty && (page == .camera || review != nil)
+    }
+}
+
 private struct RootView: View {
     @Bindable var session: Session
 
     var body: some View {
         ZStack {
             if session.inbox.card == nil {
-                SetupView()
+                SetupView().alwaysDark()
+            } else if session.inbox.username == nil {
+                UsernameView()
             } else {
                 NavigationStack(path: $session.path) {
                     HomeView()
                         .toolbar(.hidden, for: .navigationBar)
                         .navigationDestination(for: Screen.self) { page in
-                            switch page {
-                            case .capture(let thread):
-                                CaptureView(thread: thread).toolbar(.hidden, for: .navigationBar)
-                            case .add: FriendLinkView()
-                            case .inPerson: InPersonView()
-                            case .reviewLink: FriendLinkReview()
-                            case .conversation(let thread): ConversationView(thread: thread)
-                            case .newGroup: GroupPicker()
-                            case .addMembers(let id): GroupPicker(id: id)
-                            case .groupDetails(let id): GroupDetailsView(id: id)
-                            case .groupVerification(let group, let peer): VerificationView(id: peer, group: group)
-                            case .verify(let id): VerificationView(id: id)
-                            }
+                            destination(page)
                         }
                 }
                 .disabled(session.showsSnaps || session.saves.showsCard)
                 .accessibilityHidden(session.showsSnaps || session.saves.showsCard)
                 .allowsHitTesting(!session.saves.covers)
                 if session.showsSnaps {
-                    SnapView()
+                    SnapView().alwaysDark()
                         .disabled(session.saves.showsCard)
                         .accessibilityHidden(session.saves.showsCard)
                         .allowsHitTesting(!session.saves.covers)
@@ -151,9 +157,31 @@ private struct RootView: View {
             }
         }
         .task(id: session.readyFriendLinkID) { await session.reviewFriendLink() }
-        .alert("Mirage", isPresented: Binding(get: { session.alert != nil }, set: { if !$0 { session.alert = nil } })) {
-            Button("OK") { session.alert = nil }
-        } message: { Text(session.alert ?? "") }
+        .tint(.glow)
+        .alert($session.alert)
+    }
+
+    @ViewBuilder private func destination(_ page: Screen) -> some View {
+        if case .capture(let thread) = page {
+            CaptureView(thread: thread).alwaysDark().toolbar(.hidden, for: .navigationBar)
+        } else {
+            Group {
+                switch page {
+                case .capture: EmptyView()
+                case .add: FriendLinkView()
+                case .settings: SettingsView()
+                case .inPerson: InPersonView()
+                case .reviewLink: FriendLinkReview()
+                case .conversation(let thread): ConversationView(thread: thread)
+                case .newGroup: GroupPicker()
+                case .addMembers(let id): GroupPicker(id: id)
+                case .groupDetails(let id): GroupDetailsView(id: id)
+                case .member(let group, let peer): ProfileView(id: peer, group: group)
+                case .profile(let id): ProfileView(id: id)
+                }
+            }
+            .followsAppearance()
+        }
     }
 }
 
@@ -208,9 +236,10 @@ struct SnapView: View {
 
     private func text(on video: VideoPlayer) -> some View {
         GeometryReader { geometry in
-            if let caption = session.viewer.caption, let picture = video.picture {
-                named(CaptionOverlay(caption: caption, picture: VideoFraming.frame(for: picture, in: geometry.size),
-                                     label: "Text on video"))
+            if let picture = video.picture {
+                let marks = session.viewer.marks, frame = VideoFraming.frame(for: picture, in: geometry.size)
+                if let drawing = marks.drawing { DrawingOverlay(drawing: drawing, picture: frame).accessibilityHidden(true) }
+                if let caption = marks.caption { named(CaptionOverlay(caption: caption, picture: frame, label: "Text on video")) }
             }
         }
     }

@@ -32,6 +32,9 @@ struct ReviewView: View {
         return nil
     }
     private var typing: Bool { session.captionDraft.typing }
+    private var drawing: Bool { session.drawingDraft.active }
+    /// Only a video sends its lines. On a photo they become part of the picture.
+    private var drawingLimit: Int? { video == nil ? nil : SnapDrawing.maximumBytes }
     private var textLabel: String { video == nil ? "Text on photo" : "Text on video" }
     /// Where the picture is on the screen. A photo was already cropped to it.
     private var picture: CGRect {
@@ -91,7 +94,7 @@ struct ReviewView: View {
                 } description: {
                     Text("Mirage needs to check your group before showing this snap.")
                 } actions: {
-                    Button("Try again") { Task { await session.refresh() } }
+                    Button("Try Again") { Task { await session.refresh() } }
                     Button(discard, role: .destructive) { session.discardReview() }
                 }
                 .background(Color.ink.ignoresSafeArea())
@@ -116,12 +119,15 @@ struct ReviewView: View {
                         .accessibilityLabel(discard)
                         .accessibilityHint("Return to the camera")
                         .coversPicture()
-                    Button { Task { await session.saveReview(caption: session.captionDraft.caption) } } label: {
+                    Button { Task { await session.saveReview() } } label: {
                         cornerIcon(SaveIcon(saved: session.saves.confirms(nil)))
                     }
                     .accessibilityLabel("Save to camera roll")
                     .disabled(!session.canSaveReview)
                     .coversPicture()
+                    Button { session.drawingDraft.start() } label: { cornerIcon("scribble.variable") }
+                        .accessibilityLabel(video == nil ? "Draw on photo" : "Draw on video")
+                        .coversPicture()
                 }
                 .foregroundStyle(Color.glow)
                 Spacer()
@@ -139,9 +145,9 @@ struct ReviewView: View {
             .padding(.bottom, 10)
         }
         .foregroundStyle(.white)
-        .opacity(typing ? 0 : 1)
-        .allowsHitTesting(!typing)
-        .accessibilityHidden(typing)
+        .opacity(typing || drawing ? 0 : 1)
+        .allowsHitTesting(!typing && !drawing)
+        .accessibilityHidden(typing || drawing)
         .ignoresSafeArea(.keyboard)
         .backgroundPreferenceValue(ControlAreas.self) { areas in
             GeometryReader { geometry in
@@ -161,7 +167,11 @@ struct ReviewView: View {
                 .frame(width: geometry.size.width, height: geometry.size.height)
                 .clipped()
                 .overlay { CameraShading() }
-                .overlay { if !typing { text(behind: areas, in: geometry) } }
+                .overlay {
+                    // The canvas shows the lines while they are drawn.
+                    if !drawing, let lines = session.drawingDraft.drawing { DrawingOverlay(drawing: lines, picture: picture) }
+                }
+                .overlay { if !typing, !drawing { text(behind: areas, in: geometry) } }
                 .onChange(of: geometry.size, initial: true) { screen = geometry.size }
             }
             .ignoresSafeArea()
@@ -171,9 +181,15 @@ struct ReviewView: View {
             if typing, screen != .zero {
                 @Bindable var session = session
                 CaptionEditor(draft: $session.captionDraft, picture: picture, label: textLabel)
+            } else if drawing, screen != .zero {
+                @Bindable var session = session
+                DrawingEditor(draft: $session.drawingDraft, picture: picture, limit: drawingLimit, caption: session.captionDraft.caption)
             }
         }
         .disabled(sending)
+        #if DEBUG
+        .task { if SyntheticScenario.opened == "sendto" { choosingRecipient = true } }
+        #endif
         .sheet(isPresented: $choosingRecipient) {
             RecipientPicker(groups: groups, friends: friends, selection: selection) { group in
                 selection = .group(group.id)
@@ -248,7 +264,7 @@ struct ReviewView: View {
         if empty || (replyTo != nil && title == nil) {
             VStack(spacing: 6) {
                 Text("Choose a connected friend or an active group in Chats to send a snap.")
-                Button("Discard and open Chats") {
+                Button("Discard and Open Chats") {
                     session.discardReview()
                     session.path = []
                     session.page = .chats
@@ -387,10 +403,10 @@ struct ReviewView: View {
         .accessibilityLabel("Timer").accessibilityValue(seconds.map { "\($0) s" } ?? "∞")
         .popover(isPresented: $choosingTime) {
             List {
-                Button("∞") { seconds = nil; choosingTime = false }
                 ForEach(1...10, id: \.self) { value in
                     Button("\(value) s") { seconds = value; choosingTime = false }
                 }
+                Button("∞") { seconds = nil; choosingTime = false }
             }
             .listStyle(.plain)
             .frame(width: 152, height: min(530, choiceHeight * 11))

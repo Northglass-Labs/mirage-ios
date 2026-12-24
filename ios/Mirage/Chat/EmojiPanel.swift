@@ -13,7 +13,7 @@ struct EmojiSearch {
 /// Every emoji this iPhone can draw, by category or search.
 struct EmojiPanel: View {
     @Environment(\.dismiss) private var dismiss
-    var title = "More emoji"
+    var title = "More Emoji"
     var current: String?
     var remove: (() -> Void)?
     let choose: (String) -> Void
@@ -43,14 +43,14 @@ struct EmojiPanel: View {
                         }
                     }
                 } else if failed {
-                    ContentUnavailableView("Couldn’t load emoji", systemImage: "exclamationmark.circle")
+                    ContentUnavailableView("Couldn’t Load Emoji", systemImage: "exclamationmark.circle")
                 } else {
                     ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
             .background(Color.ink.ignoresSafeArea())
             .navigationTitle(title).navigationBarTitleDisplayMode(.inline)
-            .searchable(text: $search.text, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search emoji")
+            .searchable(text: $search.text, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search Emoji")
             .autocorrectionDisabled()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }

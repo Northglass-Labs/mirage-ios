@@ -106,7 +106,7 @@ struct LibraryTrayView: View {
                         .frame(width: item.problem == nil ? side : side * 1.7, height: side)
                         .background(Color.lagoon)
                         .clipShape(.rect(cornerRadius: 16))
-                        .overlay { RoundedRectangle(cornerRadius: 16).stroke(.white.opacity(0.11)) }
+                        .overlay { RoundedRectangle(cornerRadius: 16).stroke(.primary.opacity(0.11)) }
                         .accessibilityElement(children: .ignore)
                         .accessibilityLabel(item.problem ?? "Photo \(item.number)")
                         .accessibilityValue(item.isLoading ? "Loading" : "")
@@ -128,8 +128,8 @@ struct LibraryTrayView: View {
             Image(decorative: image, scale: 1).resizable().scaledToFill()
         case .failed:
             VStack(alignment: .leading, spacing: 4) {
-                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-                Text(item.problem ?? "").foregroundStyle(.white)
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Color.caution)
+                Text(item.problem ?? "").foregroundStyle(.primary)
                     .fixedSize(horizontal: false, vertical: true)
             }
             .font(.caption.weight(.medium))
@@ -142,7 +142,7 @@ struct LibraryTrayView: View {
         Button { tray.remove(item.id) } label: {
             Image(systemName: "xmark").font(.caption2.bold()).foregroundStyle(.white)
                 .frame(width: 24, height: 24)
-                .background(Color.ink.opacity(0.78), in: Circle())
+                .background(.black.opacity(0.6), in: Circle())
                 .padding(6)
                 .frame(width: 44, height: 44, alignment: .topTrailing)
                 .contentShape(Rectangle())

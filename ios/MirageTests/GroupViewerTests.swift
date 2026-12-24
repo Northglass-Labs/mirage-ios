@@ -304,7 +304,7 @@ final class GroupViewerTests: XCTestCase {
         _ = try await app.viewer.open(saved, now: wall)
         do {
             try await vault.transaction { state in
-                state.groups[id]?.proofs = []
+                state.suspend(peer)
                 state.attachmentIDs.insert(UUID()) // No staged file, so the snapshot can't commit.
             }
             XCTFail("Invalid snapshot committed")
@@ -398,20 +398,21 @@ final class GroupViewerTests: XCTestCase {
             let roster = GroupAudience(id: id, revision: 3, members: members, policy: .initial)
             state.groups[id]?.reconcile(roster)
             let context = GroupMessageContext(groupID: id, revision: 3, messageID: UUID(), sender: author, owner: returned)
-            state.recordGroup(.text("no new grant"), context: context, id: UUID(), issuedAt: 91_000_000, policy: .initial)
+            state.recordGroup(.text("after the return"), context: context, id: UUID(), issuedAt: 91_000_000, policy: .initial)
         }
         XCTAssertNil(archive.viewer.image)
         await archive.refresh()
-        XCTAssertEqual(archive.thread(for: thread).map(\.id), [inline])
+        XCTAssertEqual(archive.thread(for: thread).count, 2)
+        XCTAssertEqual(archive.thread(for: thread).first?.id, inline)
         XCTAssertEqual(archive.thread(for: thread).first?.deadline, deadline)
-        XCTAssertEqual(archive.inbox.blockedCopies(for: thread).count, 1)
+        XCTAssertEqual(archive.inbox.blockedCopies(for: thread).count, 0)
         _ = try await archive.viewer.preview(inline, in: thread)
         let current = try await restarted.inspect { state, _ in state }
-        XCTAssertFalse(current.canMessage(casey.id, in: thread))
-        XCTAssertThrowsError(try current.audience(for: id))
+        XCTAssertTrue(current.canMessage(casey.id, in: thread))
+        XCTAssertThrowsError(try current.audience(for: id), "There is no connection to them yet")
         wall = deadline
         await archive.refresh()
-        XCTAssertTrue(archive.thread(for: thread).isEmpty)
+        XCTAssertFalse(archive.thread(for: thread).contains { $0.id == inline })
         let expired = try? await restarted.read(inline)
         XCTAssertNil(expired)
     }
@@ -424,23 +425,17 @@ final class GroupViewerTests: XCTestCase {
         await app.markSeen(saved)
         let deadline = wall + 300
         let peer = casey.id, id = alice.id
-        let proof = GroupProof(groupID: id, sender: bob, recipient: casey)
         try await vault.transaction { state in
             state.suspend(peer)
             state.suspend(id)
         }
-        try await vault.transaction { state in
-            state.contacts[peer]?.changed = false
-            state.groups[id]?.proofs.insert(proof)
-            state.contacts[id]?.changed = false
-            state.contacts[id]?.localVerified = true
-        }
         await app.refresh()
         XCTAssertTrue(app.thread(for: thread).isEmpty)
-        _ = try await vault.transaction { $0.groups[id]?.proofs.insert(proof.reversed) }
+        // Comparing again ends a suspension.
+        try await vault.transaction { $0.contacts[peer]?.changed = false }
         await app.refresh()
         XCTAssertEqual(app.thread(for: thread).map(\.id), [saved])
-        try await vault.transaction { $0.contacts[id]?.remoteVerified = true }
+        try await vault.transaction { $0.contacts[id]?.changed = false }
         await app.refresh()
         XCTAssertEqual(Set(app.thread(for: thread).map(\.id)), [saved, fromFriend])
         app.setActive(false)

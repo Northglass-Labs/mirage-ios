@@ -13,6 +13,11 @@ struct Composer: View {
         return session.destination(for: id)
     }
 
+    private var connecting: [String] {
+        guard case .group(let id) = thread else { return [] }
+        return session.inbox.groups.first { $0.id == id }?.connecting ?? []
+    }
+
     private var change: String? {
         guard let group, let reviewed = session.messageReview(for: group.id) else { return nil }
         return group.change(since: reviewed)
@@ -37,7 +42,7 @@ struct Composer: View {
                 Button { controls.recipients = true } label: {
                     VStack(spacing: 2) {
                         Label("\(change). Tap to review.", systemImage: "exclamationmark.circle")
-                            .font(.footnote.bold()).foregroundStyle(.orange)
+                            .font(.footnote.bold()).foregroundStyle(Color.caution)
                         Text("Check who’s in the group and the timer before sending.")
                             .font(.footnote).foregroundStyle(Color.muted)
                     }
@@ -47,9 +52,13 @@ struct Composer: View {
                 .buttonStyle(.plain)
                 .disabled(group?.details.active != true)
             }
+            if !connecting.isEmpty {
+                Text("Connecting to \(connecting.formatted(.list(type: .and))). If this takes long, they have to open Mirage.")
+                    .font(.footnote).foregroundStyle(Color.muted).multilineTextAlignment(.center)
+            }
             if text.utf8.count > 4_096 {
                 Text("Message too long. Shorten it to send.")
-                    .font(.footnote).foregroundStyle(.orange)
+                    .font(.footnote).foregroundStyle(Color.caution)
             }
             let photos = session.libraryItems(for: thread)
             if !photos.isEmpty { LibraryTrayView(tray: library, items: photos) }
@@ -71,26 +80,29 @@ struct Composer: View {
                     .disabled(sending || library.sending || library.isFull || !ready)
 
                 HStack(alignment: .bottom, spacing: 4) {
-                    TextField("Message", text: session.message(for: thread),
-                              prompt: Text("Message").foregroundStyle(Color.muted.opacity(0.84)), axis: .vertical)
-                        .lineLimit(1...5)
+                    MessageField(text: session.message(for: thread), typing: $controls.typing, paste: pasting)
+                        .overlay(alignment: .topLeading) {
+                            if text.isEmpty {
+                                Text("Message").foregroundStyle(Color.muted.opacity(0.84))
+                                    .allowsHitTesting(false).accessibilityHidden(true)
+                            }
+                        }
                         .disabled(group?.details.active == false || (sending && group != nil) || library.sending)
                         .padding(.leading, 16)
                         .padding(.vertical, 11)
                         .frame(minHeight: 46)
-                        .accessibilityLabel("Message")
                     Button(action: send) {
                         Image(systemName: "arrow.up").font(.headline.bold()).dynamicTypeSize(...DynamicTypeSize.xxxLarge)
-                            .foregroundStyle(canSend ? Color.ink : Color.muted)
+                            .foregroundStyle(canSend ? Color.onGlow : .muted)
                             .frame(width: 36, height: 36)
-                            .background(canSend ? Color.glow : .white.opacity(0.1), in: Circle())
+                            .background(canSend ? Color.glow : .primary.opacity(0.1), in: Circle())
                             .frame(width: 46, height: 46).contentShape(Rectangle())
                     }
                     .accessibilityLabel(library.hasPhotos ? "Send photos" : "Send message")
                     .disabled(!canSend)
                 }
-                .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 23))
-                .overlay { RoundedRectangle(cornerRadius: 23).stroke(.white.opacity(0.11)) }
+                .background(.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 23))
+                .overlay { RoundedRectangle(cornerRadius: 23).stroke(.primary.opacity(0.11)) }
             }
         }
         .padding(.horizontal, 16).padding(.vertical, 8)
@@ -99,6 +111,12 @@ struct Composer: View {
                 GroupRecipients(reviewed: session.messageReview(for: group.id) ?? group, approve: session.approveMessage)
             }
         }
+    }
+
+    /// Photos from the clipboard wait in the tray, like those from the library.
+    private var pasting: (([NSItemProvider]) -> Void)? {
+        guard ready, !sending, !library.sending else { return nil }
+        return { session.pastePhotos($0, to: thread) }
     }
 
     private func source(_ title: String, icon: String, action: @escaping () -> Void) -> some View {

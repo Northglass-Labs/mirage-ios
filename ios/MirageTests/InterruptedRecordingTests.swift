@@ -926,6 +926,10 @@ final class InterruptedRecordingTests: XCTestCase {
         XCTAssertNil(session.review)
         let shutter = try XCTUnwrap(find(CameraShutter.Control.self))
         let zoom = try XCTUnwrap(find(ZoomSurface.Control.self))
+        // A swipe to another page would lose the clip.
+        let pages = sequence(first: zoom as UIView, next: \.superview).compactMap { $0 as? UIScrollView }
+        XCTAssertFalse(pages.isEmpty)
+        XCTAssertTrue(pages.allSatisfy { !$0.panGestureRecognizer.isEnabled })
         zoom.zoom?(140)
         XCTAssertGreaterThan(session.camera.zoom, 1)
         let id = try XCTUnwrap(shutter.actions?.down())
@@ -933,6 +937,7 @@ final class InterruptedRecordingTests: XCTestCase {
         shutter.actions?.up(id)
         try await wait("review") { session.videoReview != nil }
         XCTAssertFalse(recording)
+        try await wait("pages to swipe again") { pages.allSatisfy(\.panGestureRecognizer.isEnabled) }
     }
 
     func testTabsHideOnlyWhileLockedHoweverTheRecordingEnds() async throws {

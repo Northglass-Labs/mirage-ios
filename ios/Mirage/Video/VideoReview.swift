@@ -12,7 +12,7 @@ final class VideoReview {
         func message(friend: String?) -> String {
             switch self {
             case .updateRequired:
-                if let friend { return "Ask \(friend) to update and open Mirage." }
+                if let friend { return "Ask \(Notice.unbroken(friend)) to update and open Mirage." }
                 return "Ask the group to update and open Mirage."
             case .checkFailed:
                 return "Can’t check video support. Check your connection and verification."

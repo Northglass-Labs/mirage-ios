@@ -33,99 +33,108 @@ struct GroupPicker: View {
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 22) {
-                if id == nil {
+        List {
+            if id == nil {
+                Section {
                     HStack(spacing: 12) {
                         GroupIconButton(emoji: icon) { icon = $0 }
-                        TextField("Group name", text: $name, prompt: Text("Group name").foregroundStyle(Color.muted))
-                            .font(.title3.bold()).focused($naming).submitLabel(.done)
+                        TextField("Group Name", text: $name)
+                            .font(.title3.weight(.semibold)).focused($naming).submitLabel(.done)
                             .autocorrectionDisabled()
-                            .padding(.vertical, 12)
-                    }
-                    .padding(10).background(Color.lagoon.opacity(0.58), in: .rect(cornerRadius: 22))
-                    if title.utf8.count > 128 {
-                        Text("Choose a shorter name. Group names can use up to 128 bytes.")
-                            .font(.subheadline).foregroundStyle(.orange)
                     }
                     if !submitting && (session.creatingGroup || !session.inbox.creatingGroups.isEmpty) {
                         Label("Waiting for your last group to be confirmed. Check Chats for updates.", systemImage: "clock")
                     }
-                }
-
-                VStack(alignment: .leading, spacing: 8) {
-                    if let capacity = session.inbox.groupCapacity {
-                        Text("\(people.count) of \(capacity) people").font(.headline).foregroundStyle(Color.glow)
+                } footer: {
+                    if title.utf8.count > 128 {
+                        Text("Choose a shorter name. Group names can use up to 128 bytes.").foregroundStyle(Color.caution)
                     } else {
-                        Button("Check group limit", systemImage: "arrow.clockwise") { session.sync() }
-                            .frame(minHeight: 44)
-                        Text("Connect to check the group size limit before choosing friends.")
-                    }
-                    if !chosen.isEmpty || group != nil {
-                        Text(people.formatted(.list(type: .and))).fixedSize(horizontal: false, vertical: true)
-                    }
-                    Text(id == nil ? "Choose at least two friends. Everyone will see the group’s name and icon."
-                                    : "New members will only see future messages and photos.")
-                        .font(.subheadline).foregroundStyle(Color.muted)
-                }
-
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Friends").font(.title3.bold()).accessibilityAddTraits(.isHeader)
-                    ForEach(options) { friend in
-                        let selected = selection.contains(friend.card)
-                        Button {
-                            naming = false
-                            if selected { selection.remove(friend.card) }
-                            else { selection.insert(friend.card) }
-                        } label: {
-                            HStack(spacing: 12) {
-                                Initials(name: friend.name)
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(friend.groupName).font(.headline)
-                                    Text(friend.state).font(.subheadline).foregroundStyle(Color.muted)
-                                }
-                                Spacer()
-                                Image(systemName: !friend.canSend ? "lock" : selected ? "checkmark.circle.fill" : "circle")
-                                    .font(.title2).foregroundStyle(selected ? Color.glow : Color.muted)
-                                    .contentTransition(.identity)
-                            }
-                            .frame(minHeight: 58).contentShape(Rectangle())
-                        }
-                        .buttonStyle(SelectionStyle())
-                        .accessibilityLabel(friend.groupName).accessibilityValue(friend.state)
-                        .accessibilityAddTraits(selected ? .isSelected : [])
-                        .disabled(!friend.canSend || (atLimit && !selected))
-                    }
-                    if options.isEmpty {
-                        Text("Connect with a friend from Chats first.").foregroundStyle(Color.muted)
+                        Text("Everyone will see the group’s name and icon.").foregroundStyle(Color.muted)
                     }
                 }
             }
-            .padding(22)
-            .disabled(submitting)
-            .onChange(of: options.filter(\.canSend).map(\.card)) { _, available in
-                selection.formIntersection(available)
+            if session.inbox.groupCapacity == nil {
+                Section {
+                    Button("Check Group Limit", systemImage: "arrow.clockwise") { session.sync() }
+                } footer: { Text("Connect to check the group size limit before choosing friends.").foregroundStyle(Color.muted) }
             }
+            Section {
+                ForEach(options, content: row)
+                if options.isEmpty {
+                    Text("Connect with a friend from Chats first.").foregroundStyle(Color.muted)
+                }
+            } header: {
+                HStack {
+                    Text("Friends")
+                    Spacer()
+                    if let capacity = session.inbox.groupCapacity { Text("\(people.count) of \(capacity) people") }
+                }
+            } footer: {
+                Group {
+                    if let group {
+                        Text("New members will only see future messages and photos. Already in this group: \(group.members.map(\.name).formatted(.list(type: .and))).")
+                    } else {
+                        Text("Choose at least two friends.")
+                    }
+                }
+                .foregroundStyle(Color.muted)
+            }
+        }
+        .listPage()
+        .disabled(submitting)
+        .onChange(of: options.filter(\.canSend).map(\.card)) { _, available in
+            selection.formIntersection(available)
         }
         .scrollDismissesKeyboard(.interactively)
-        .safeAreaInset(edge: .bottom) {
-            Button(submitting ? (id == nil ? "Creating…" : "Adding…") :
-                    (id == nil ? "Create group" : "Add to group")) { submit() }
-                .buttonStyle(PrimaryAction()).disabled(!ready)
-                .padding(.horizontal, 22).padding(.vertical, 8).background(Color.ink)
+        .toolbar {
+            ToolbarItem(placement: .confirmationAction) {
+                if submitting { ProgressView().accessibilityLabel(id == nil ? "Creating" : "Adding") }
+                else { Button(id == nil ? "Create" : "Add", action: submit).disabled(!ready) }
+            }
         }
-        .background(Color.ink.ignoresSafeArea())
-        .navigationTitle(id == nil ? "New group" : "Add members")
+        .navigationTitle(id == nil ? "New Group" : "Add Members")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear { session.sync() }
+        #if DEBUG
+        .task {
+            guard SyntheticScenario.opened == "picked" else { return }
+            name = "Lake trip"
+            selection = Set(options.filter(\.canSend).prefix(2).map(\.card))
+        }
+        #endif
     }
 
-    // Unavailable contacts stay visible, but the reason must still be legible.
-    private struct SelectionStyle: ButtonStyle {
+    private func row(_ friend: Friend) -> some View {
+        let selected = selection.contains(friend.card)
+        return Button {
+            naming = false
+            if selected { selection.remove(friend.card) }
+            else { selection.insert(friend.card) }
+        } label: {
+            HStack(spacing: 12) {
+                Initials(name: friend.name, diameter: 40)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(friend.groupName)
+                    // Someone who can’t be chosen stays in the list, with the reason.
+                    if !friend.canSend { Text(friend.state).font(.subheadline) }
+                }
+                Spacer(minLength: 8)
+                if selected { Image(systemName: "checkmark").fontWeight(.semibold).foregroundStyle(Color.glow) }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(RowStyle())
+        .accessibilityLabel(friend.groupName).accessibilityValue(friend.state)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .disabled(!friend.canSend || (atLimit && !selected))
+    }
+
+    /// Doesn't fade someone who can't be chosen, so the reason stays legible.
+    private struct RowStyle: ButtonStyle {
         @Environment(\.isEnabled) private var enabled
 
         func makeBody(configuration: Configuration) -> some View {
-            configuration.label.foregroundStyle(enabled ? .white : Color.muted)
+            configuration.label.foregroundStyle(enabled ? Color.primary : .muted)
                 .opacity(configuration.isPressed ? 0.65 : 1)
         }
     }

@@ -4,6 +4,7 @@ import SwiftUI
 struct Friend: Identifiable, Sendable {
     let card: Card
     let name: String
+    let username: String?
     let localName: String?
     let groupName: String
     let changed: Bool
@@ -11,16 +12,18 @@ struct Friend: Identifiable, Sendable {
     let connectedByLink: Bool
     let verified: Bool
     let waiting: Bool
+    /// They never confirmed that this phone approved them.
+    let unconfirmed: Bool
     /// They have compared safety numbers with this phone's current card.
     let comparedByThem: Bool
     let policy: ChatPolicy
     var id: UUID { card.id }
 
     var state: String {
-        if changed { return "Identity changed" }
-        if verified { return "Verified" }
+        if changed { return "Safety number changed" }
         if canSend { return "Connected" }
-        return waiting ? "Waiting for verification" : "Verify identity"
+        if unconfirmed { return "Hasn’t connected" }
+        return waiting ? "Has to verify you" : "Not verified yet"
     }
 }
 
@@ -35,18 +38,26 @@ struct Inbox: Sendable {
     let activity: [UUID: ChatActivity]
     let groupActivity: [UUID: ChatActivity]
     let card: Card?
+    let username: String?
+    let defaultReaction: String
+    /// The name from their last friend request, before Mirage had usernames.
+    let suggestedUsername: String
     let enrollmentPending: Bool
     let requests: FriendRequests
     let friends: [Friend]
     let groups: [GroupSummary]
     /// People in active groups, for notifications.
     let memberNames: [UUID: String]
+    private let groupsByPerson: [UUID: Set<UUID>]
     let groupCapacity: Int?
     let creatingGroups: [String]
 
     init(_ state: LocalState) {
         enrollmentPending = state.account?.enrollmentPending == true
         card = try? state.enrolled().card
+        username = state.username?.name
+        defaultReaction = state.defaultReaction ?? Emoji.defaults[0]
+        suggestedUsername = state.friendRequestName ?? ""
         requests = FriendRequests(state)
         var visible: [ConversationID: [ChatItem]] = [:]
         var blocked: [ConversationID: [BlockedCopy]] = [:]
@@ -73,6 +84,11 @@ struct Inbox: Sendable {
         self.groups = state.groups.values.compactMap {
             GroupSummary($0, state: state, activity: groupActivity[$0.roster.id])
         }
+        var shared: [UUID: Set<UUID>] = [:]
+        for group in state.groups.values where group.active {
+            for member in group.roster.members { shared[member.id, default: []].insert(group.roster.id) }
+        }
+        groupsByPerson = shared
         groupCapacity = state.groupCapacity
         creatingGroups = (state.pendingGroupChanges ?? [:]).values.compactMap {
             $0.request.operation == .create ? $0.introduction?.title : nil
@@ -83,11 +99,11 @@ struct Inbox: Sendable {
         let directNames = state.groupDisplayNames(friendsOnly: true)
         friends = state.contacts.values.filter(\.isFriend).map {
             Friend(card: $0.card, name: directNames[$0.card.id] ?? "Friend",
-                   localName: state.friendNames?[$0.card.id], groupName: groupNames[$0.card.id] ?? "Member",
+                   username: state.usernames?[$0.card.id]?.name, localName: state.friendNames?[$0.card.id], groupName: groupNames[$0.card.id] ?? "Member",
                    changed: $0.changed, canSend: $0.canSend, connectedByLink: $0.connectedByLink,
-                   verified: $0.canSend && $0.comparedLocally,
-                   waiting: $0.comparedLocally && !$0.canSend,
-                   comparedByThem: !$0.changed && $0.remoteVerified,
+                   verified: $0.canSend && state.compared(with: $0.card.id),
+                   waiting: $0.comparedLocally && !$0.canSend, unconfirmed: $0.unconfirmed == true,
+                   comparedByThem: state.compared(by: $0.card.id),
                    policy: $0.canSend ? $0.policy : .initial)
         }.sorted {
             let left = activity[$0.id]?.sent ?? .distantPast
@@ -107,6 +123,11 @@ struct Inbox: Sendable {
         blockedGroupCopies = groups
     }
 
+    func groups(with person: UUID) -> [GroupSummary] {
+        let ids = groupsByPerson[person] ?? []
+        return groups.filter { ids.contains($0.id) }.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+    }
+
     func blockedCopies(for thread: ConversationID) -> [BlockedCopy] {
         switch thread {
         case .direct(let peer): blockedCopies[peer] ?? []
@@ -116,9 +137,9 @@ struct Inbox: Sendable {
 }
 
 enum Screen: Hashable {
-    case inPerson, reviewLink
-    case add, conversation(ConversationID), verify(UUID), capture(ConversationID)
-    case newGroup, addMembers(UUID), groupDetails(UUID), groupVerification(group: UUID, peer: UUID)
+    case inPerson, reviewLink, settings
+    case add, conversation(ConversationID), profile(UUID), capture(ConversationID)
+    case newGroup, addMembers(UUID), groupDetails(UUID), member(group: UUID, peer: UUID)
 
     static func conversation(_ peer: UUID) -> Self { .conversation(.direct(peer)) }
 
@@ -127,7 +148,7 @@ enum Screen: Hashable {
     var groupID: UUID? {
         switch self {
         case .conversation(.group(let id)), .capture(.group(let id)), .addMembers(let id),
-             .groupDetails(let id), .groupVerification(let id, _): id
+             .groupDetails(let id), .member(let id, _): id
         default: nil
         }
     }
@@ -242,6 +263,7 @@ final class Session {
                 saves.reviewedVideoEnded()
             }
             captionDraft = CaptionDraft()
+            drawingDraft = DrawingDraft()
             if review != nil { camera.stop() }
             if path.isEmpty, review == nil {
                 photoReview = nil
@@ -260,18 +282,22 @@ final class Session {
     func discardReview() { review = nil }
     /// The text on the photo or video in review. It waits and goes with it.
     var captionDraft = CaptionDraft()
+    var drawingDraft = DrawingDraft()
+    var reviewMarks: SnapMarks { SnapMarks(drawing: drawingDraft.drawing, caption: captionDraft.caption) }
     var videoMetadata: VideoMetadata? {
         var metadata = videoReview?.draft.metadata
         metadata?.caption = captionDraft.caption
+        metadata?.drawing = drawingDraft.drawing
         return metadata
     }
 
-    /// The photo in review as it is sent. Throws if it is gone, or waits for a return, once its text is drawn.
-    private func withText(_ photo: SealedPhoto) async throws -> SealedPhoto {
-        guard let caption = captionDraft.caption else { return photo }
-        let captioned = try await Task.detached { try PhotoCodec.adding(caption, to: photo) }.value
+    /// The photo in review as it is sent. Throws if it is gone, or waits for a return, once it is drawn.
+    private func withMarks(_ photo: SealedPhoto) async throws -> SealedPhoto {
+        let marks = reviewMarks
+        guard !marks.isEmpty else { return photo }
+        let marked = try await Task.detached { try PhotoCodec.adding(marks, to: photo) }.value
         guard active, draft?.photo.digest == photo.digest else { throw CancellationError() }
-        return captioned
+        return marked
     }
 
     private var uploads: [UUID: UploadState] = [:]
@@ -390,12 +416,14 @@ final class Session {
     }
 
     func pasteFriendLink(_ text: String) {
+        // Copying a whole line often takes its end along.
+        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let url = text.utf8.count <= 1024 ? URL(string: text, encodingInvalidCharacters: false) : nil
         linkEvent = LinkEvent(url: url?.absoluteString == text ? url : nil)
     }
 
     var readyFriendLinkID: UUID? {
-        guard let linkEvent, loaded, active, alert == nil,
+        guard let linkEvent, loaded, active, alert == nil, inbox.card == nil || inbox.username != nil,
               submissions == 0, !saves.busy, saves.question == nil,
               cameraIdle, messageDraft == nil, !library.hasPhotos, !library.picking,
               !viewer.isOpening, !viewer.isPresenting, sequence == nil,
@@ -425,8 +453,32 @@ final class Session {
         linkEvent = nil
         pendingFriendLink = link
         if retry { retryEvent = event }
+        guard path.last != .reviewLink else { return }
+        pageBeforeLink = page
         page = .chats
-        if path.last != .reviewLink { path.append(.reviewLink) }
+        path.append(.reviewLink)
+    }
+
+    @ObservationIgnored private var pageBeforeLink: HomePage?
+
+    /// Back to where the link was opened.
+    func closeFriendLink() {
+        guard path.last == .reviewLink else { return }
+        path.removeLast()
+        if path.isEmpty, let pageBeforeLink { page = pageBeforeLink }
+    }
+
+    func setUsername(_ name: String) async {
+        do { try await pairing.setUsername(name) }
+        catch { alert = "Couldn’t save your username. Check storage and try again." }
+        await refresh()
+        sync()
+    }
+
+    func setDefaultReaction(_ emoji: String) async {
+        do { try await pairing.vault.transaction { try $0.setDefaultReaction(emoji) } }
+        catch { alert = "Couldn’t save this reaction. Check storage and try again." }
+        await refresh()
     }
 
     init(vault: Vault, relay: Relay, camera: Camera, wall: @escaping () -> Date = Date.init) {
@@ -648,6 +700,28 @@ final class Session {
 
     func isViewing(_ thread: ConversationID) -> Bool { activeThread == thread && canOpenSnaps(in: thread) }
 
+    /// The timer can be changed in the chat itself and on its Details.
+    func showsTimer(of thread: ConversationID) -> Bool {
+        guard active, let page = path.last else { return false }
+        switch (thread, page) {
+        case (_, .conversation): return isViewing(thread)
+        case (.direct(let peer), .profile(let shown)), (.direct(let peer), .member(_, let shown)):
+            return peer == shown && friend(peer)?.canSend == true
+        case (.group(let id), .groupDetails(let shown)): return id == shown && destination(for: id) != nil
+        default: return false
+        }
+    }
+
+    /// Nil if a group's last timer couldn't be verified.
+    func timer(of thread: ConversationID) -> ChatDuration? {
+        switch thread {
+        case .direct(let peer): return friend(peer).flatMap { $0.canSend ? $0.policy.duration : nil }
+        case .group(let id):
+            guard let roster = destination(for: id)?.roster, roster.unavailablePolicy == nil else { return nil }
+            return roster.policy.duration
+        }
+    }
+
     /// The open chat, or the one whose snaps are being opened from Chats.
     private var viewedThread: ConversationID? { activeThread ?? (active ? sequence?.thread : nil) }
 
@@ -746,18 +820,33 @@ final class Session {
         isViewing(thread) && libraryOwner?.thread == thread ? library.items : []
     }
 
-    /// Photos keep the recipients that were on screen when the picker opened.
     func openLibrary(for thread: ConversationID) {
-        guard isViewing(thread), let access = threadAccess, !library.sending, !library.isFull else { return }
+        if claimLibrary(for: thread) { library.picking = true }
+    }
+
+    /// Nothing is sent yet. What doesn't fit is left out.
+    func pastePhotos(_ items: [NSItemProvider], to thread: ConversationID) {
+        guard claimLibrary(for: thread) else {
+            if library.isFull { alert = "You can send \(LibraryTray.limit) photos at a time." }
+            return
+        }
+        let room = LibraryTray.limit - library.items.count
+        addLibrary(items.prefix(room).map { LibraryFile.loader(for: $0, in: pairing.vault) }, to: thread)
+        if items.count > room { alert = "You can send \(LibraryTray.limit) photos at a time. The rest weren’t added." }
+    }
+
+    /// Photos keep the recipients that were on screen when they were added.
+    private func claimLibrary(for thread: ConversationID) -> Bool {
+        guard isViewing(thread), let access = threadAccess, !library.sending, !library.isFull else { return false }
         if !library.hasPhotos || libraryOwner?.thread != thread {
             var review: GroupDestination?
             if case .group(let id) = thread {
-                guard let target = destination(for: id), target.canSend else { return }
+                guard let target = destination(for: id), target.canSend else { return false }
                 review = messageReview(for: id) ?? target
             }
             libraryOwner = LibraryOwner(thread: thread, access: access, review: review)
         }
-        library.picking = true
+        return true
     }
 
     func addLibrary(_ choices: [PhotosPickerItem], to thread: ConversationID) {
@@ -823,7 +912,7 @@ final class Session {
         submissions += 1
         defer { submissions -= 1 }
         do {
-            _ = try await exchange.send(try await withText(photo), to: peer, seconds: seconds,
+            _ = try await exchange.send(try await withMarks(photo), to: peer, seconds: seconds,
                                         retention: retention, expectedPolicy: expectedPolicy)
             // Even if the app is inactive now, so that a review it keeps can't be sent twice.
             if draft?.photo.digest == photo.digest {
@@ -967,6 +1056,7 @@ final class Session {
                 let files = try pairing.vault.videoFiles
                 var (sealed, metadata) = try await Self.seal(video.draft, muted: video.muted, in: files)
                 metadata.caption = reviewed.caption
+                metadata.drawing = reviewed.drawing
                 guard approved() else {
                     try? FileManager.default.removeItem(at: files.staging.appending(path: sealed.assetID.uuidString))
                     throw GroupService.Failure.conflict
@@ -1044,7 +1134,7 @@ final class Session {
                   path.isEmpty || path.last == .capture(thread),
                   let photoReview, current.change(since: photoReview) == nil else { return false }
         case .timer:
-            guard isViewing(thread), current.timerAudience == expected else { return false }
+            guard showsTimer(of: thread), current.timerAudience == expected else { return false }
         }
         submissions += 1
         // Keep the submitted review intact on failure. Navigation can discard
@@ -1056,7 +1146,7 @@ final class Session {
         do {
             var sent = content
             if case .photo(let photo, let seconds, let retention) = content {
-                sent = .photo(try await withText(photo), seconds: seconds, retention: retention)
+                sent = .photo(try await withMarks(photo), seconds: seconds, retention: retention)
             }
             _ = try await exchange.sendGroup(sent, expected: expected, access: current.access)
             switch content {
@@ -1312,6 +1402,16 @@ final class Session {
         if !saved, isViewing(thread) { alert = "Couldn’t change your reaction. Please try again." }
     }
 
+    /// Asks someone from a group, or says yes if they asked first.
+    func offerFriendship(to peer: UUID, in group: UUID) async {
+        do {
+            let now = Int64(wall().timeIntervalSince1970 * 1000)
+            try await pairing.vault.transaction { try $0.offerFriendship(to: peer, in: group, now: now) }
+        } catch { alert = "Couldn’t send this request. Try again." }
+        await refresh()
+        sync()
+    }
+
     /// Nil takes the icon away. Everyone in the group sees the change.
     func setGroupIcon(_ emoji: String?, for id: UUID) async {
         do {
@@ -1335,7 +1435,7 @@ final class Session {
     func deleteItem(_ id: UUID) async throws {
         let thread: ConversationID
         if let activeThread { thread = activeThread }
-        else if active, case .verify(let peer) = path.last { thread = .direct(peer) }
+        else if active, case .profile(let peer) = path.last { thread = .direct(peer) }
         else { throw Viewer.Failure.unavailable }
         do { try await viewer.deleteItem(id, in: thread) }
         catch {

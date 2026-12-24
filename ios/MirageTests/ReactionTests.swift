@@ -562,6 +562,20 @@ final class ReactionTests: XCTestCase {
         XCTAssertEqual(sent.count, 2)
     }
 
+    func testTheDefaultReactionIsAHeartUntilAnotherIsChosen() async throws {
+        let (_, b, _) = try await friends()
+        let session = Session(vault: b.vault, relay: b.relay, camera: Camera())
+        await session.refresh()
+        XCTAssertEqual(session.inbox.defaultReaction, "❤️")
+        await session.setDefaultReaction("🌘")
+        XCTAssertEqual(session.inbox.defaultReaction, "🌘")
+        await session.setDefaultReaction("hello")
+        XCTAssertEqual(session.inbox.defaultReaction, "🌘", "Only an emoji")
+        XCTAssertNotNil(session.alert)
+        let stored = try await b.state().defaultReaction
+        XCTAssertEqual(stored, "🌘")
+    }
+
     // MARK: Quota
 
     func testRefusedReactionWaitsWithoutHoldingBackOthers() async throws {
@@ -951,8 +965,8 @@ final class ReactionTests: XCTestCase {
         }
     }
 
-    // C holds B's text and reaction before the confirmation that lets it trust B.
-    func testReactionWaitsForAConfirmationLaterInTheSync() async throws {
+    // C gets B's text and reaction before the confirmation that B sent first.
+    func testReactionDoesNotWaitForAConfirmationLaterInTheSync() async throws {
         let all = try await phones()
         let (a, b, c) = (all[0], all[1], all[2])
         let id = try await a.service.create(title: "Club", peers: [b.id, c.id])
@@ -965,13 +979,10 @@ final class ReactionTests: XCTestCase {
         try await b.sync()
         let roster = try await b.state().audience(for: id)
         let text = try await post("Late", from: b, to: roster)
-        // C holds the first item already. Only its trust in B is still on the way.
         for reference in [early, text] { try await react(b, "👍", to: reference) }
         try await b.sync()
         let held = try await reactions(c, early)
         XCTAssertNil(held)
-        let before = try await c.state()
-        XCTAssertFalse(before.canMessage(b.id, in: .group(id)))
         await mail.listNewestFirst()
         try await c.sync()
         for reference in [early, text] {
@@ -981,7 +992,7 @@ final class ReactionTests: XCTestCase {
     }
 
     // C has A's text. B's check fails to load once, but B's reaction to that text does not.
-    func testReactionWaitsForAConfirmationThatFailedToLoad() async throws {
+    func testReactionDoesNotWaitForAConfirmationThatFailedToLoad() async throws {
         let all = try await phones()
         let (a, b, c) = (all[0], all[1], all[2])
         let id = try await a.service.create(title: "Club", peers: [b.id, c.id])
@@ -999,13 +1010,12 @@ final class ReactionTests: XCTestCase {
 
         await mail.hold(check)
         do { try await c.sync(); XCTFail("The check could not be read") } catch Relay.Failure.status(503) {}
-        let waiting = try await c.state()
-        XCTAssertFalse(waiting.canMessage(b.id, in: .group(id)))
-        XCTAssertEqual(waiting.heldEvents?.count, 1)
-        await mail.release()
-        try await c.sync()
         let shown = try await reactions(c, text)
         XCTAssertEqual(shown, [b.id: Reaction(emoji: "👍", revision: 1)])
+        await mail.release()
+        try await c.sync()
+        let compared = try await c.state().compared(by: b.id)
+        XCTAssertTrue(compared)
     }
 
     func testReactionIsHeldWhileItsItemCannotBeRead() async throws {
@@ -1602,7 +1612,7 @@ final class ReactionTests: XCTestCase {
         let reduced = try await a.state().audience(for: roster.id)
         try await a.service.replace(reduced, peers: [b.id, c.id, d.id])
         for phone in [d, c, b] { try await phone.service.refresh() }
-        // The mailbox has one key left for a new session, D's, so C and D stay unverified.
+        // C and D never compare.
         try await b.verify(c, in: roster.id)
         try await b.verify(d, in: roster.id)
         for phone in [b, c, d] { try await phone.sync() }
@@ -1636,12 +1646,10 @@ final class ReactionTests: XCTestCase {
         for phone in [b, c, d] { try await phone.sync() }
         try await react(d, "🔥", to: later)
         for phone in [d, a, b, c] { try await phone.sync() }
-        for phone in [a, b, d] {
+        for phone in all {
             let shown = try await reactions(phone, later)
             XCTAssertEqual(shown, [d.id: Reaction(emoji: "🔥", revision: 1)])
         }
-        let unverified = try await reactions(c, later)
-        XCTAssertNil(unverified)
     }
 
     func testGroupReactionWaitsForACurrentRosterAndStopsAtDeparture() async throws {

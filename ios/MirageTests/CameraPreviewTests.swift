@@ -150,6 +150,64 @@ final class CameraPreviewTests: XCTestCase {
     }
 
     @MainActor
+    func testAPinchLeavesTheLensUntilItsReadoutIsTapped() async throws {
+        let namespace = UUID()
+        defer {
+            DeviceKey(account: namespace.uuidString).rollbackCreation()
+            try? FileManager.default.removeItem(at: URL.applicationSupportDirectory.appending(path: namespace.uuidString))
+        }
+        let camera = Camera()
+        camera.synthetic = .capture
+        camera.useVideoStorage(in: try Vault(namespace: namespace))
+        await camera.start()
+        defer { camera.stop() }
+        camera.choose(lens: 2)
+        XCTAssertNil(camera.pinched)
+        camera.pinch(to: 1.7)
+        XCTAssertEqual(camera.zoom, 1.7)
+        XCTAssertEqual(camera.pinched, 1.7)
+        XCTAssertEqual(camera.lens, 2)
+        camera.pinch(to: 0.1)
+        XCTAssertEqual(camera.zoom, 0.5, "No wider than the widest lens")
+        camera.pinch(to: 500)
+        XCTAssertEqual(camera.zoom, 12)
+        camera.pinch(to: .nan)
+        XCTAssertEqual(camera.zoom, 12)
+        camera.endPinch()
+        XCTAssertEqual(camera.zoom, 2, "Back to the lens from before")
+        XCTAssertNil(camera.pinched)
+
+        camera.pinch(to: 3)
+        camera.pinch(to: 2)
+        XCTAssertNil(camera.pinched, "Exactly at the lens its button is back")
+        camera.pinch(to: 1.5)
+        try await camera.beginVideo(audio: false)
+        XCTAssertEqual(camera.zoom, 1.5)
+        camera.zoomVideo(travel: 268)
+        XCTAssertEqual(camera.zoom, 6)
+        camera.pinch(to: 4)
+        XCTAssertEqual(camera.zoom, 6, "A recording zooms by sliding")
+        camera.cancelVideo()
+        XCTAssertEqual(camera.zoom, 1.5, "A recording goes back to where it began")
+        camera.choose(lens: 1)
+        XCTAssertNil(camera.pinched)
+        camera.pinch(to: 3)
+        await camera.flip()
+        XCTAssertNil(camera.pinched)
+        XCTAssertEqual(camera.zoom, 1)
+        camera.pinch(to: 2.5)
+        XCTAssertEqual(camera.zoom, 2.5, "The front camera has one lens and zooms too")
+    }
+
+    func testAPinchReachesThreeTimesTheLongestLens() {
+        let triple = LensZoom(multiplier: 0.5, switchOvers: [2, 8], native: [4], maximum: 100)
+        XCTAssertEqual(triple.range(minimum: 1, maximum: 100), 0.5...12)
+        XCTAssertEqual(triple.range(minimum: 1, maximum: 10), 0.5...5, "No further than the device goes")
+        XCTAssertEqual(LensZoom.single.range(minimum: 1, maximum: 16), 1...6)
+        XCTAssertEqual(LensZoom.single.range(minimum: 1, maximum: 1), 1...1)
+    }
+
+    @MainActor
     func testLightingAndZoomDoNotLeakIntoAnotherCapture() async throws {
         let namespace = UUID()
         defer {

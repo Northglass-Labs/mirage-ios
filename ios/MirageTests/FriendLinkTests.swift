@@ -51,41 +51,44 @@ final class FriendLinkTests: XCTestCase {
         }
     }
 
-    func testALinkCanCarryAName() throws {
-        let plain = try FriendLink.parse(url, origin: origin, now: issued)
-        XCTAssertNil(plain.name)
-        XCTAssertEqual(try plain.url(origin: origin), url, "Without a name nothing changed")
-        for name in ["Al", "Zoë", "Maya Chen", "山田 🌙", String(repeating: "é", count: 45)] {
-            let link = try FriendLink(issuer: plain.issuer, name: name, now: issued)
-            let read = try FriendLink.parse(link.url(origin: origin), origin: origin, now: issued)
-            XCTAssertEqual(read.name, name)
-            XCTAssertEqual(read.challenge, link.challenge)
-            XCTAssertEqual(read.issuer, link.issuer)
-        }
-        // It is only a suggestion. A bad one doesn't spoil the link.
-        for name in ["", " Al", "A\nB", String(repeating: "A", count: 46), String(repeating: "🏳️", count: 40)] {
-            XCTAssertNil(try FriendLink(issuer: plain.issuer, name: name, now: issued).name)
-        }
-        for bytes in [[0xff], Array("A\nB".utf8), Array(repeating: 65, count: 300)] as [[UInt8]] {
-            var payload = try XCTUnwrap(Data(base64Encoded: encoded.replacingOccurrences(of: "-", with: "+")
-                .replacingOccurrences(of: "_", with: "/") + "=="))
-            payload.append(contentsOf: bytes)
-            let text = payload.base64EncodedString().replacingOccurrences(of: "+", with: "-")
-                .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
-            let link = try FriendLink.parse(try XCTUnwrap(URL(string: "https://test.invalid/add#v1." + text)),
-                                            origin: origin, now: issued)
-            XCTAssertNil(link.name)
-        }
+    private func link(tail: some Sequence<UInt8>) throws -> FriendLink {
+        var payload = try XCTUnwrap(Data(base64Encoded: encoded.replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/") + "=="))
+        payload.append(contentsOf: tail)
+        let text = payload.base64EncodedString().replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+        return try FriendLink.parse(try XCTUnwrap(URL(string: "https://test.invalid/add#v1." + text)),
+                                    origin: origin, now: issued)
     }
 
-    func testTheNameOneUsedBeforeComesFirst() async throws {
-        let pairing = try await phone()
-        let link = try FriendLink(issuer: Card(id: UUID(), identityKey: Data(repeating: 5, count: 33)), name: "Al", now: issued)
-        var state = try await pairing.vault.inspect { state, _ in state }
-        XCTAssertEqual(FriendRequests(state).startingName(for: link), "Al")
-        XCTAssertEqual(FriendRequests(state).startingName(for: nil), "")
-        state.friendRequestName = "Alexandra"
-        XCTAssertEqual(FriendRequests(state).startingName(for: link), "Alexandra")
+    func testALinkSaysWhoItIsFrom() throws {
+        let plain = try FriendLink.parse(url, origin: origin, now: issued)
+        XCTAssertNil(plain.username)
+        XCTAssertEqual(try plain.url(origin: origin), url, "Without a name nothing changed")
+        for name in ["Al", "Zoë", "Maya Chen", "山田 🌙", String(repeating: "é", count: 45)] {
+            let link = try FriendLink(issuer: plain.issuer, username: name, now: issued)
+            let shared = try link.url(origin: origin)
+            let read = try FriendLink.parse(shared, origin: origin, now: issued)
+            XCTAssertEqual(read.username, name)
+            XCTAssertEqual(read.challenge, link.challenge)
+            XCTAssertEqual(read.issuer, link.issuer)
+
+            // Build 9 took whatever follows the fixed part for the name of the person who opens the
+            // link, if it was a valid one.
+            let text = shared.absoluteString.dropFirst("https://test.invalid/add#v1.".count)
+                .replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+            let bytes = try XCTUnwrap(Data(base64Encoded: text + String(repeating: "=", count: (4 - text.count % 4) % 4)))
+            XCTAssertFalse(FriendLink.isValidName(try XCTUnwrap(String(bytes: bytes.dropFirst(97), encoding: .utf8))))
+        }
+        // A bad one doesn't spoil the link.
+        for name in ["", " Al", "A\nB", String(repeating: "A", count: 46), String(repeating: "🏳️", count: 40)] {
+            XCTAssertNil(try FriendLink(issuer: plain.issuer, username: name, now: issued).username)
+        }
+        for bytes in [[1, 0xff], [1] + Array("A\nB".utf8), [1] + Array(repeating: 65, count: 300), [1]] as [[UInt8]] {
+            XCTAssertNil(try link(tail: bytes).username)
+        }
+        XCTAssertEqual(try link(tail: [1] + Array("Al".utf8)).username, "Al")
+        XCTAssertNil(try link(tail: Array("Al".utf8)).username, "In Build 9 that was a name for the friend")
     }
 
     func testOnlyCanonicalFragmentAccepted() throws {
@@ -141,7 +144,8 @@ final class FriendLinkTests: XCTestCase {
 
     func testIssuePersistsOnlyDigestAndMetadataBeforeReturning() async throws {
         let pairing = try await phone()
-        let shared = try await pairing.issueLink(now: issued, label: "  Private label  ")
+        try await pairing.setUsername("  Avery ")
+        let shared = try await pairing.issueLink(now: issued, note: "  Private note  ")
         let link = try FriendLink.parse(shared, origin: origin, now: issued)
         let relaunched = try Vault(namespace: namespace)
         let state = try await relaunched.inspect { state, _ in state }
@@ -150,12 +154,12 @@ final class FriendLinkTests: XCTestCase {
         XCTAssertEqual(link.issuer, invite.issuer)
         XCTAssertEqual(invite.issuedAt, issued)
         XCTAssertEqual(invite.expiresAt, issued + 86_400_000)
-        XCTAssertEqual(invite.label, "Private label")
+        XCTAssertEqual(invite.label, "Private note")
         XCTAssertEqual(invite.challengeDigest, Data(SHA256.hash(data: link.challenge)))
         let bytes = try PropertyListEncoder().encode(state)
         XCTAssertNil(bytes.range(of: link.challenge))
         XCTAssertNil(bytes.range(of: Data(shared.absoluteString.utf8)))
-        XCTAssertEqual(link.name, "Private label")
+        XCTAssertEqual(link.username, "Avery", "The note stays on this phone")
         XCTAssertTrue(state.contacts.isEmpty)
     }
 
@@ -235,8 +239,8 @@ final class FriendLinkTests: XCTestCase {
             } catch Pairing.Failure.invalidInvite {}
         }
         do {
-            _ = try await pairing.issueLink(now: issued, label: String(repeating: "A", count: 46))
-            XCTFail("Oversized private label")
+            _ = try await pairing.issueLink(now: issued, note: String(repeating: "A", count: 46))
+            XCTFail("Oversized note")
         } catch Pairing.Failure.invalidInvite {}
     }
 

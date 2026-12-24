@@ -30,6 +30,7 @@ struct GroupPacket: Codable, Sendable {
     var reply: ItemReference?
     /// The group's icon as the sender knows it, for anyone who missed a change.
     var icon: GroupEmoji?
+    var name: Username?
 
     func validate(expected: GroupMessageContext, receipt: GroupReceipt, envelope: Envelope,
                   now: Int64) throws -> (ChatItem.Content, ChatPolicy?, Snap?) {
@@ -109,6 +110,7 @@ extension LocalState {
             noteDelivered(localID, now: now)
             adopt(decoded.icon, for: receipt.groupID, from: peer, now: now)
         }
+        adopt(decoded.name, from: peer, now: now)
         records = try engine.records()
         receipts[message] = max(receipts[message] ?? 0, receipt.expiresAt)
         receipts[.delivery(sender: peer, id: receipt.deliveryID)] = receipt.expiresAt
@@ -132,10 +134,10 @@ extension GroupState {
         let context = GroupMessageContext(groupID: proof.groupID, revision: receipt.revision,
                                           messageID: receipt.messageID, sender: proof.sender, owner: proof.recipient)
         if active, context.matches(roster) {
-            return context.verified(by: contact, proofs: proofs) ? context : nil
+            return context.matches(contact) ? context : nil
         }
-        guard let index = archivedIndex(for: proof, revision: receipt.revision, now: now),
-              context.verified(by: contact, proofs: previous[index].proofs) else { return nil }
+        guard archivedIndex(for: proof, revision: receipt.revision, now: now) != nil,
+              context.matches(contact) else { return nil }
         return context
     }
 }

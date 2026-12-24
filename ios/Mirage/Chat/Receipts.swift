@@ -152,7 +152,7 @@ struct Quote: View {
 
     var body: some View {
         HStack(spacing: 9) {
-            RoundedRectangle(cornerRadius: 1.5).fill(bright ? Color.ink.opacity(0.7) : .glow).frame(width: 3)
+            RoundedRectangle(cornerRadius: 1.5).fill(bright ? Color.onGlow.opacity(0.7) : .glow).frame(width: 3)
             VStack(alignment: .leading, spacing: 2) {
                 if let original, let name {
                     Text(verbatim: name).font(.footnote.bold()).lineLimit(1)
@@ -172,7 +172,7 @@ struct Quote: View {
         }
         .padding(.trailing, 8)
         .fixedSize(horizontal: false, vertical: true)
-        .background((bright ? Color.ink : .white).opacity(0.13), in: RoundedRectangle(cornerRadius: 10))
+        .background(bright ? Color.black.opacity(0.13) : .primary.opacity(0.1), in: RoundedRectangle(cornerRadius: 10))
         .clipShape(RoundedRectangle(cornerRadius: 10))
         .accessibilityElement(children: .combine)
         .task(id: PictureID(item: original?.id, generation: session.viewer.generation, seen: original?.isUnread == false)) {
@@ -246,52 +246,39 @@ struct MessageDetails: View {
         let reactors = Reactor.list(item, me: session.inbox.card?.id, name: name)
         NavigationStack {
             TimelineView(.periodic(from: .now, by: 15)) { context in
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 22) {
-                        VStack(alignment: .leading, spacing: 14) {
-                            fact("Sent", MessageTime.full(item.sent, now: context.date))
-                            if let deadline = item.deadline {
-                                fact("Disappears in", MessageTime.left(until: deadline, now: context.date))
-                            } else {
-                                fact("Disappears", "No deletion")
-                            }
+                List {
+                    Section {
+                        LabeledContent("Sent", value: MessageTime.full(item.sent, now: context.date))
+                        if let deadline = item.deadline {
+                            LabeledContent("Disappears In", value: MessageTime.left(until: deadline, now: context.date))
+                        } else {
+                            LabeledContent("Disappears", value: "No deletion")
                         }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(16).background(Color.lagoon.opacity(0.5), in: RoundedRectangle(cornerRadius: 20))
-                        section(item.isSnap ? "Opened by" : "Read by", .read, people.read, now: context.date)
-                        section("Delivered to", .delivered, people.delivered, now: context.date)
-                        section("Sent to", .sent, people.sent, now: context.date)
-                        section("Waiting to send", .sending, people.waiting, now: context.date)
-                        section("Not sent", .failed, people.failed, now: context.date)
-                        if !reactors.isEmpty {
-                            group("Reactions") {
-                                ForEach(reactors) { person in
-                                    row(person.name) { EmojiMark(emoji: person.emoji).font(.title3) }
-                                }
+                    }
+                    section(item.isSnap ? "Opened By" : "Read By", .read, people.read, now: context.date)
+                    section("Delivered To", .delivered, people.delivered, now: context.date)
+                    section("Sent To", .sent, people.sent, now: context.date)
+                    section("Waiting to Send", .sending, people.waiting, now: context.date)
+                    section("Not Sent", .failed, people.failed, now: context.date)
+                    if !reactors.isEmpty {
+                        Section("Reactions") {
+                            ForEach(reactors) { person in
+                                row(person.name) { EmojiMark(emoji: person.emoji).font(.title3) }
                             }
                         }
                     }
-                    .padding(20)
                 }
+                .listPage()
             }
-            .background(Color.ink.ignoresSafeArea())
-            .navigationTitle("Message details").navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() } } }
+            .navigationTitle("Message Details").navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { CloseButton { dismiss() } } }
         }
         .presentationDetents([.medium, .large])
     }
 
-    private func fact(_ title: String, _ value: String) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(title).font(.headline)
-            Text(value).font(.subheadline).foregroundStyle(Color.muted)
-        }
-        .accessibilityElement(children: .combine)
-    }
-
     @ViewBuilder private func section(_ title: String, _ stage: ChatItem.Stage, _ people: [Person], now: Date) -> some View {
         if !people.isEmpty {
-            group(title, stage) {
+            Section {
                 ForEach(people) { person in
                     row(person.name) {
                         if let at = person.at {
@@ -299,31 +286,23 @@ struct MessageDetails: View {
                         }
                     }
                 }
+            } header: {
+                HStack(spacing: 6) {
+                    Text(title)
+                    StageMark(stage: stage)
+                }
+                .accessibilityElement(children: .combine)
             }
-        }
-    }
-
-    private func group(_ title: String, _ stage: ChatItem.Stage? = nil,
-                       @ViewBuilder rows: () -> some View) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 7) {
-                Text(title).font(.headline)
-                if let stage { StageMark(stage: stage, size: 15) }
-            }
-            .accessibilityElement(children: .combine).accessibilityAddTraits(.isHeader)
-            VStack(spacing: 0) { rows() }
-                .background(Color.lagoon.opacity(0.5), in: RoundedRectangle(cornerRadius: 20))
         }
     }
 
     private func row(_ name: String, @ViewBuilder trailing: () -> some View) -> some View {
         HStack(spacing: 12) {
-            Initials(name: name)
-            Text(verbatim: name).font(.body.weight(.medium))
+            Initials(name: name, diameter: 40)
+            Text(verbatim: name)
             Spacer(minLength: 8)
             trailing()
         }
-        .padding(.horizontal, 14).padding(.vertical, 9)
         .accessibilityElement(children: .combine)
     }
 }

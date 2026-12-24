@@ -83,15 +83,18 @@ struct VideoDescriptor: Codable, Equatable, Sendable {
     let openToken: UUID?
     /// Absent without text, so a clip for Build 6 looks as it always did.
     let caption: SnapCaption?
+    /// Build 9 and older show the video without it.
+    let drawing: SnapDrawing?
     /// As on a photo. A video that Build 6 queued was sealed then, so it never has this.
     let takesSaveNotices: Bool?
 
     init(manifest: VideoManifest, key: Data, sender: Card, recipient: Card, context: GroupMessageContext?,
          messageID: UUID, deliveryID: UUID, issuedAt: Int64, expiresAt: Int64, quality: VideoQuality,
          hasAudio: Bool, durationMS: Int, retention: Retention, playback: VideoPlayback, policy: ChatPolicy?,
-         openToken: UUID? = nil, caption: SnapCaption? = nil) {
+         openToken: UUID? = nil, caption: SnapCaption? = nil, drawing: SnapDrawing? = nil) {
         version = 1
         self.caption = caption
+        self.drawing = drawing
         takesSaveNotices = retention == .saved ? true : nil
         self.openToken = openToken
         self.manifest = manifest

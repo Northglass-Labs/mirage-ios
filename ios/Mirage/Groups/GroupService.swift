@@ -53,7 +53,8 @@ struct GroupService: Sendable {
                   expected != nil || peers.count >= 2 else { throw Failure.invalidSelection }
             var generations: [UUID: UUID] = [:]
             for peer in peers {
-                guard let contact = state.contacts[peer], contact.trusted(in: id) else { throw Failure.invalidSelection }
+                guard let contact = state.contacts[peer], contact.trusted(in: id) || contact.belongs(to: expected)
+                else { throw Failure.invalidSelection }
                 generations[peer] = contact.suspensionGeneration
             }
             return (account, generations)
@@ -74,7 +75,7 @@ struct GroupService: Sendable {
             var members = [expected?.member(me.id) ?? GroupMember(card: me, period: UUID())]
             var pins: [UUID: Data] = [:]
             for peer in peers {
-                guard let contact = state.contacts[peer], contact.card.id == peer, contact.trusted(in: id),
+                guard let contact = state.contacts[peer], contact.card.id == peer, contact.trusted(in: id) || contact.belongs(to: expected),
                       contact.suspensionGeneration == generations[peer] else { throw Pairing.Failure.identityChanged }
                 pins[peer] = contact.card.identityKey
                 if let old = expected?.member(peer) {
@@ -86,8 +87,12 @@ struct GroupService: Sendable {
             }
             let roster = GroupAudience(id: id, revision: revision, members: members, policy: expected?.policy ?? .initial)
             let engine = SignalEngine(id: me.id, records: state.records, pins: pins)
+            let names = Dictionary(uniqueKeysWithValues: members.compactMap { member -> (UUID, String)? in
+                let name = member.id == me.id ? state.username : state.usernames?[member.id]
+                return name.flatMap { FriendLink.canCarry($0.name) ? (member.id, $0.name) : nil }
+            })
             func introduction(_ target: UUID) -> GroupIntroduction {
-                GroupIntroduction(creator: me.id, recipient: target, title: name, roster: roster, icon: icon)
+                GroupIntroduction(creator: me.id, recipient: target, title: name, roster: roster, icon: icon, names: names)
             }
             var copies: [String: ControlPacket] = [:]
             for peer in peers {
@@ -141,7 +146,7 @@ struct GroupService: Sendable {
             guard try state.enrolled().card == account.card, change.owner == account.card,
                   state.pendingGroupChanges?[id]?.request.changeID == request.changeID else { throw Failure.conflict }
             return change.generations.allSatisfy { peer, generation in
-                state.contacts[peer]?.suspensionGeneration == generation && state.contacts[peer]?.trusted(in: id) == true
+                state.contacts[peer]?.suspensionGeneration == generation && state.contacts[peer]?.changed == false
             }
         }
         guard valid else {
@@ -295,6 +300,11 @@ struct GroupService: Sendable {
         if !accepted { throw Pairing.Failure.identityChanged }
         return result
     }
+}
+
+private extension Contact {
+    /// Only a friend can be added. Someone who is in the group already stays, whatever became of the friendship.
+    func belongs(to group: GroupAudience?) -> Bool { !changed && group?.member(card.id)?.card == card }
 }
 
 private extension LocalState {

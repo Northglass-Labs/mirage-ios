@@ -179,7 +179,7 @@ extension PushNames {
         next.friends = Dictionary(inbox.friends.map { ($0.id, $0.name) }) { $1 }
         next.groups = Dictionary(inbox.groups.filter(\.active).map { ($0.id, $0.title) }) { $1 }
         next.members = inbox.memberNames
-        next.approved = Set(inbox.requests.confirming.map(\.peer.id))
+        next.asked = inbox.requests.asked.filter { id, _ in !inbox.friends.contains { $0.id == id && $0.canSend } }
         return next
     }
 

@@ -95,9 +95,9 @@ final class CameraFramingTests: XCTestCase {
 
         app = launch("videoLightDenied")
         app.buttons["Take photo"].press(forDuration: 0.85)
-        XCTAssertTrue(app.buttons["Record without sound"].waitForExistence(timeout: 5))
-        app.buttons["Record without sound"].tap()
-        XCTAssertTrue(app.buttons["Video without sound"].waitForExistence(timeout: 4))
+        XCTAssertTrue(app.buttons["Record Without Sound"].waitForExistence(timeout: 5))
+        app.buttons["Record Without Sound"].tap()
+        XCTAssertTrue(app.buttons["Video Without Sound"].waitForExistence(timeout: 4))
         let silent = try record(app, name: "SilentLightReview")
         let speaker = app.buttons["No audio"]
         XCTAssertFalse(speaker.isEnabled)

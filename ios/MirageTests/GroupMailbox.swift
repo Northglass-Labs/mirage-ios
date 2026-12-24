@@ -28,7 +28,7 @@ struct GroupPhone: Sendable {
 actor GroupMailbox {
     typealias Object = [String: Any]
 
-    private var keys: [String: PublicBundle] = [:]
+    private var keys: [String: [PublicBundle]] = [:]
     private var snapshots: [String: Object] = [:]
     private var staleRead: Object?
     private var changes: [String: Data] = [:]
@@ -61,8 +61,8 @@ actor GroupMailbox {
         var phones: [GroupPhone] = []
         for index in namespaces.indices {
             let engine = index == 0 ? owner : engines[index]
-            let key = try engine.bootstrap()
-            keys[key.owner] = key
+            // Each one-time key opens one session, as with a real relay.
+            keys[ids[index].relayID] = try (0..<6).map { _ in try engine.bootstrap() }
             let records = try engine.records()
             let vault = try Vault(namespace: namespaces[index])
             try await vault.transaction { state in
@@ -112,7 +112,9 @@ actor GroupMailbox {
         }
         switch path {
         case "/v1/count": return try json(["count": 16])
-        case "/v1/claim": return (200, try JSONEncoder().encode(keys[body["id"] as! String]))
+        case "/v1/claim":
+            if faults.remove("noKeys") != nil { return (409, Data()) }
+            return (200, try JSONEncoder().encode(keys[body["id"] as! String]!.removeFirst()))
         case "/v1/group-list":
             if faults.remove("list") != nil { throw URLError(.timedOut) }
             if faults.remove("omit") != nil { return try json(["capacity": capacity, "entries": []]) }
@@ -265,5 +267,13 @@ actor GroupMailbox {
         default: throw URLError(.badURL)
         }
         return (204, Data())
+    }
+}
+
+extension Pairing {
+    /// Someone who has just chosen a username asks to connect.
+    func request(_ link: FriendLink, name: String) async throws {
+        try await setUsername(name)
+        try await request(link)
     }
 }

@@ -36,10 +36,10 @@ final class AlertsTests: XCTestCase {
 
     func testNotificationsSayWhoAndWhereWithoutTheMessage() throws {
         var names = PushNames(key: Data(0..<32))
-        func shown(_ note: PushNames.Note) -> [String] {
+        func shown(_ note: PushNames.Note, first: Bool = true) -> [String] {
             let content = UNMutableNotificationContent()
             (content.title, content.body) = ("Mirage", "New message")
-            names.describe(note, in: content)
+            names.describe(note, first: first, in: content)
             return [content.title, content.body, content.threadIdentifier]
         }
         let text = PushNames.Note(sender: sender, media: false), photo = PushNames.Note(sender: sender, media: true)
@@ -48,18 +48,33 @@ final class AlertsTests: XCTestCase {
         XCTAssertEqual(shown(text), ["Mirage", "New friend request", sender.uuidString])
         XCTAssertEqual(shown(photo), ["Mirage", "New message", sender.uuidString])
         XCTAssertEqual(shown(post), ["Mirage", "New message", group.uuidString])
-        names.approved = [sender]
-        XCTAssertEqual(shown(text), ["Mirage", "New message", sender.uuidString], "Approved, but not yet confirmed")
+        names.members = [sender: "Avery"]
+        XCTAssertEqual(shown(text), ["Avery", "New friend request", sender.uuidString], "Someone from a group")
+        names.members = [:]
+        names.asked = [sender: "Avery"]
+        XCTAssertEqual(shown(text), ["Avery", "Accepted your friend request", sender.uuidString])
+        XCTAssertEqual(shown(text, first: false), ["Avery", "New message", sender.uuidString])
+        XCTAssertEqual(shown(photo), ["Avery", "Sent a photo or video", sender.uuidString])
+        names.asked = nil
         names.friends = [sender: "Avery"]
         names.groups = [group: "Trip"]
         XCTAssertEqual(shown(text), ["Avery", "New message", sender.uuidString])
         XCTAssertEqual(shown(photo), ["Avery", "Sent a photo or video", sender.uuidString])
+        for (video, words) in [(false, "Sent a photo"), (true, "Sent a video")] {
+            let note = try JSONDecoder().decode(PushNames.Note.self, from: Data("""
+            {"sender":"\(sender.uuidString.lowercased())","media":true,"video":\(video)}
+            """.utf8))
+            XCTAssertEqual(shown(note), ["Avery", words, sender.uuidString])
+        }
         XCTAssertEqual(shown(post), ["Trip", "New message", group.uuidString])
         names.members = [sender: "Avery"]
         XCTAssertEqual(shown(post), ["Trip", "Avery: New message", group.uuidString])
 
         try names.save(to: file)
         XCTAssertEqual(PushNames.load(from: file), names)
+        // The file that Build 9 left has a field this build no longer reads.
+        try Data(#"{"key":"AAAA","friends":[],"members":[],"groups":[],"approved":["\#(sender.uuidString)"]}"#.utf8).write(to: file)
+        XCTAssertEqual(PushNames.load(from: file)?.key, Data(count: 3))
         XCTAssertEqual(try file.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup, true)
     }
 

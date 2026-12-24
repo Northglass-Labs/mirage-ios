@@ -184,7 +184,7 @@ private extension LocalState {
         func changed(_ peer: UUID) -> Bool {
             let before = previous.contacts[peer], after = contacts[peer]
             return before?.card != after?.card || before?.changed != after?.changed ||
-                before?.suspensionGeneration != after?.suspensionGeneration || before?.canSend != after?.canSend
+                before?.suspensionGeneration != after?.suspensionGeneration
         }
         switch thread {
         case .direct(let peer):
@@ -192,8 +192,7 @@ private extension LocalState {
         case .group(let id):
             guard let old = previous.groups[id], let group = groups[id],
                   old.active == group.active, old.roster.id == group.roster.id,
-                  old.roster.revision == group.roster.revision, old.roster.members == group.roster.members,
-                  old.proofs == group.proofs else { return false }
+                  old.roster.revision == group.roster.revision, old.roster.members == group.roster.members else { return false }
             // A departed author can still have an open saved copy, long after
             // their short-lived delivery roster has been pruned.
             for peer in previous.contacts.keys where changed(peer) {

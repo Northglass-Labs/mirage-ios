@@ -129,9 +129,27 @@ struct ZoomSurface: UIViewRepresentable {
             return true
         }
 
-        // The pages of the home screen would follow a swipe that starts here.
         override func gestureRecognizerShouldBegin(_ recognizer: UIGestureRecognizer) -> Bool {
             !(recognizer is UIPanGestureRecognizer)
+        }
+
+        // Leaving the camera would lose the clip, so nothing may change the page or go back meanwhile.
+        private var paused: [UIGestureRecognizer] = []
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            for swipe in paused { swipe.isEnabled = true }
+            paused = window == nil ? [] : swipes.filter(\.isEnabled)
+            for swipe in paused { swipe.isEnabled = false }
+        }
+
+        private var swipes: [UIGestureRecognizer] {
+            sequence(first: self as UIResponder, next: \.next).flatMap { responder -> [UIGestureRecognizer?] in
+                if let pages = responder as? UIScrollView { return [pages.panGestureRecognizer] }
+                guard let stack = responder as? UINavigationController else { return [] }
+                guard #available(iOS 26, *) else { return [stack.interactivePopGestureRecognizer] }
+                return [stack.interactivePopGestureRecognizer, stack.interactiveContentPopGestureRecognizer]
+            }.compactMap(\.self)
         }
 
         override func accessibilityIncrement() { move(RecordingZoom.travel / 6) }
@@ -179,6 +197,64 @@ struct LensPicker: View {
         .dynamicTypeSize(...DynamicTypeSize.xxLarge)
         .animation(.snappy(duration: 0.2), value: camera.lens)
         .sensoryFeedback(.selection, trigger: camera.lens)
+    }
+}
+
+/// Takes the place of the lens buttons once a pinch has left them. A tap goes back to the lens.
+struct ZoomReadout: View {
+    let camera: Camera
+
+    var body: some View {
+        Button { withAnimation(.snappy(duration: 0.2)) { camera.endPinch() } } label: {
+            Text(LensZoom.text(camera.zoom))
+                .font(.subheadline.bold().monospacedDigit()).foregroundStyle(Color.glow)
+                .padding(.horizontal, 14).frame(minWidth: 58, minHeight: 36)
+                .background(.black.opacity(0.72), in: Capsule())
+                .frame(minHeight: 44).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .dynamicTypeSize(...DynamicTypeSize.xxLarge)
+        .accessibilityLabel("Zoom").accessibilityValue(LensZoom.text(camera.zoom))
+        .accessibilityHint("Goes back to \(LensZoom.text(camera.lens))")
+    }
+}
+
+/// Pinching the viewfinder. The pages behind it hold still meanwhile.
+struct PinchZoom: UIGestureRecognizerRepresentable {
+    let camera: Camera
+    let enabled: Bool
+
+    @MainActor final class Coordinator {
+        var start: CGFloat = 1
+        var paused: [UIGestureRecognizer] = []
+
+        func resume() {
+            for pan in paused { pan.isEnabled = true }
+            paused = []
+        }
+    }
+
+    func makeCoordinator(converter: CoordinateSpaceConverter) -> Coordinator { Coordinator() }
+    func makeUIGestureRecognizer(context: Context) -> UIPinchGestureRecognizer { UIPinchGestureRecognizer() }
+
+    func updateUIGestureRecognizer(_ pinch: UIPinchGestureRecognizer, context: Context) {
+        if pinch.isEnabled != enabled { pinch.isEnabled = enabled }
+    }
+
+    func handleUIGestureRecognizerAction(_ pinch: UIPinchGestureRecognizer, context: Context) {
+        let state = context.coordinator
+        switch pinch.state {
+        case .began:
+            state.start = camera.zoom
+            state.resume()
+            let pages = sequence(first: pinch.view, next: { $0?.superview }).compactMap { ($0 as? UIScrollView)?.panGestureRecognizer }
+            state.paused = pages.filter(\.isEnabled)
+            for pan in state.paused { pan.isEnabled = false }
+            camera.pinch(to: state.start * pinch.scale)
+        case .changed: camera.pinch(to: state.start * pinch.scale)
+        case .ended, .cancelled, .failed: state.resume()
+        default: break
+        }
     }
 }
 

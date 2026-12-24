@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import SignalKit
 import Synchronization
@@ -399,7 +400,7 @@ final class VideoExchangeTests: XCTestCase {
         XCTAssertEqual(parts, [0])
     }
 
-    func testRejectedReceiptFailsDependentDirectAndGroupVideoEvenDuringBackoff() async throws {
+    func testRejectedReceiptFailsDirectVideoEvenDuringBackoffButNotTheirGroups() async throws {
         let (owner, issuer, requester) = try await setup()
         let group = try await owner.service.create(title: "Club", peers: [issuer.id, requester.id])
         try await issuer.service.refresh()
@@ -422,11 +423,13 @@ final class VideoExchangeTests: XCTestCase {
         try await requester.sync()
         let failed = try await requester.state()
         XCTAssertEqual(failed.history[direct.assetID]?.status, .failed)
-        XCTAssertEqual(failed.history[clip.assetID]?.progress?.failed, 2)
-        XCTAssertTrue(failed.videoOutbox.isEmpty)
-        XCTAssertTrue(failed.videoAssets.isEmpty)
+        XCTAssertNil(failed.videoOutbox[direct.assetID])
+        XCTAssertNil(failed.videoAssets[direct.assetID])
+        try await drain(requester)
+        let sent = try await requester.state()
+        XCTAssertEqual(sent.history[clip.assetID]?.progress?.sent, 2)
         let commits = await mail.commits
-        XCTAssertTrue(commits.isEmpty)
+        XCTAssertEqual(commits.count, 1)
     }
 
     func testDeliveryDigestVectors() throws {
@@ -1782,6 +1785,48 @@ final class VideoExchangeTests: XCTestCase {
         }
     }
 
+    func testADrawingArrivesAndStaysOutOfRequests() async throws {
+        let (a, b, _) = try await setup()
+        let lines = [SnapDrawing.Stroke(color: [255, 59, 48], width: 0.01, points: [CGPoint(x: 0.1, y: 0.2), CGPoint(x: 0.4, y: 0.8)])]
+        let drawing = try XCTUnwrap(SnapDrawing(lines))
+        let clip = try seal(a)
+        _ = try await a.exchange.sendVideo(
+            clip, draft: VideoMetadata(quality: .uhd30, durationMS: 2_345, hasAudio: true, drawing: drawing), to: .direct(b.id),
+            playback: .loop, retention: .saved, expectedPolicy: .initial, audience: nil)
+        try await drain(a)
+        try await drain(b)
+        let sent = try await a.state().videos[clip.assetID]
+        let received = try await b.state().videos.values.first { $0.key == clip.key }
+        XCTAssertEqual(sent?.drawing, drawing, "The sender sees it too")
+        XCTAssertEqual(received?.drawing, drawing)
+        let secret = try XCTUnwrap(String(data: JSONEncoder().encode(drawing), encoding: .utf8)).filter { $0 != "\"" }
+        let requests = await mail.requests
+        XCTAssertFalse(requests.isEmpty)
+        for request in requests {
+            for word in [secret, "drawing"] { XCTAssertNil(request.range(of: Data(word.utf8)), word) }
+        }
+    }
+
+    func testTheLongestVideoWithTheMostTextAndLinesFitsOneMessage() async throws {
+        let (a, b, _) = try await setup()
+        let line = SnapDrawing.Stroke(color: [255, 59, 48], width: 0.01, points: [CGPoint(x: 0.1, y: 0.2), CGPoint(x: 0.4, y: 0.8)])
+        let drawing = try XCTUnwrap(SnapDrawing(Array(repeating: line, count: (SnapDrawing.maximumBytes - 1) / 15)))
+        XCTAssertGreaterThan(try JSONEncoder().encode(drawing).count, SnapDrawing.maximumBytes * 4 / 3 - 40, "Nearly full")
+        let caption = try XCTUnwrap(SnapCaption(text: String(repeating: "👩‍👩‍👧‍👦", count: 200), y: 0.5))
+        let parts = (0..<VideoManifest.maximumParts).map {
+            VideoManifest.Part(index: $0, size: VideoManifest.partSize, digest: Data(SHA256.hash(data: Data([UInt8($0)]))))
+        }
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        let descriptor = VideoDescriptor(
+            manifest: VideoManifest(parts: parts), key: Data(repeating: 3, count: 32), sender: a.card, recipient: b.card, context: nil,
+            messageID: UUID(), deliveryID: UUID(), issuedAt: now, expiresAt: now + Snap.lifetimeMilliseconds, quality: .hd30,
+            hasAudio: true, durationMS: 480_000, retention: .saved, playback: .loop, policy: .initial, openToken: UUID(),
+            caption: caption, drawing: drawing)
+        let engine = SignalEngine(id: a.id, records: try await a.state().records, pins: [b.id: b.card.identityKey])
+        // A group adds less than 1 KB.
+        XCTAssertLessThan(try descriptor.sealed(by: engine).packet.count, 65_536 - 2_048)
+    }
+
     func testInvalidTextRejectsTheVideo() async throws {
         let (b, a, _) = try await setup()
         _ = try await b.exchange.sendText("hello", to: a.id, expectedPolicy: .initial)
@@ -2020,7 +2065,7 @@ final class VideoExchangeTests: XCTestCase {
         let copy = try XCTUnwrap(received.videos.values.first)
         XCTAssertEqual(copy.key, clip.key)
         XCTAssertEqual(copy.context?.owner, roster.member(issuer.id))
-        XCTAssertFalse(received.canTransferVideo(to: sender.id))
+        XCTAssertEqual(received.friendWaits?.count, 1, "They never confirmed")
     }
 
     func testReceivedVideoReceiptSurvivesSpentKeyAndDoesNotChangeReplayPolicy() async throws {

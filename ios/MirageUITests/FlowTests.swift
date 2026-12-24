@@ -56,7 +56,7 @@ final class FlowTests: XCTestCase {
         XCTAssertTrue(app.staticTexts["You set the chat timer to 7 days"].exists)
         XCTAssertTrue(app.staticTexts["24 hours"].exists)
         second.press(forDuration: 0.7)
-        app.buttons["Delete from this iPhone"].tap()
+        app.buttons["Delete from This iPhone"].tap()
         XCTAssertTrue(second.waitForNonExistence(timeout: 4))
         XCTAssertTrue(app.staticTexts["Hello River"].exists)
         app.buttons["Verified"].tap()
@@ -99,7 +99,7 @@ final class FlowTests: XCTestCase {
         snapshot("PhotoSent")
         XCTAssertFalse(app.buttons["Open view once"].exists)
         timed.press(forDuration: 0.7)
-        app.buttons["Delete from this iPhone"].tap()
+        app.buttons["Delete from This iPhone"].tap()
         XCTAssertTrue(timed.waitForNonExistence(timeout: 4))
         XCTAssertFalse(app.images["Opened snap"].exists)
         app.navigationBars.buttons.firstMatch.tap()
@@ -179,11 +179,11 @@ final class FlowTests: XCTestCase {
         XCTAssertTrue(app.buttons["Open Settings"].waitForExistence(timeout: 6))
         XCTAssertTrue(app.buttons["Camera"].isSelected)
         app.swipeRight()
-        XCTAssertTrue(app.buttons["Add a friend"].waitForExistence(timeout: 4))
+        XCTAssertTrue(app.buttons["Add Friend"].waitForExistence(timeout: 4))
         XCTAssertTrue(app.buttons["Chats"].isSelected)
-        app.buttons["Add a friend"].tap()
-        app.buttons["Add in person"].tap()
-        XCTAssertTrue(app.buttons["Copy my card"].waitForExistence(timeout: 4))
+        app.buttons["Add Friend"].tap()
+        app.buttons["Add in Person"].tap()
+        XCTAssertTrue(app.buttons["Copy My Card"].waitForExistence(timeout: 4))
         XCTAssertFalse(app.buttons["Stories"].exists)
         app.navigationBars.buttons.firstMatch.tap()
         app.navigationBars.buttons.firstMatch.tap()
@@ -199,7 +199,7 @@ final class FlowTests: XCTestCase {
         app.buttons["Stories"].tap()
         XCTAssertTrue(app.staticTexts["Private stories are coming"].waitForExistence(timeout: 4))
         app.buttons["Chats"].tap()
-        XCTAssertTrue(app.buttons["Add a friend"].waitForExistence(timeout: 4))
+        XCTAssertTrue(app.buttons["Add Friend"].waitForExistence(timeout: 4))
         app.buttons["Camera"].tap()
         XCTAssertTrue(app.buttons["Open Settings"].waitForExistence(timeout: 4))
     }
@@ -212,7 +212,7 @@ final class FlowTests: XCTestCase {
         XCTAssertEqual(app.buttons["Camera"].value as? String, "Ready")
         XCTAssertEqual(app.buttons["Chats"].value as? String, "3 unread")
         app.swipeRight()
-        XCTAssertTrue(app.buttons["Add a friend"].waitForExistence(timeout: 4))
+        XCTAssertTrue(app.buttons["Add Friend"].waitForExistence(timeout: 4))
         XCTAssertEqual(app.buttons["Camera"].value as? String, "Off")
         XCTAssertFalse(app.images["Saved photo"].exists)
         XCTAssertFalse(app.staticTexts["Private test message"].exists)
@@ -315,7 +315,7 @@ final class FlowTests: XCTestCase {
             let copies = app.buttons.matching(identifier: "Delete")
             XCTAssertEqual(copies.count, count)
             copies.firstMatch.tap()
-            app.buttons["Delete from this iPhone"].tap()
+            app.buttons["Delete from This iPhone"].tap()
             XCTAssertTrue(copies.element(boundBy: count - 1).waitForNonExistence(timeout: 4))
         }
         XCTAssertFalse(app.buttons["Open"].exists)
@@ -359,7 +359,7 @@ final class FlowTests: XCTestCase {
             bottom = tool.frame.maxY
         }
         app.buttons["Choose friend"].tap()
-        XCTAssertTrue(app.buttons["Close recipients"].waitForExistence(timeout: 3))
+        XCTAssertTrue(app.buttons["Close"].waitForExistence(timeout: 3))
         snapshot("FriendPicker")
         app.buttons["River"].tap()
         snapshot("FullScreenReview")
@@ -382,7 +382,7 @@ final class FlowTests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["-mirage-ui", "welcome"]
         app.launch()
-        let start = app.buttons["Get started"]
+        let start = app.buttons["Get Started"]
         XCTAssertTrue(start.waitForExistence(timeout: 6))
         XCTAssertFalse(app.secureTextFields.firstMatch.exists)
         XCTAssertFalse(app.buttons["Paste"].exists)
@@ -395,10 +395,10 @@ final class FlowTests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["-mirage-ui", "setupRetry"]
         app.launch()
-        let start = app.buttons["Get started"]
+        let start = app.buttons["Get Started"]
         XCTAssertTrue(start.waitForExistence(timeout: 6))
         start.tap()
-        let retry = app.buttons["Retry setup"]
+        let retry = app.buttons["Retry Setup"]
         XCTAssertTrue(retry.waitForExistence(timeout: 6))
         XCTAssertFalse(app.buttons["Chats"].exists)
         retry.tap()
@@ -456,7 +456,7 @@ final class FlowTests: XCTestCase {
         XCTAssertTrue(photo.wait(for: \.isHittable, toEqual: true, timeout: 5))
         XCTAssertFalse(app.images["Opened snap"].exists)
         photo.press(forDuration: 0.7)
-        app.buttons["Delete from this iPhone"].tap()
+        app.buttons["Delete from This iPhone"].tap()
         XCTAssertTrue(photo.waitForNonExistence(timeout: 4))
         app.buttons["Camera"].tap()
         app.buttons["Take photo"].tap()

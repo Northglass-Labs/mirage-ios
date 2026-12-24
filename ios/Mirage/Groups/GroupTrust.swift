@@ -93,28 +93,57 @@ extension LocalState {
         return GroupProof(groupID: group, sender: sender, recipient: recipient)
     }
 
+    /// In a group its creator vouches for everyone: their introduction, sealed for this phone, named each
+    /// member with the key that has to match. Comparing safety numbers rules out a dishonest creator.
     func canMessage(_ peer: UUID, in thread: ConversationID) -> Bool {
         guard let contact = contacts[peer], contact.card.id == peer, !contact.changed else { return false }
         switch thread {
         case .direct(let id):
             return peer == id && contact.canSend
         case .group(let id):
-            guard let proof = try? groupProof(for: contact.card, in: id),
-                  let group = groups[id] else { return false }
-            return contact.trusted(in: id) || (group.proofs.contains(proof) && group.proofs.contains(proof.reversed))
+            return (try? groupProof(for: contact.card, in: id)) != nil
+        }
+    }
+
+    /// Members this phone trusts but has never exchanged anything with.
+    func strangers(in ready: Set<UUID>) -> [Card] {
+        guard let me = account?.card.id else { return [] }
+        let cards = ready.flatMap { id in
+            (groups[id]?.roster.members ?? []).map(\.card).filter { $0.id != me && canMessage($0.id, in: .group(id)) }
+        }
+        return Set(cards).filter { !records.hasSession(with: $0.id) }.sorted { $0.id.uuidString < $1.id.uuidString }
+    }
+
+    /// Whether this phone can seal something for them that they will be able to open.
+    func reaches(_ peer: UUID) -> Bool { records.hasSession(with: peer) && !awaitsFriendConfirmation(peer) }
+
+    /// Whether the owner of this phone compared safety numbers with them. It holds for as long as their key does.
+    func compared(with peer: UUID) -> Bool {
+        guard let contact = contacts[peer], !contact.changed else { return false }
+        // Before Build 10, a comparison in a group counted only there.
+        return contact.compared == true || contact.comparedLocally || groups.values.contains { group in
+            group.proofs.contains { $0.sender.id == account?.card.id && $0.recipient.card == contact.card }
+        }
+    }
+
+    /// Whether they said that they compared with this phone.
+    func compared(by peer: UUID) -> Bool {
+        guard let contact = contacts[peer], !contact.changed else { return false }
+        return contact.remoteVerified || groups.values.contains { group in
+            group.proofs.contains { $0.recipient.id == account?.card.id && $0.sender.card == contact.card }
         }
     }
 
     func audience(for id: UUID) throws -> GroupAudience {
         guard groups[id]?.pendingPolicy == nil else { throw Pairing.Failure.notReady }
-        return try verifiedRoster(for: id)
+        return try reachableRoster(for: id)
     }
 
     // The author of an unavailable setting may have left. A fresh explicit
     // choice uses the relay stamp without guessing or exposing that duration.
     func timerAudience(for id: UUID) throws -> (audience: GroupAudience, expectedPolicy: PolicyStamp) {
         guard let group = groups[id] else { throw Pairing.Failure.notReady }
-        let roster = try verifiedRoster(for: id, allowCreatorReset: group.pendingPolicy != nil)
+        let roster = try reachableRoster(for: id, allowCreatorReset: group.pendingPolicy != nil)
         if let pending = group.pendingPolicy {
             guard pending.valid, let author = pending.author,
                   !roster.members.contains(where: { $0.id.relayID == author }) else { throw Pairing.Failure.notReady }
@@ -140,12 +169,14 @@ extension LocalState {
         return TimerChange(batch: batch, policy: PolicyStamp(policy), copies: [:])
     }
 
-    private func verifiedRoster(for id: UUID, allowCreatorReset: Bool = false) throws -> GroupAudience {
+    private func reachableRoster(for id: UUID, allowCreatorReset: Bool = false) throws -> GroupAudience {
         let roster = try roster(for: id)
         let me = try enrolled().card.id
         guard roster.members.count > 1 || (allowCreatorReset && groups[id]?.creator == me),
               pendingGroupChanges?[id] == nil,
-              roster.members.allSatisfy({ $0.id == me || canMessage($0.id, in: .group(id)) })
+              roster.members.allSatisfy({
+                  $0.id == me || (canMessage($0.id, in: .group(id)) && records.hasSession(with: $0.id))
+              })
         else { throw Pairing.Failure.notReady }
         return roster
     }
@@ -180,6 +211,15 @@ extension LocalState {
             guard group.proofs.contains(proof), contacts[peer.id]?.changed == false,
                   (try? groupProof(for: peer, in: id)) == proof,
                   !group.pendingConfirmations.contains(where: { $0.confirmation.proof == proof }) else { continue }
+            let engine = SignalEngine(id: proof.sender.id, records: records, pins: [peer.id: peer.identityKey])
+            try queueGroupConfirmation(proof, using: engine, now: now)
+        }
+        // A phone with an earlier build wants a check for every membership, also for one that began after
+        // the comparison. It trusts friends without it.
+        for member in group.roster.members {
+            let peer = member.card
+            guard compared(with: peer.id), contacts[peer.id]?.canSend == false, !takesOffers(peer.id), reaches(peer.id),
+                  let proof = try? groupProof(for: peer, in: id), !group.proofs.contains(proof) else { continue }
             let engine = SignalEngine(id: proof.sender.id, records: records, pins: [peer.id: peer.identityKey])
             try queueGroupConfirmation(proof, using: engine, now: now)
         }
@@ -233,6 +273,26 @@ extension LocalState {
 }
 
 extension GroupService {
+    /// Everyone needs a connection to everyone before the first message. If someone's one-time keys have
+    /// run out, the next sync tries again. Their phone makes more whenever it is open.
+    func connectMembers(account: Account, ready: Set<UUID>) async throws {
+        let client = relay.authenticated(account)
+        for card in try await vault.inspect({ state, _ in state.strangers(in: ready) }) {
+            try Task.checkCancellation()
+            let bundle: PublicBundle
+            do { bundle = try await client.post(.claim, Pairing.Device(id: card.id.relayID), as: PublicBundle.self) }
+            catch Relay.Failure.status(404), Relay.Failure.status(409) { continue }
+            catch Relay.Failure.status(429) { return }
+            try await vault.transaction { state in
+                guard state.isCurrentAccount(account), state.strangers(in: ready).contains(card),
+                      try state.validateClaim(bundle, for: card) else { return }
+                let engine = SignalEngine(id: account.card.id, records: state.records, pins: [card.id: card.identityKey])
+                try engine.establish(bundle)
+                state.records = try engine.records()
+            }
+        }
+    }
+
     func uploadConfirmations(account: Account, clock: SyncTime, ready: Set<UUID>) async throws {
         let queue = try await vault.transaction { state in
             guard try state.enrolled().card == account.card else { throw Pairing.Failure.identityChanged }

@@ -200,6 +200,42 @@ final class LibraryPhotoTests: XCTestCase {
         XCTAssertTrue(session.library.isFull)
     }
 
+    // MARK: Pasting
+
+    func testPastedPhotosWaitInTheTrayUntilTheyAreSent() async throws {
+        let peer = try await openChat()
+        let file = try write([halves(width: 60, height: 40)], as: .png)
+        let photo = try XCTUnwrap(NSItemProvider(contentsOf: file)), words = NSItemProvider(object: "Hello" as NSString)
+        XCTAssertEqual(MessageField.TextView.photos(in: [words, photo]), [photo])
+        XCTAssertEqual(MessageField.TextView.photos(in: [words]), [], "Text is pasted as text")
+
+        session.pastePhotos([photo, photo], to: .direct(peer))
+        XCTAssertFalse(session.library.picking, "No picker opens")
+        try await loaded()
+        XCTAssertEqual(session.library.items.compactMap(\.problem), [])
+        XCTAssertEqual(session.library.ready.count, 2)
+        XCTAssertEqual(try scratch, [])
+        var sent = try await history().count
+        XCTAssertEqual(sent, 0, "Nothing goes out before a tap on Send")
+        await send(to: peer)
+        sent = try await history().count
+        XCTAssertEqual(sent, 2)
+    }
+
+    func testPastingMoreThanFitsSaysSo() async throws {
+        let peer = try await openChat()
+        let photo = try XCTUnwrap(NSItemProvider(contentsOf: write([halves(width: 60, height: 40)], as: .png)))
+        session.pastePhotos(Array(repeating: photo, count: LibraryTray.limit + 1), to: .direct(peer))
+        XCTAssertEqual(session.library.items.count, LibraryTray.limit)
+        XCTAssertEqual(session.alert, "You can send 10 photos at a time. The rest weren’t added.")
+        session.alert = nil
+        session.pastePhotos([photo], to: .direct(peer))
+        XCTAssertEqual(session.alert, "You can send 10 photos at a time.")
+        try await loaded()
+        session.leave()
+        try await wait("the copies to go") { try scratch.isEmpty }
+    }
+
     // MARK: Sending
 
     func testPhotosThenTextQueueInOrderWithTheChatTimer() async throws {
@@ -501,7 +537,7 @@ final class LibraryPhotoTests: XCTestCase {
         let ways: [(String, () async throws -> Void)] = [
             ("lock", { self.session.setActive(false); self.session.leave() }),
             ("back", { self.session.path = [] }),
-            ("verify", { self.session.path.append(.verify(peer)) }),
+            ("verify", { self.session.path.append(.profile(peer)) }),
             ("access", {
                 try await self.session.pairing.vault.transaction { $0.suspend(peer) }
                 await self.session.refresh()

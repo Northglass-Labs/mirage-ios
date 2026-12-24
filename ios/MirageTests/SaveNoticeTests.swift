@@ -922,10 +922,11 @@ final class SaveNoticeTests: XCTestCase {
         let left = try await waiting(b)
         XCTAssertTrue(left.isEmpty)
 
-        // One whose sender can't be trusted yet waits for the rest of the inbox, and no longer.
+        // One whose sender isn't in the group yet waits for the rest of the inbox, and no longer.
         for arriving in [nil, [b.id], []] as [Set<UUID>?] {
             var copy = held
-            copy.contacts[b.id]?.remoteVerified = false
+            copy.groups[roster.id]?.roster = GroupAudience(id: roster.id, revision: roster.revision,
+                                                           members: roster.members.filter { $0.id != b.id }, policy: roster.policy)
             copy.settleEvents(now: ms(Date()), ready: [roster.id], arriving: arriving)
             XCTAssertEqual(copy.heldEvents?.isEmpty, arriving == [])
             XCTAssertTrue(rows(copy).isEmpty)

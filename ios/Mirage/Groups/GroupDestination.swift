@@ -40,7 +40,7 @@ struct GroupDestination: Identifiable, Sendable {
             recipients.map(\.name) != reviewed.recipients.map(\.name) {
             return "Group members changed"
         }
-        if access !== reviewed.access || !access.isValid { return "Verification changed" }
+        if access !== reviewed.access || !access.isValid { return "This group changed" }
         if roster != reviewed.roster { return "Chat timer changed" }
         return nil
     }

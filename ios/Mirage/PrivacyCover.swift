@@ -34,7 +34,7 @@ final class PrivacyCover: NSObject {
         }
         let view = UIView(frame: window.bounds)
         view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        view.backgroundColor = UIColor(Color.ink)
+        view.backgroundColor = Tone.ink.color
         view.accessibilityViewIsModal = true
         window.addSubview(view)
         shields.append(view)

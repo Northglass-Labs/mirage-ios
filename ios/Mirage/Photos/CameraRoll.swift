@@ -60,18 +60,18 @@ actor CameraRoll {
         self.record = record
     }
 
-    func save(photo: SealedPhoto, caption: SnapCaption?) async throws {
+    func save(photo: SealedPhoto, marks: SnapMarks) async throws {
         try check()
         try files.requireSpace(PhotoCodec.maximumJPEGBytes + Self.spare)
-        let jpeg = try PhotoCodec.copy(caption.map { try PhotoCodec.adding($0, to: photo) } ?? photo)
+        let jpeg = try PhotoCodec.copy(marks.isEmpty ? photo : PhotoCodec.adding(marks, to: photo))
         try await add { try await library.addPhoto(jpeg) }
     }
 
-    func save(draft: VideoDraft, muted: Bool, caption: SnapCaption?,
+    func save(draft: VideoDraft, muted: Bool, marks: SnapMarks,
               progress: @escaping Progress = { _ in }) async throws {
         try check()
         reported = 0
-        try await save(draft.url, muted: muted, caption: caption, progress: progress)
+        try await save(draft.url, muted: muted, marks: marks, progress: progress)
     }
 
     /// Each framework reports a full disk in its own way, some inside a general error.
@@ -92,13 +92,13 @@ actor CameraRoll {
         Int(seconds * Double(quality.bitRate + VideoQuality.audioBitRate) / 8)
     }
 
-    func save(video: SealedVideo, metadata: VideoMetadata? = nil, caption: SnapCaption?,
+    func save(video: SealedVideo, metadata: VideoMetadata? = nil, marks: SnapMarks,
               progress: @escaping Progress = { _ in }) async throws {
         try check()
         reported = 0
         let size = try Int64(video.manifest.validate())
         var copy = Int(size)
-        if caption != nil, let metadata {
+        if !marks.isEmpty, let metadata {
             copy = max(copy, Self.encodedBytes(metadata.quality, seconds: Double(metadata.durationMS) / 1_000))
         }
         // The clear video, the copy and what Photos keeps.
@@ -117,11 +117,11 @@ actor CameraRoll {
                 report(0.1 * Double(end) / Double(size), to: progress)
             }
         } onCancel: { Self.remove(clear) }
-        try await save(clear, muted: false, caption: caption, progress: progress)
+        try await save(clear, muted: false, marks: marks, progress: progress)
     }
 
-    private func save(_ source: URL, muted: Bool, caption: SnapCaption?, progress: @escaping Progress) async throws {
-        let export = try await Export(source, muted: muted, caption: caption)
+    private func save(_ source: URL, muted: Bool, marks: SnapMarks, progress: @escaping Progress) async throws {
+        let export = try await Export(source, muted: muted, marks: marks)
         let copy = try files.newRecording(reserving: 2 * export.bytes + Self.spare)
         defer { Self.remove(copy) }
         try await withTaskCancellationHandler {
@@ -223,7 +223,7 @@ actor CameraRoll {
         let bytes: Int
         private(set) var tracks: [Track] = []
 
-        init(_ file: URL, muted: Bool, caption: SnapCaption?) async throws {
+        init(_ file: URL, muted: Bool, marks: SnapMarks) async throws {
             let asset = AVURLAsset(url: file, options: [
                 AVURLAssetPreferPreciseDurationAndTimingKey: true,
                 AVURLAssetReferenceRestrictionsKey: AVAssetReferenceRestrictions.forbidAll.rawValue,
@@ -235,10 +235,10 @@ actor CameraRoll {
             self.duration = duration
             reader = try AVAssetReader(asset: asset)
             var bytes = try FileManager.default.attributesOfItem(atPath: file.path)[.size] as? Int ?? 0
-            if let caption {
+            if !marks.isEmpty {
                 let quality = try await Self.quality(of: video)
                 bytes = max(bytes, CameraRoll.encodedBytes(quality, seconds: duration.seconds))
-                tracks.append(try await Self.drawing(caption, on: video, of: asset, quality: quality))
+                tracks.append(try await Self.drawing(marks, on: video, of: asset, quality: quality))
             } else {
                 tracks.append(try await Self.copying(video))
             }
@@ -259,7 +259,7 @@ actor CameraRoll {
 
         private static func quality(of video: AVAssetTrack) async throws -> VideoQuality {
             let (size, rate, formats) = try await video.load(.naturalSize, .nominalFrameRate, .formatDescriptions)
-            // Every clip that can have text is in these colors.
+            // Every clip that can have text or a drawing is in these colors.
             guard let format = formats.first,
                   CMFormatDescriptionGetExtension(format, extensionKey: kCMFormatDescriptionExtension_TransferFunction)
                     as? String == AVVideoTransferFunction_ITU_R_709_2,
@@ -269,15 +269,15 @@ actor CameraRoll {
             return quality
         }
 
-        private static func drawing(_ caption: SnapCaption, on video: AVAssetTrack, of asset: AVAsset,
+        private static func drawing(_ marks: SnapMarks, on video: AVAssetTrack, of asset: AVAsset,
                                     quality: VideoQuality) async throws -> Track {
             let (stored, transform, scale) = try await video.load(.naturalSize, .preferredTransform, .naturalTimeScale)
             let picture = VideoFraming.picture(stored: stored, transform: transform)
-            let text = try band(caption, on: picture)
+            let added = try image(of: marks, on: picture)
             // The screen mixes colors as they are stored, without going through linear light.
             let context = CIContext(options: [.workingColorSpace: NSNull(), .cacheIntermediates: false])
             let composition = try await AVMutableVideoComposition.videoComposition(with: asset) { request in
-                request.finish(with: text.composited(over: request.sourceImage), context: context)
+                request.finish(with: added.composited(over: request.sourceImage), context: context)
             }
             composition.renderSize = picture
             composition.sourceTrackIDForFrameTiming = video.trackID
@@ -295,18 +295,20 @@ actor CameraRoll {
             return Track(output: output, input: input)
         }
 
-        /// The text with its band, at its place in the picture. Core Image counts from the bottom.
-        private static func band(_ caption: SnapCaption, on picture: CGSize) throws -> CIImage {
-            let layout = CaptionLayout(caption, picture: picture), area = layout.band.integral
+        /// Only the part of the picture that they cover, at its place. Core Image counts from the bottom.
+        private static func image(of marks: SnapMarks, on picture: CGSize) throws -> CIImage {
+            let area = marks.area(on: picture).integral
+            // Everything was drawn beside the picture.
+            guard !area.isEmpty else { return .empty() }
             guard let space = CGColorSpace(name: CGColorSpace.itur_709),
                   let context = CGContext(data: nil, width: Int(area.width), height: Int(area.height), bitsPerComponent: 8,
                                           bytesPerRow: 0, space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
             else { throw Failure.unreadable }
-            context.translateBy(x: 0, y: area.maxY)
+            context.translateBy(x: -area.minX, y: area.maxY)
             context.scaleBy(x: 1, y: -1)
-            layout.draw(in: context)
+            marks.draw(in: context, picture: picture)
             guard let image = context.makeImage() else { throw Failure.unreadable }
-            return CIImage(cgImage: image).transformed(by: .init(translationX: 0, y: picture.height - area.maxY))
+            return CIImage(cgImage: image).transformed(by: .init(translationX: area.minX, y: picture.height - area.maxY))
         }
     }
 }
