@@ -40,7 +40,7 @@ enum SaveSupport: Sendable {
 }
 
 /// Saves of one item that haven't ended. Until one does, their notice isn't sent and can be withdrawn.
-struct UnfinishedSave: Codable, Sendable {
+struct UnfinishedSave: Codable, Equatable, Sendable {
     var count = 0
     // Nobody reported back by now, so the item may have been saved. Send the notice.
     var until: Int64

@@ -380,6 +380,42 @@ final class MarksTests: XCTestCase {
         }
     }
 
+    /// The clock was ten hours ahead when the relay had no room, and the wait ends by that clock.
+    func testMarksRefusedByAWrongClockGoOutOnceItIsRight() async throws {
+        let all = try await phones(), a = all[0], b = all[1]
+        let hello = try await text("Hello", from: a, to: b), start = Date()
+        await mail.setClock(start)
+        await mail.refuse(a.id)
+        try await b.sync(now: start + 36_000)
+        var sent = await mail.sends(to: a.id)
+        XCTAssertEqual(sent.count, 1)
+        try await b.sync(now: start)
+        sent = await mail.sends(to: a.id)
+        XCTAssertEqual(sent.count, 2, "Tried at once")
+        try await a.sync()
+        let shown = try await stage(a, hello)
+        XCTAssertEqual(shown, .delivered)
+    }
+
+    /// Then its answer was lost. A sealed packet is sent again as it is, but the relay can't have taken this one.
+    func testMarksSealedByAWrongClockAreSealedAgain() async throws {
+        let all = try await phones(), a = all[0], b = all[1]
+        let hello = try await text("Hello", from: a, to: b), start = Date(), ahead = start + 36_000
+        await mail.setClock(start)
+        await mail.refuse(a.id)
+        try await b.sync(now: ahead)
+        await mail.interceptSend { throw URLError(.timedOut) }
+        try await b.sync(now: ahead + 90)
+        let left = try await waiting(b)
+        XCTAssertNotNil(left.first?.sending)
+        for _ in 1...2 { try await b.sync(now: start) }
+        let sent = await mail.sends(to: a.id)
+        XCTAssertEqual(sent.count, 3, "Refused, lost and taken")
+        try await a.sync()
+        let shown = try await stage(a, hello)
+        XCTAssertEqual(shown, .delivered)
+    }
+
     func testALostReplyRepeatsTheSamePacket() async throws {
         let all = try await phones(), a = all[0], b = all[1]
         let hello = try await text("Hello", from: a, to: b)

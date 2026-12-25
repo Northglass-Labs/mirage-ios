@@ -6,6 +6,7 @@
     "commitRequestBytes": 5242880,
     "packetBytes": 65536,
     "pendingStoriesPerInbox": 100,
+    "pendingStoriesPerInboxFromOneSender": 50,
     "deliveriesPerSenderPerRollingHour": 600,
     "previewBytes": 10240,
     "photoBytes": 5242880,
@@ -30,7 +31,7 @@
       "uploadID": "UUID from the reservation",
       "deliveries": "VideoDelivery values in the order of the reservation"
     },
-    "notes": "Friends of the reservation can be left out, but nobody can be added or changed. The first admitted commit fixes the list. Repeat it for the friends whose inbox was full, with the same values. Someone removed meanwhile can still be left out. A revoked recipient gets 409 in the results, and the others still get the story. A story never sends a notification, and waits in 100 inbox places of its own."
+    "notes": "Friends of the reservation can be left out, but nobody can be added or changed. The first admitted commit fixes the list. Repeat it for the friends whose inbox, or your share of it, was full, with the same values. Someone removed meanwhile can still be left out. A revoked recipient gets 409 in the results, and the others still get the story. A story never sends a notification, and waits in 100 inbox places of its own, at most 50 of them for one author."
   },
   "packet": {
     "encoding": "The UTF-8 bytes of mirage-story-v1 and a zero byte, then JSON. This is sealed with Signal for one friend.",

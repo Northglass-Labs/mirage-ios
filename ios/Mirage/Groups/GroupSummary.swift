@@ -1,5 +1,13 @@
 import Foundation
 
+/// The key that keeps this phone from writing to a group.
+enum KeyProblem: Sendable {
+    /// Someone's safety number changed. The owner of this phone can compare it, so this goes before the other.
+    case changed
+    /// Only this group has another key for someone. Whoever made the group can remove them and add them again.
+    case different
+}
+
 struct GroupSummary: Identifiable, Sendable {
     let id: UUID
     let title: String
@@ -9,13 +17,12 @@ struct GroupSummary: Identifiable, Sendable {
     let active: Bool
     let isCreator: Bool
     let canSend: Bool
-    /// Members with a different key than this phone knows.
-    let missingChecks: [UUID]
-    /// Members this phone has no connection with yet. It needs one with everyone.
+    /// Members this phone has no connection with yet, or no longer. It needs one with everyone.
     let connecting: [String]
     let pending: GroupChange.Operation?
+    let keyProblem: KeyProblem?
 
-    init?(_ group: GroupState, state: LocalState, activity: ChatActivity?) {
+    init?(_ group: GroupState, state: LocalState, activity: ChatActivity?, now: Int64) {
         let roster = group.roster
         guard let me = try? state.enrolled().card, roster.member(me.id)?.card == me else { return nil }
         id = roster.id
@@ -26,11 +33,9 @@ struct GroupSummary: Identifiable, Sendable {
         active = group.active
         isCreator = group.creator == me.id
         pending = state.pendingGroupChanges?[roster.id]?.request.operation
-        canSend = (try? state.audience(for: roster.id)) != nil
-        missingChecks = group.active ? roster.members.map(\.id).filter {
-            $0 != me.id && !state.canMessage($0, in: .group(roster.id))
-        } : []
-        let strangers = group.active ? state.strangers(in: [roster.id]).map(\.id) : []
+        canSend = (try? state.audience(for: roster.id, now: now)) != nil
+        keyProblem = group.active ? state.keyProblem(in: roster) : nil
+        let strangers = group.active ? state.strangers(in: [roster.id], now: now).map(\.id) : []
         let names = strangers.isEmpty ? [:] : state.groupDisplayNames(including: Set(strangers))
         connecting = strangers.compactMap { names[$0] }.sorted()
     }
@@ -52,8 +57,17 @@ struct GroupDetails: Sendable {
         let waiting: Bool
         let comparedByThem: Bool
         let changed: Bool
+        /// The group has another key for them than this phone, whose own isn't in doubt. The two can't be compared.
+        let differentKey: Bool
         /// Whether this phone can ask them to be friends.
         let takesOffers: Bool
+        /// Whether `GroupPicker` lets this phone choose them once they are out of the group.
+        let canReturn: Bool
+
+        /// What their row in a list says about their key.
+        var keyNote: String? {
+            differentKey ? "Different key in this group" : changed ? "Safety number changed" : nil
+        }
     }
 
     let roster: GroupAudience
@@ -63,11 +77,25 @@ struct GroupDetails: Sendable {
     let pending: GroupChange.Operation?
     let removing: UUID?
     let canAddMembers: Bool
+    let keyProblem: KeyProblem?
     private let names: [UUID: String]
+    /// Nil if this phone knows no name for them, only the one it makes up from their ID.
+    private let creatorName: String?
 
     var id: UUID { roster.id }
     var creator: Person? { members.first(where: \.creator) }
     func name(_ id: UUID) -> String { names[id] ?? "Member · \(id.uuidString.prefix(6))" }
+
+    /// The page of someone with a different key in this group: what that means, and the way out if there is one.
+    func differentKeyNote(for person: Person, name: String) -> String {
+        let fact = "This group has another key for \(name) than the one you know, so nothing can be sent here."
+        if creator?.isMe == true {
+            return "\(fact) Remove them from the group\(person.canReturn ? " and add them again" : "")."
+        }
+        // Nobody can remove whoever made the group.
+        if person.creator { return fact }
+        return creatorName.map { "\(fact) Only \($0) can add or remove people." } ?? fact
+    }
 
     init?(_ id: UUID, state: LocalState) {
         guard let group = state.groups[id], let me = try? state.enrolled().card,
@@ -93,17 +121,21 @@ struct GroupDetails: Sendable {
         if let old, old.roster.member(me.id) == owner { ids.formUnion(old.roster.members.map(\.id)) }
         let names = state.groupDisplayNames(including: ids)
         self.names = names
+        creatorName = state.name(of: group.creator).flatMap { _ in names[group.creator] }
+        keyProblem = group.active ? state.keyProblem(in: roster) : nil
         members = roster.members.map { member in
-            let peer = member.id, contact = state.contacts[peer]
+            let peer = member.id, contact = state.contacts[peer], sameKey = contact?.card == member.card
             let review = group.active ? try? state.review(for: member.card, in: id) : nil
             let localProof = review.map { group.proofs.contains($0.proof) } == true
             return Person(id: peer, name: names[peer] ?? "Member", username: state.usernames?[peer]?.name, localName: state.friendNames?[peer],
                           isMe: peer == me.id, creator: peer == group.creator, friend: contact?.isFriend == true,
                           review: review, canSend: peer == me.id || state.canMessage(peer, in: .group(id)),
-                          compared: state.compared(with: peer), waiting: localProof,
-                          comparedByThem: state.compared(by: peer),
-                          changed: peer != me.id && (contact?.changed == true || contact?.card != member.card),
-                          takesOffers: state.takesOffers(peer))
+                          compared: sameKey && state.compared(with: peer), waiting: localProof,
+                          comparedByThem: sameKey && state.compared(by: peer),
+                          changed: peer != me.id && (contact?.changed == true || !sameKey),
+                          differentKey: state.trustsAnotherKey(than: member.card),
+                          takesOffers: state.takesOffers(peer),
+                          canReturn: contact.map { $0.isFriend && $0.canSend } == true)
         }
         // Only the last committed transition in this period, never a pending
         // edit, an old period, or an introduction's historical participant list.
@@ -126,6 +158,21 @@ struct GroupDetails: Sendable {
 }
 
 extension LocalState {
+    /// Nothing goes to anyone in a group while this phone can't write to one of its members.
+    fileprivate func keyProblem(in roster: GroupAudience) -> KeyProblem? {
+        let held = roster.members.map(\.card).filter {
+            $0.id != account?.card.id && !canMessage($0.id, in: .group(roster.id))
+        }
+        if held.isEmpty { return nil }
+        return held.allSatisfy(trustsAnotherKey) ? .different : .changed
+    }
+
+    /// Whether this phone has a key for them that isn't in doubt, and this is another one.
+    fileprivate func trustsAnotherKey(than card: Card) -> Bool {
+        guard let contact = contacts[card.id] else { return false }
+        return !contact.changed && contact.card != card
+    }
+
     // Use the same local labels in the picker and roster. Include unselected
     // friends, so picking one of two namesakes never drops the distinguishing ID.
     func groupDisplayNames(including extra: Set<UUID> = [], friendsOnly: Bool = false) -> [UUID: String] {

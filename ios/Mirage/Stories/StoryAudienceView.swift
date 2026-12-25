@@ -48,7 +48,7 @@ struct StoryAudienceView: View {
                 .multilineTextAlignment(.leading)
                 .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] }
                 Spacer(minLength: 8)
-                // Chosen, but in gray until the note is dealt with.
+                // Chosen, but in gray as long as they can't get it.
                 Image(systemName: access == .excluded ? "circle" : "checkmark.circle.fill").font(.title2)
                     .foregroundStyle(access == .included ? Color.glow : .muted)
             }
@@ -63,40 +63,9 @@ struct StoryAudienceView: View {
 private extension StoryAccess {
     var note: String? {
         switch self {
-        case .included, .excluded: nil
+        case .included, .excluded, .connecting: nil
         case .needsUpdate: "Needs to update Mirage first"
         case .changed: "Safety number changed"
-        }
-    }
-}
-
-struct StorySettingsView: View {
-    @Environment(Session.self) private var session
-
-    var body: some View {
-        List {
-            Section {
-                NavigationLink(value: Screen.storyAudience) {
-                    LabeledContent("Who Can See My Story", value: session.shelf.choiceLabel)
-                }
-            }
-            Section {
-                Toggle("Show When I View Stories", isOn: binding(\.hidesViews))
-            } footer: {
-                Text("If you turn this off, you won’t see who viewed yours either.").foregroundStyle(Color.muted)
-            }
-            Section {
-                Toggle("Show New Stories in Chats", isOn: binding(\.hidesInChats))
-            }
-        }
-        .listPage()
-        .navigationTitle("Story Settings").navigationBarTitleDisplayMode(.inline)
-    }
-
-    /// On means that nothing is hidden.
-    private func binding(_ hidden: WritableKeyPath<StorySettings, Bool> & Sendable) -> Binding<Bool> {
-        Binding { !session.shelf.settings[keyPath: hidden] } set: { shown in
-            Task { await session.changeStorySettings { $0[keyPath: hidden] = !shown } }
         }
     }
 }

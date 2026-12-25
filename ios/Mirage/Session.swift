@@ -52,7 +52,7 @@ struct Inbox: Sendable {
     let groupCapacity: Int?
     let creatingGroups: [String]
 
-    init(_ state: LocalState) {
+    init(_ state: LocalState, now: Date = .now) {
         enrollmentPending = state.account?.enrollmentPending == true
         card = try? state.enrolled().card
         username = state.username?.name
@@ -82,7 +82,8 @@ struct Inbox: Sendable {
         self.activity = activity
         self.groupActivity = groupActivity
         self.groups = state.groups.values.compactMap {
-            GroupSummary($0, state: state, activity: groupActivity[$0.roster.id])
+            GroupSummary($0, state: state, activity: groupActivity[$0.roster.id],
+                         now: Int64(now.timeIntervalSince1970 * 1000))
         }
         var shared: [UUID: Set<UUID>] = [:]
         for group in state.groups.values where group.active {
@@ -137,7 +138,7 @@ struct Inbox: Sendable {
 }
 
 enum Screen: Hashable {
-    case inPerson, reviewLink, settings, storySettings, storyAudience
+    case inPerson, reviewLink, settings, storyAudience
     case add, conversation(ConversationID), profile(UUID), capture(ConversationID)
     case newGroup, addMembers(UUID), groupDetails(UUID), member(group: UUID, peer: UUID)
 
@@ -160,6 +161,7 @@ final class Session {
     let exchange: Exchange
     let groups: GroupService
     let viewer: Viewer
+    let zoom = SnapZoom()
     let stories: StoryPlayer
     private(set) var shelf = StoryShelf(LocalState(), now: .now)
     /// Where the open story came from.
@@ -196,6 +198,7 @@ final class Session {
                 captureAccess = nil
                 threadAccess = nil
                 sequence = nil
+                awaited = nil
                 // Replays from Chats wait for their chat. They end once it was open, or another one opens.
                 if case .conversation = oldValue.last { viewer.leaveConversation() }
                 else { viewer.leaveConversation(keepingReplays: true) }
@@ -205,8 +208,9 @@ final class Session {
                 discardKeptClip()
                 review = nil
                 destinations = destinations.filter { $0.key == path.last?.groupID }
-                if active, activeThread != nil || path.last?.groupID != nil { Task { await refresh() } }
-                if active, case .capture(.direct) = path.last { Task { await refresh() } }
+                // Whatever refresh was running is thrown away, and with it the news for Chats, so another
+                // follows every change of the screen, also back to Chats.
+                if active { Task { await refresh() } }
             }
         }
     }
@@ -349,6 +353,8 @@ final class Session {
     var alert: String?
     /// A send that failed after the app became inactive. It is shown on return.
     @ObservationIgnored private var missedAlert: String?
+    /// Once is enough until the next launch.
+    @ObservationIgnored private var namedClock = false
     /// Becomes that alert if the photo in review goes before the return.
     @ObservationIgnored private var alertIfLost: String?
     private var poll: Task<Void, Never>?
@@ -359,6 +365,12 @@ final class Session {
     @ObservationIgnored var alerts: Alerts?
     private(set) var syncing: Task<Void, Never>?
     private var needsSync = false
+    /// How many syncs have begun.
+    @ObservationIgnored private var syncs = 0
+    /// The chat that a notification opened, and the syncs until then. They may have missed what it was about.
+    private var awaited: (thread: ConversationID, syncs: Int)?
+    /// When something that the relay refused may be sent again.
+    @ObservationIgnored private var resend: Date?
     @ObservationIgnored private var reactionSync: Task<Void, Never>?
     @ObservationIgnored private var reviewSettling: Task<Void, Never>?
     /// Quick changes of mind become one delivery.
@@ -488,13 +500,14 @@ final class Session {
         await refresh()
     }
 
-    init(vault: Vault, relay: Relay, camera: Camera, wall: @escaping () -> Date = Date.init) {
+    init(vault: Vault, relay: Relay, camera: Camera, wall: @escaping () -> Date = Date.init,
+         videoTime: Duration = .seconds(20)) {
         self.camera = camera
         camera.useVideoStorage(in: vault)
         self.wall = wall
         pairing = Pairing(vault: vault, relay: relay)
         groups = GroupService(vault: vault, relay: relay)
-        exchange = Exchange(vault: vault, relay: relay)
+        exchange = Exchange(vault: vault, relay: relay, videoTime: videoTime)
         viewer = Viewer(vault: vault, wall: wall, monotonic: { .now })
         stories = StoryPlayer(exchange: exchange, vault: vault, wall: wall)
         stories.noted = { [weak self] in
@@ -503,6 +516,7 @@ final class Session {
         }
         viewer.refreshSession = { [weak self] in await self?.refresh() }
         viewer.receiptSaved = { [weak self] in self?.syncSoon() }
+        viewer.closing = { [weak self] in self?.returnPicture($0) }
         viewer.ended = { [weak self] in self?.snapEnded($0, visible: $1) }
     }
 
@@ -1014,6 +1028,13 @@ final class Session {
         report(message)
     }
 
+    /// Something wasn't sent. If this phone's clock is why, nothing else says so.
+    private func checkClock(_ relayAhead: TimeInterval) {
+        guard abs(relayAhead) > 300, !namedClock else { return }
+        namedClock = true
+        report("Check this iPhone’s date and time.")
+    }
+
     /// Nothing shows over the privacy cover, so this waits for a return.
     private func report(_ message: String) {
         if active { alert = message } else { missedAlert = message }
@@ -1230,16 +1251,32 @@ final class Session {
     }
 
     func openSnap(_ id: UUID, in thread: ConversationID) {
+        zoom.makeWay()
         let generation = viewer.generation
         Task {
             guard isViewing(thread), generation == viewer.generation, !viewer.isOpening, !viewer.isPresenting,
-                  let item = self.thread(for: thread).first(where: { $0.id == id }) else { return }
+                  let item = self.thread(for: thread).first(where: { $0.id == id }) else {
+                // A second tap can come while the first one's picture opens.
+                if zoom.lifted == id, !viewer.isOpening, !viewer.isPresenting { zoom.drop() }
+                return
+            }
             do {
                 try await open(item)
             } catch {
+                if zoom.lifted == id { zoom.drop() }
                 if generation == viewer.generation, isViewing(thread) { alert = "Couldn’t open this snap." }
             }
             await refresh()
+        }
+    }
+
+    func replay(_ id: UUID, video: Bool) {
+        zoom.makeWay()
+        do {
+            if video { try viewer.replayVideo(id) } else { _ = try viewer.replay(id) }
+        } catch {
+            // AirPlay leaves it for later.
+            alert = viewer.replayIDs.contains(id) ? "Couldn’t play this video." : "That replay is no longer available."
         }
     }
 
@@ -1283,6 +1320,23 @@ final class Session {
         (viewer.isOpening || viewer.isWaitingForFrame) && closePressed != nil
     }
     var inSnapSequence: Bool { sequence != nil }
+    /// The message whose picture is out of its thumbnail. Until the viewer has it, the thumbnail stays.
+    var emptyThumbnail: UUID? { viewer.isPresenting || zoom.leaving != nil ? zoom.lifted : nil }
+    /// What is on screen came out of a thumbnail in the chat.
+    var showsLifted: Bool { zoom.lifted != nil && zoom.lifted == viewer.shownID }
+    /// It hasn't reached its place yet, so the chat can be seen around it.
+    var isGrowing: Bool { showsLifted && !zoom.hasLanded }
+    /// The chat can't be used, although it can be seen while a picture leaves it or comes back.
+    var coversChat: Bool { showsSnaps || zoom.leaving != nil }
+    var liftedItem: ChatItem? {
+        guard let id = zoom.lifted, let thread = activeThread else { return nil }
+        return self.thread(for: thread).first { $0.id == id }
+    }
+
+    private func returnPicture(_ ending: Viewer.Ending) {
+        let shown = viewer.isPresenting && showsLifted
+        zoom.closed(by: ending, image: shown ? viewer.image ?? zoom.still : nil)
+    }
 
     /// Opens the unopened snaps of a chat, oldest first, without entering it.
     func openSnaps(in thread: ConversationID) {
@@ -1333,7 +1387,7 @@ final class Session {
             return
         }
         switch ending {
-        case .closed: endSequence()
+        case .closed, .removed: endSequence()
         // The next one could be spent unseen for the same reason.
         case .failed, .interrupted:
             run.failed = true
@@ -1361,7 +1415,7 @@ final class Session {
     func closeSnap() {
         if let closePressed, .now - closePressed < viewer.tapDelay { return }
         guard let run = sequence else {
-            guard viewer.isWaitingForFrame, !closeRequested else { return viewer.dismiss() }
+            guard viewer.isWaitingForFrame, !closeRequested else { return viewer.dismiss(.closed) }
             closing = (viewer.appearance, .now)
             return
         }
@@ -1449,6 +1503,7 @@ final class Session {
         if let activeThread { thread = activeThread }
         else if active, case .profile(let peer) = path.last { thread = .direct(peer) }
         else { throw Viewer.Failure.unavailable }
+        if zoom.lifted == id { zoom.drop() }
         do { try await viewer.deleteItem(id, in: thread) }
         catch {
             // Restore the optimistically removed row if the vault couldn't commit.
@@ -1464,6 +1519,7 @@ final class Session {
         guard value else { return deactivate(keepingRecording: true) }
         guard !active else { return }
         active = true
+        pairing.vault.setActive(true)
         alertIfLost = nil
         if let missedAlert {
             alert = missedAlert
@@ -1480,8 +1536,7 @@ final class Session {
             var asked = ContinuousClock.now - .seconds(60)
             while !Task.isCancelled {
                 await refresh()
-                // What failed is tried again as often as without a connection.
-                if !live || offline || .now - asked >= .seconds(60) {
+                if syncsSoon(at: wall()) || .now - asked >= .seconds(60) {
                     asked = .now
                     sync()
                 }
@@ -1489,6 +1544,11 @@ final class Session {
             }
         }
         listening = Task { await listen() }
+    }
+
+    /// What failed is tried again as often as without a connection, and what the relay refused once its wait ends.
+    func syncsSoon(at now: Date) -> Bool {
+        !live || offline || resend.map { $0 <= now } == true
     }
 
     private func listen() async {
@@ -1529,6 +1589,8 @@ final class Session {
         photoReview = nil
         captureAccess = nil
         clearLibrary()
+        pairing.vault.setActive(false)
+        Relay.disconnect()
     }
 
     private func deactivate(keepingRecording: Bool) {
@@ -1537,6 +1599,7 @@ final class Session {
         saves.appInactive()
         sequence = nil
         viewer.setActive(false)
+        zoom.drop()
         stories.clear()
         reviewSettling?.cancel()
         kept?.settling = nil
@@ -1579,10 +1642,10 @@ final class Session {
                 // needs the displayed choices only while reviewing a snap.
                 var targets: [UUID: GroupDestination] = [:]
                 if let groupID {
-                    targets[groupID] = GroupDestination(groupID, state: state, vault: vault)
+                    targets[groupID] = GroupDestination(groupID, state: state, vault: vault, now: now)
                 } else if mainReview != nil {
                     for id in state.groups.keys where state.groups[id]?.active == true {
-                        targets[id] = GroupDestination(id, state: state, vault: vault)
+                        targets[id] = GroupDestination(id, state: state, vault: vault, now: now)
                     }
                 }
                 var progress: [UUID: UploadState] = [:]
@@ -1592,11 +1655,13 @@ final class Session {
                     progress[item.id] = UploadState(transfer, manifest)
                 }
                 let grant = reply.flatMap { state.canTransferVideo(to: $0) ? vault.viewingAccess(for: $0) : nil }
-                return (Inbox(state), StoryShelf(state, now: now), thread, targets, deadline, progress, grant)
+                return (Inbox(state, now: now), StoryShelf(state, now: now), thread, targets, deadline, progress, grant)
             }
             guard generation == viewer.generation, destination == viewedThread, reply == directCapture,
                   groupID == (active ? path.last?.groupID : nil) else { return }
             viewer.update(thread, deadline: deadline)
+            // It can expire on its way back too.
+            if let copy = zoom.leaving, thread?.items.contains(where: { $0.id == copy.id }) != true { zoom.drop() }
             uploads = progress
             threadAccess = thread?.access
             // A successful refresh can restore a hidden draft only to its
@@ -1645,27 +1710,70 @@ final class Session {
         }
     }
 
+    /// A notification can be here before its message.
+    func awaitNews(in thread: ConversationID) {
+        awaited = (thread, syncs)
+        sync()
+    }
+
+    /// From the tap on a notification until its message is here, or didn't come.
+    func isLoading(_ thread: ConversationID) -> Bool { awaited?.thread == thread }
+
+    /// Shows what a sync stored while it goes on.
+    private func took(_ stored: Bool, failed: Bool?, in sync: Int) async {
+        guard active else { return }
+        if let failed { offline = failed }
+        if stored { await refresh() }
+        stopWaiting(after: sync)
+    }
+
+    private func stopWaiting(after sync: Int) {
+        if let awaited, awaited.syncs < sync { self.awaited = nil }
+    }
+
+    private func exchangeAll() async throws -> Exchange.SyncResult {
+        syncs += 1
+        let sync = syncs
+        let progress: @Sendable (UUID, Double) -> Void = { [weak self] id, fraction in
+            Task { @MainActor in self?.noteUpload(id, fraction) }
+        }
+        let refused: @Sendable (TimeInterval) -> Void = { [weak self] ahead in
+            Task { @MainActor in self?.checkClock(ahead) }
+        }
+        let taken: @Sendable (Bool, Bool?) -> Void = { [weak self] stored, failed in
+            Task { @MainActor in await self?.took(stored, failed: failed, in: sync) }
+        }
+        return try await VideoTransfer.$progress.withValue(progress) {
+            try await Relay.$refused.withValue(refused) {
+                try await Exchange.$taken.withValue(taken) { try await exchange.syncAll(now: wall()) }
+            }
+        }
+    }
+
     func sync() {
         guard active, inbox.card != nil else { return }
         if syncing != nil {
             needsSync = true
+            exchange.hurry()
             return
         }
         syncing = Task {
             repeat {
                 needsSync = false
+                resend = nil
                 do {
-                    let result = try await VideoTransfer.$progress.withValue({ [weak self] id, fraction in
-                        Task { @MainActor in self?.noteUpload(id, fraction) }
-                    }) { try await exchange.syncAll(now: Date()) }
+                    let result = try await exchangeAll()
                     guard !Task.isCancelled else { return }
                     offline = result.failure != nil
+                    resend = result.resend
                     // Something else may fail for hours. Video goes on without waiting for the next poll.
                     if result.moreVideo { needsSync = true }
                 } catch { if !Task.isCancelled { offline = true } }
                 guard !Task.isCancelled else { return }
                 await refresh()
                 guard !Task.isCancelled else { return }
+                // It may have failed before it got to the inbox.
+                stopWaiting(after: syncs)
             } while needsSync
             syncing = nil
         }

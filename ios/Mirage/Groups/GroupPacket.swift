@@ -34,26 +34,25 @@ struct GroupPacket: Codable, Sendable {
 
     func validate(expected: GroupMessageContext, receipt: GroupReceipt, envelope: Envelope,
                   now: Int64) throws -> (ChatItem.Content, ChatPolicy?, Snap?) {
-        guard version == 1, context == expected, deliveryID == receipt.deliveryID, expiresAt == receipt.expiresAt,
-              ChatPacket.validWindow(issuedAt: issuedAt, expiresAt: expiresAt,
-                                     relayExpiry: envelope.expiresAt, now: now) else {
-            throw Relay.Failure.invalidResponse
-        }
+        guard version == 1, ChatPacket.lastsOneDay(issuedAt: issuedAt, expiresAt: expiresAt)
+        else { throw Relay.Failure.invalidResponse }
+        guard context == expected, deliveryID == receipt.deliveryID, expiresAt == receipt.expiresAt,
+              try ChatPacket.checkWindow(issuedAt: issuedAt, expiresAt: expiresAt,
+                                         relayExpiry: envelope.expiresAt, now: now)
+        else { throw MismatchedPacket() }
         switch payload {
         case let .text(text, policy):
-            guard ChatPacket.isValidText(text), envelope.ciphertext == nil, envelope.attachmentID == nil,
-                  receipt.expectedPolicy == PolicyStamp(policy), policy.revision != 0 || policy == .initial
+            guard ChatPacket.isValidText(text), policy.revision != 0 || policy == .initial
             else { throw Relay.Failure.invalidResponse }
+            guard envelope.ciphertext == nil, envelope.attachmentID == nil, receipt.expectedPolicy == PolicyStamp(policy)
+            else { throw MismatchedPacket() }
             return (.text(text), policy, nil)
         case let .photo(snap):
-            guard let bytes = envelope.ciphertext, snap.groupID == context.groupID,
-                  snap.senderID == context.sender.id, snap.recipientID == context.owner.id,
-                  snap.messageID == context.messageID, snap.issuedAt == issuedAt, snap.expiresAt == expiresAt,
-                  snap.attachmentID.relayID == envelope.attachmentID,
-                  snap.policy.map(PolicyStamp.init) == receipt.expectedPolicy else {
-                throw Snap.Failure.invalidDescriptor
-            }
-            try PhotoCodec.verifyDigest(bytes, expected: snap.digest)
+            guard snap.groupID == context.groupID, snap.senderID == context.sender.id, snap.recipientID == context.owner.id,
+                  snap.messageID == context.messageID, snap.issuedAt == issuedAt, snap.expiresAt == expiresAt
+            else { throw Snap.Failure.invalidDescriptor }
+            guard snap.fits(envelope), snap.policy.map(PolicyStamp.init) == receipt.expectedPolicy
+            else { throw MismatchedPacket() }
             return (.photo(retention: snap.retention, seconds: snap.seconds), snap.policy, snap)
         }
     }
@@ -93,11 +92,13 @@ extension LocalState {
         guard try checkIdentity(packet, from: peer) else { return .skip }
         let engine = SignalEngine(id: me.id, records: records, pins: [peer: context.sender.card.identityKey])
         let bytes = try engine.open(packet, from: peer)
-        let decoded = try JSONDecoder().decode(GroupPacket.self, from: bytes)
-        let (content, policy, photo) = try decoded.validate(expected: context, receipt: receipt,
-                                                            envelope: envelope, now: now)
+        let (decoded, (content, policy, photo)) = try engine.reading(bytes) {
+            let decoded = try JSONDecoder().decode(GroupPacket.self, from: bytes)
+            return (decoded, try decoded.validate(expected: context, receipt: receipt, envelope: envelope, now: now))
+        }
+        // It may fit once the group has its next timer.
         if let policy, PolicyStamp(policy) == PolicyStamp(group.roster.policy), policy != group.roster.policy {
-            throw ChatPacket.Failure.invalidPolicy
+            throw MismatchedPacket()
         }
         // An embedded historical duration governs only this copy. Only a verified
         // group-read setting may change the group policy.

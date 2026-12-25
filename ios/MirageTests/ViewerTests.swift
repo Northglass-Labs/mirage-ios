@@ -44,9 +44,13 @@ final class ViewerTests: XCTestCase {
     }
 
     private func seed(_ vault: Vault, _ retention: Retention, seconds: Int? = nil,
-                      width: CGFloat = 6, outgoing: Bool = false, openToken: UUID? = nil) async throws -> UUID {
+                      width: CGFloat = 6, outgoing: Bool = false, openToken: UUID? = nil,
+                      color: UIColor = .black) async throws -> UUID {
         let source = UIGraphicsImageRenderer(size: CGSize(width: width, height: 6))
-            .jpegData(withCompressionQuality: 1) { $0.fill(CGRect(x: 0, y: 0, width: width, height: 6)) }
+            .jpegData(withCompressionQuality: 1) {
+                color.setFill()
+                $0.fill(CGRect(x: 0, y: 0, width: width, height: 6))
+            }
         let photo = try PhotoCodec.prepare(source)
         let me = recipient, peer = sender
         let snap = try Snap(senderID: outgoing ? me : peer, recipientID: outgoing ? peer : me, issuedAt: 1_000_000,
@@ -327,6 +331,78 @@ final class ViewerTests: XCTestCase {
         XCTAssertNil(file)
     }
 
+    /// How many pixels are red between two heights. It draws the content, not its window: another test can leave
+    /// the app's privacy cover on every window.
+    private func red(in view: UIView, from top: CGFloat, to bottom: CGFloat) throws -> Int {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let size = CGSize(width: view.bounds.width.rounded(), height: bottom - top)
+        let image = UIGraphicsImageRenderer(size: size, format: format).image { _ in
+            view.drawHierarchy(in: view.bounds.offsetBy(dx: 0, dy: -top), afterScreenUpdates: true)
+        }
+        let picture = try XCTUnwrap(image.cgImage), width = picture.width, height = picture.height
+        var bytes = [UInt8](repeating: 0, count: width * height * 4)
+        try bytes.withUnsafeMutableBytes { buffer in
+            let context = try XCTUnwrap(CGContext(data: buffer.baseAddress, width: width, height: height, bitsPerComponent: 8,
+                                                  bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+                                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+            context.draw(picture, in: CGRect(x: 0, y: 0, width: width, height: height))
+        }
+        return stride(from: 0, to: bytes.count, by: 4).count { bytes[$0] > 200 && bytes[$0 + 1] < 60 && bytes[$0 + 2] < 60 }
+    }
+
+    func testDeletingAMessageLeavesTheOtherThumbnailsAlone() async throws {
+        let vault = try Vault(namespace: namespace)
+        let kept = try await seed(vault, .saved, outgoing: true, color: .red)
+        let deleted = try await seed(vault, .saved, outgoing: true)
+        let session = try session(vault)
+        await session.refresh()
+        let item = try XCTUnwrap(session.thread(for: sender).first { $0.id == kept })
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let rows = VStack(spacing: 0) {
+            MessageRow(item: item).frame(height: 300)
+            Quote(original: item, name: "You").frame(height: 100)
+        }
+        let content = UIHostingController(rootView: rows.frame(maxHeight: .infinity, alignment: .top)
+            .ignoresSafeArea().environment(session).environment(ThreadControls()))
+        window.rootViewController = content
+        window.isHidden = false
+        defer { window.isHidden = true }
+        let loaded = ContinuousClock.now + .seconds(5)
+        while try red(in: content.view, from: 0, to: 300) == 0 || red(in: content.view, from: 300, to: 400) == 0, .now < loaded {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let row = try red(in: content.view, from: 0, to: 300), quote = try red(in: content.view, from: 300, to: 400)
+        XCTAssertGreaterThan(row, 10_000)
+        XCTAssertGreaterThan(quote, 1_000)
+        // Whoever reads it again can't open it.
+        let folder = URL.applicationSupportDirectory.appending(path: namespace.uuidString)
+        let files = try XCTUnwrap(FileManager.default.enumerator(at: folder, includingPropertiesForKeys: nil)).compactMap { $0 as? URL }
+        try Data([1]).write(to: XCTUnwrap(files.first { $0.lastPathComponent.contains(kept.uuidString) }))
+        let again = try? await session.viewer.preview(kept, peer: sender)
+        XCTAssertNil(again)
+        try await session.deleteItem(deleted)
+        XCTAssertEqual(session.thread(for: sender).map(\.id), [kept])
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertGreaterThan(try red(in: content.view, from: 0, to: 300), row * 9 / 10, "The photo in its row loaded again")
+        XCTAssertGreaterThan(try red(in: content.view, from: 300, to: 400), quote * 9 / 10, "The photo in the quote loaded again")
+    }
+
+    func testAThumbnailGoesOnLoadingWhileAnotherMessageIsDeleted() async throws {
+        let vault = try Vault(namespace: namespace)
+        let kept = try await seed(vault, .saved, outgoing: true)
+        let deleted = try await seed(vault, .saved, outgoing: true)
+        let session = try session(vault)
+        await session.refresh()
+        let image = try? await session.viewer.preview(kept, peer: sender) { sealed in
+            try await session.deleteItem(deleted)
+            return try await PhotoCodec.preview(sealed)
+        }
+        XCTAssertNotNil(image)
+        XCTAssertEqual(session.thread(for: sender).map(\.id), [kept])
+    }
+
     func testExpiryWhileOpen() async throws {
         let vault = try Vault(namespace: namespace)
         let id = try await seed(vault, .saved)
@@ -380,6 +456,60 @@ final class ViewerTests: XCTestCase {
         XCTAssertNil(inactiveImage)
         let unseen = try await vault.transaction { $0.history[id]?.isUnread }
         XCTAssertEqual(unseen, true)
+    }
+
+    /// A chat with one text. What changes in it while it is open, and what Chats has to say afterwards.
+    private func openChat(_ vault: Vault, outgoing: Bool) async throws -> (session: Session, change: () async throws -> Void) {
+        let me = recipient, peer = sender, id = UUID(), now = wall
+        try await vault.transaction { state in
+            state.account = Account(card: Card(id: me, identityKey: Data()), credential: Data(), pending: [])
+            state.contacts[peer] = Contact(card: Card(id: peer, identityKey: Data()), isFriend: true, localVerified: true, remoteVerified: true)
+            state.history = [:]
+            state.record(.text("Private"), id: id, peer: peer, issuedAt: 1_000_000, outgoing: outgoing, policy: .initial, message: UUID())
+            if outgoing { state.history[id]?.status = .sent }
+        }
+        let session = try session(vault)
+        await session.refresh()
+        XCTAssertEqual(session.inbox.activity[peer]?.compactLabel, outgoing ? "Sent" : "New message")
+        return (session, {
+            try await vault.transaction { state in
+                if outgoing { state.history[id]?.marks = [peer: ItemTimes(delivered: 1_000_001, seen: 1_000_002)] }
+                else { state.markSeen(id, at: now) }
+            }
+        })
+    }
+
+    /// Nothing here syncs, polls or refreshes by itself.
+    private func expectInChats(_ label: String, _ session: Session, _ message: String, line: UInt = #line) async throws {
+        let end = ContinuousClock.now + .seconds(2)
+        while session.inbox.activity[sender]?.compactLabel != label, .now < end { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(session.inbox.activity[sender]?.compactLabel, label, message, line: line)
+        XCTAssertEqual(session.inbox.activity[sender]?.unread, 0, message, line: line)
+        XCTAssertTrue(session.thread(for: sender).isEmpty, "Nothing of the chat may stay", line: line)
+    }
+
+    func testChatsIsNeverOlderThanTheChatThatWasLeft() async throws {
+        for (outgoing, label) in [(false, "Received"), (true, "Opened")] {
+            let vault = try Vault(namespace: namespace)
+            var (session, change) = try await openChat(vault, outgoing: outgoing)
+            try await change()
+            let leave = Task { session.path = [] }
+            await session.refresh()
+            await leave.value
+            try await expectInChats(label, session, "The chat was left while a refresh was running")
+
+            (session, change) = try await openChat(vault, outgoing: outgoing)
+            try await change()
+            session.path = []
+            try await expectInChats(label, session, "Nothing had refreshed")
+
+            (session, change) = try await openChat(vault, outgoing: outgoing)
+            try await change()
+            session.path = []
+            let next = Task { session.path = [.settings] }
+            await next.value
+            try await expectInChats(label, session, "The next page was opened before the refresh had finished")
+        }
     }
 
     func testVisibleOnlyAndActiveThread() async throws {

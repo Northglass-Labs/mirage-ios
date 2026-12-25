@@ -23,10 +23,22 @@ struct SettingsView: View {
                     ForEach(Appearance.allCases, id: \.self) { Text($0.rawValue) }
                 }
             } footer: { Text("System follows this iPhone’s setting. The camera is always dark.").foregroundStyle(Color.muted) }
+            Section {
+                NavigationLink(value: Screen.storyAudience) {
+                    LabeledContent("Who Can See My Story", value: session.shelf.choiceLabel)
+                }
+                Toggle("Show New Stories in Chats", isOn: story(\.hidesInChats))
+            } header: { Text("Stories") }
+            Section {
+                Toggle("Show When I View Stories", isOn: story(\.hidesViews))
+            } footer: { Text("If you turn this off, you won’t see who viewed yours either.").foregroundStyle(Color.muted) }
         }
         .listPage()
         #if DEBUG
-        .onAppear { if SyntheticScenario.opened == "username" { naming = true } }
+        .onAppear {
+            if SyntheticScenario.opened == "username" { naming = true }
+            if SyntheticScenario.opened == "emoji" { choosing = true }
+        }
         #endif
         .navigationTitle("Settings").navigationBarTitleDisplayMode(.inline)
         .tint(.glow)
@@ -41,6 +53,13 @@ struct SettingsView: View {
                 choosing = false
                 Task { await session.setDefaultReaction(emoji) }
             }
+        }
+    }
+
+    /// On means that nothing is hidden.
+    private func story(_ hidden: WritableKeyPath<StorySettings, Bool> & Sendable) -> Binding<Bool> {
+        Binding { !session.shelf.settings[keyPath: hidden] } set: { shown in
+            Task { await session.changeStorySettings { $0[keyPath: hidden] = !shown } }
         }
     }
 }

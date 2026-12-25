@@ -87,6 +87,15 @@ final class StorySessionTests: XCTestCase {
         XCTAssertFalse(session.stories.failed)
     }
 
+    /// An eye is wider than a heart. Offered half the room each, the views lost part of their number.
+    func testCountsKeepTheirDigitsAtTheirOwnWidth() {
+        for (views, hearts) in [(0, 0), (7, 2), (12, 10), (12, 3), (3, 12)] {
+            let host = UIHostingController(rootView: StoryCounts(views: views, hearts: hearts))
+            let ideal = host.sizeThatFits(in: CGSize(width: 10_000, height: 10_000))
+            XCTAssertEqual(host.sizeThatFits(in: ideal).width, ideal.width, "\(views) views, \(hearts) hearts")
+        }
+    }
+
     func testNobodyToPostTo() async throws {
         let session = try await session()
         let everyone = Set(session.inbox.friends.map(\.id))
@@ -101,23 +110,18 @@ final class StorySessionTests: XCTestCase {
 
     func testMoreFriendsThanAStoryReaches() async throws {
         let session = try await session()
+        let known = session.shelf.audience
         try await session.pairing.vault.transaction { state in
-            let friend = try XCTUnwrap(state.contacts.values.first { state.storyAccess(for: $0) == .included })
-            for _ in 0..<Story.friendLimit {
-                var other = Contact(card: Card(id: UUID(), identityKey: friend.card.identityKey))
-                other.isFriend = friend.isFriend
-                other.localVerified = friend.localVerified
-                other.remoteVerified = friend.remoteVerified
-                state.contacts[other.card.id] = other
-                state.storyPeers?.insert(other.card.id)
-            }
+            try StoryTests.befriend((known...Story.friendLimit).map { _ in UUID() }, in: &state)
+            try StoryTests.befriend((0..<3).map { _ in UUID() }, withStories: false, in: &state)
         }
         await session.refresh()
-        XCTAssertGreaterThan(session.shelf.audience, Story.friendLimit)
-        XCTAssertNotNil(session.storyObstacle, "Nobody is left out without a word")
-        let some = Set(session.shelf.readers.filter { $0.access == .included }.prefix(5).map(\.id))
-        await session.changeStorySettings { $0.excluded.formUnion(some) }
-        XCTAssertNil(session.storyObstacle)
+        XCTAssertEqual(session.shelf.audience, 51)
+        XCTAssertEqual(session.storyObstacle, "Choose up to 50 friends", "Nobody is left out without a word")
+        let one = try XCTUnwrap(session.shelf.readers.first { $0.access == .included }).id
+        await session.changeStorySettings { $0.excluded.insert(one) }
+        XCTAssertEqual(session.shelf.audience, 50)
+        XCTAssertNil(session.storyObstacle, "Those who may not get it take nobody's place")
     }
 
     func testAddIsForgottenOnceTheAppIsLeft() async throws {

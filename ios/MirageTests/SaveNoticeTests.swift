@@ -881,11 +881,11 @@ final class SaveNoticeTests: XCTestCase {
         let start = Date()
         try await save(message, on: b, now: start)
         await mail.refuse(a.id)
-        do { try await b.sync(now: start); XCTFail("Quota") } catch Relay.Failure.status(429) {}
+        try await b.sync(now: start)
         try await talk(a, b, now: start)
         try await b.sync(now: start + 65)
         await mail.refuse(b.id)
-        do { try await a.sync(now: start + 65); XCTFail("Quota") } catch Relay.Failure.status(429) {}
+        try await a.sync(now: start + 65)
         let told = try await rows(a)
         XCTAssertEqual(told.count, 1)
         try await talk(a, b, now: start + 65)
@@ -937,6 +937,19 @@ final class SaveNoticeTests: XCTestCase {
         XCTAssertEqual(suspended.heldEvents?.isEmpty, true)
     }
 
+    /// What a relay can read of a request. Base64 can spell any short word by chance, so what is sealed is left out,
+    /// and so are the public keys that a phone publishes.
+    private func readable(_ request: Data) throws -> String {
+        func strip(_ value: Any) -> Any {
+            if let row = value as? [String: Any] {
+                return row.filter { !["packet", "ciphertext", "keys", "lastResort"].contains($0.key) }.mapValues(strip)
+            }
+            return (value as? [Any])?.map(strip) ?? value
+        }
+        let rest = strip(try JSONSerialization.jsonObject(with: request))
+        return String(decoding: try JSONSerialization.data(withJSONObject: rest), as: UTF8.self).lowercased()
+    }
+
     func testRelaySeesOrdinaryDeliveries() async throws {
         let all = try await phones()
         let (a, b, c) = (all[0], all[1], all[2])
@@ -960,7 +973,8 @@ final class SaveNoticeTests: XCTestCase {
         for request in requests {
             let text = String(decoding: request, as: UTF8.self).lowercased()
             for id in notices { XCTAssertFalse(text.contains(id.relayID)) }
-            for word in ["notice", "camera", "photo", "saved"] { XCTAssertFalse(text.contains(word), word) }
+            let open = try readable(request)
+            for word in ["notice", "camera", "photo", "saved"] { XCTAssertFalse(open.contains(word), word) }
             guard let row = try JSONSerialization.jsonObject(with: request) as? [String: Any],
                   sends.contains(where: { $0.deliveryID == row["deliveryID"] as? String }), row["packet"] != nil else { continue }
             found += 1

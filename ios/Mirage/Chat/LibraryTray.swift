@@ -106,6 +106,8 @@ struct LibraryTrayView: View {
                         .frame(width: item.problem == nil ? side : side * 1.7, height: side)
                         .background(Color.lagoon)
                         .clipShape(.rect(cornerRadius: 16))
+                        // A wide photo hangs over its neighbour's button, unseen.
+                        .contentShape(Rectangle())
                         .overlay { RoundedRectangle(cornerRadius: 16).stroke(.primary.opacity(0.11)) }
                         .accessibilityElement(children: .ignore)
                         .accessibilityLabel(item.problem ?? "Photo \(item.number)")

@@ -18,6 +18,9 @@
     "outstandingManifestsPerSender": 2880,
     "deliveriesPerSenderPerRollingHour": 600,
     "pendingDeliveriesPerInbox": 100,
+    "pendingDeliveriesPerInboxFromOneSender": 50,
+    "pendingDeliveriesPerInboxWithAlertOrPhoto": 150,
+    "pendingDeliveriesPerInboxWithAlertOrPhotoFromOneSender": 75,
     "deliveryWindowMilliseconds": 86400000,
     "clockSkewMilliseconds": 300000,
     "maximumRevision": 9007199254740991

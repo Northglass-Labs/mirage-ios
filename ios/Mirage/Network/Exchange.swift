@@ -1,7 +1,8 @@
 import Foundation
 import SignalKit
+import Synchronization
 
-struct Envelope: Codable, Sendable {
+struct Envelope: Codable, Equatable, Sendable {
     let deliveryID: String
     let recipient: String
     let expiresAt: Int64
@@ -46,18 +47,58 @@ struct SyncTime: Sendable {
 
 actor Exchange {
     enum Failure: Error { case policyChanged }
+    /// Set by whoever shows what arrives, for one sync. Called once the inbox is taken, with whether anything
+    /// was stored, and again if something from strangers was. The rest of a sync can take minutes.
+    /// While it moves videos, it calls this between them. Then it also knows whether anything else has failed.
+    @TaskLocal static var taken: (@Sendable (_ stored: Bool, _ failed: Bool?) -> Void)?
 
     let vault: Vault
     let relay: Relay
     private var syncing = false
-    private var waiting: [CheckedContinuation<Void, Never>] = []
+    private(set) var waiting: [CheckedContinuation<Void, Never>] = []
+    /// How long a sync goes on with videos and stories before the next one looks into the inbox again.
+    /// As long, a story that someone watches keeps a sync waiting.
+    let videoTime: Duration
+    private let hurried = Mutex(false)
 
-    init(vault: Vault, relay: Relay) {
+    /// A question to the relay whose answer hardly changes by itself.
+    struct Asked {
+        private let account: UUID, people: Set<UUID>, at: Int64, published: Int
+
+        init(_ account: Account, about people: Set<UUID> = [], at: Int64, published: Int) {
+            self.account = account.card.id
+            self.people = people
+            self.at = at
+            self.published = published
+        }
+
+        /// After five minutes, about someone new, or if this phone has published keys meanwhile. What it sends
+        /// uses up none of them, and in a busy chat every sync sends something.
+        func isDue(since last: Asked?) -> Bool {
+            guard let last, last.account == account, last.published == published else { return true }
+            // This phone's clock may have gone back since.
+            return !(0..<300_000).contains(at - last.at) || !people.isSubset(of: last.people)
+        }
+    }
+    let tally = Relay.Tally()
+    private var keysAsked: Asked?
+    private let claimPauses = ClaimPauses()
+    var capabilitiesAsked: Asked?
+
+    init(vault: Vault, relay: Relay, videoTime: Duration = .seconds(20)) {
         self.vault = vault
+        self.videoTime = videoTime
+        var relay = relay
+        relay.tally = tally
         self.relay = relay
     }
 
-    /// One sync, or one part of a story, at a time.
+    /// Something is new. A sync that moves videos ends after the current part, so that another can begin.
+    nonisolated func hurry() { hurried.withLock { $0 = true } }
+
+    private var isWanted: Bool { !waiting.isEmpty || hurried.withLock { $0 } }
+
+    /// One sync, or one story that loads, at a time, in the order in which they asked.
     func enter() async {
         if syncing { await withCheckedContinuation { waiting.append($0) } }
         syncing = true
@@ -107,7 +148,7 @@ actor Exchange {
                                 messageID: delivery, attachmentID: id,
                                 policy: retention == .saved ? contact.policy : nil, openToken: UUID())
             let engine = SignalEngine(id: me.id, records: state.records, pins: [peer: contact.card.identityKey])
-            let packet = try engine.seal(JSONEncoder().encode(snap), to: peer)
+            let packet = try engine.seal(JSONEncoder().encode(snap), to: peer, now: issuedAt)
             state.records = try engine.records()
             state.recordPhoto(StoredPhoto(snap: snap, assetID: id), outgoing: true)
             state.contacts[peer]?.outbox.append(Outgoing(deliveryID: delivery, expiresAt: snap.expiresAt,
@@ -131,6 +172,8 @@ actor Exchange {
         let failure: Error?
         /// More video work is ready now.
         let moreVideo: Bool
+        /// When something that the relay refused may be sent again, at the earliest. Nil if nothing waits.
+        let resend: Date?
     }
 
     /// Throws only if the sync couldn't go on, or if video itself has to wait.
@@ -138,44 +181,51 @@ actor Exchange {
         let clock = SyncTime(now)
         await enter()
         defer { leave() }
+        hurried.withLock { $0 = false }
+        let began = clock.milliseconds
         try Task.checkCancellation()
-        let (account, queue) = try await vault.transaction { state in
+        let (account, queue, held) = try await vault.transaction { state in
             state.pruneFriendLinks(now: clock.milliseconds)
             state.pruneOpens(now: clock.milliseconds)
             state.pruneEvents(now: clock.milliseconds)
             state.pruneMarks(now: clock.milliseconds)
+            state.mutedStrangers = state.mutedStrangers?.filter { $0.value > clock.milliseconds }
             state.receipts = state.receipts.filter { $0.value > clock.milliseconds }
             _ = state.sweepVideoTransfers(at: clock.milliseconds)
+            let held = state.contacts.filter { !$1.outbox.isEmpty && $1.waitsToSend(at: clock.milliseconds) }.keys
             return (try state.enrolled(), state.contacts.flatMap { peer, contact in
                 let waiting = state.awaitsFriendConfirmation(peer)
-                return contact.outbox.map { (peer, $0, waiting) }
-            })
+                return held.contains(peer) ? [] : contact.outbox.map { (peer, $0, waiting) }
+            }, Set(held))
         }
         let client = relay.authenticated(account)
         var failure: Error?
         // People who still wait for something from an earlier attempt. What this phone sends by itself
         // waits as well.
-        var stuck = Set<UUID>()
+        var stuck = held
         for (peer, item, waiting) in queue where !waiting {
             try Task.checkCancellation()
             do { try await upload(item, to: peer, overtaking: stuck.contains(peer), client: client, clock: clock) }
             catch {
-                stuck.insert(peer)
-                failure = failure ?? error
+                let problem = try await hold(peer, after: error, stuck: &stuck, clock: clock)
+                failure = failure ?? problem
             }
         }
-        do { try await Pairing(vault: vault, relay: relay).replenish() }
-        catch { failure = failure ?? error }
-
         await syncMutes(client: client)
 
         let groups = GroupService(vault: vault, relay: relay)
         var refreshed = Set<UUID>()
+        // People in groups that this phone can't place. Nil unless it knows all of its groups.
+        var unplaced: Set<UUID>?
         do {
             let result = try await groups.refreshGroups()
             refreshed = result.ready
+            if result.failure == nil { unplaced = result.unplaced }
             failure = failure ?? result.failure
-            try await groups.connectMembers(account: account, ready: refreshed)
+        } catch { failure = failure ?? error }
+        do {
+            let problem = try await groups.connect(account: account, clock: clock, ready: refreshed, pauses: claimPauses)
+            failure = failure ?? problem
             try await groups.uploadConfirmations(account: account, clock: clock, ready: refreshed)
         } catch { failure = failure ?? error }
         do { try await uploadGroups(account: account, clock: clock, ready: refreshed) }
@@ -193,6 +243,7 @@ actor Exchange {
             } catch { failure = failure ?? error }
         }
 
+        var writes = vault.writes
         var cursor: Int?
         var deferred: [Entry] = []
         var candidates: [Entry] = []
@@ -271,6 +322,14 @@ actor Exchange {
                 }
             } catch { failure = failure ?? error }
         }
+        Self.taken?(vault.writes != writes, nil)
+        // Nothing in the inbox waits for new keys.
+        do {
+            let asking = Asked(account, at: clock.milliseconds, published: tally.value), isDue = asking.isDue(since: keysAsked)
+            let problem = try await Pairing(vault: vault, relay: relay).replenish(counting: isDue, clock: clock)
+            if isDue { keysAsked = asking }
+            failure = failure ?? problem
+        } catch { failure = failure ?? error }
         do { try await syncFriendControls(account: account, clock: clock) }
         catch { failure = failure ?? error }
         do { try await syncOpens(account: account, clock: clock, ready: refreshed, except: stuck) }
@@ -283,28 +342,49 @@ actor Exchange {
             try Task.checkCancellation()
             do { try await upload(item, to: peer, overtaking: stuck.contains(peer), client: client, clock: clock) }
             catch {
-                stuck.insert(peer)
-                failure = failure ?? error
+                let problem = try await hold(peer, after: error, stuck: &stuck, clock: clock)
+                failure = failure ?? problem
             }
         }
-        for entry in try await friendCandidates(candidates, account: account, clock: clock) {
+        var unwanted: [Entry] = []
+        let inspected = try await inspected(candidates, unplaced: unplaced, account: account, clock: clock)
+        writes = vault.writes
+        for entry in inspected {
             try Task.checkCancellation()
             do {
-                _ = try await receive(entry, account: account, client: client, clock: clock,
-                                      groupsReady: refreshed, inspectCandidate: true)
+                if try await receive(entry, account: account, client: client, clock: clock,
+                                     groupsReady: refreshed, inspectCandidate: true) == .unwanted { unwanted.append(entry) }
             } catch { failure = failure ?? error }
+        }
+        if vault.writes != writes { Self.taken?(true, nil) }
+        // Someone in a group that this phone can't place may still be wanted.
+        unwanted.removeAll { unplaced?.contains($0.sender) != false }
+        if !unwanted.isEmpty {
+            do { try await throwAway(unwanted, account: account, client: client, clock: clock, groups: groups) }
+            catch { failure = failure ?? error }
         }
         // A relay without the optional video routes must still carry chat.
         try Task.checkCancellation()
-        try? await syncCapabilities(account: account)
+        try? await syncCapabilities(account: account, clock: clock)
         // Receipts go last, once it's known who can read them.
         try Task.checkCancellation()
         stuck = try await syncMarks(account: account, clock: clock, ready: refreshed, except: stuck)
         let transfer = VideoTransfer(vault: vault, relay: relay, ready: refreshed)
-        let more = try await transfer.step(clock: clock)
-        // A video may have just arrived.
-        try await syncMarks(account: account, clock: clock, ready: refreshed, except: stuck)
-        return SyncResult(failure: failure, moreVideo: more)
+        let end = ContinuousClock.now + videoTime, failed = failure != nil, left = Mutex(stuck)
+        let more = try await transfer.step(clock: clock) { [ready = refreshed] in
+            guard .now < end, await !self.isWanted else { return false }
+            // A video may have just arrived. Neither its sender nor whoever looks at the chat waits for the next.
+            // Whoever couldn't be told isn't tried again, as the videos would wait for that each time.
+            let tried = try await self.syncMarks(account: account, clock: clock, ready: ready, except: left.withLock { $0 })
+            left.withLock { $0 = tried }
+            Self.taken?(true, failed)
+            return true
+        }
+        try await syncMarks(account: account, clock: clock, ready: refreshed, except: left.withLock { $0 })
+        // A short wait may have ended during this sync, after its turn.
+        let resend = try await vault.inspect { state, _ in state.nextSend(after: began) }
+        return SyncResult(failure: failure, moreVideo: more,
+                          resend: resend.map { Date(timeIntervalSince1970: Double($0) / 1000) })
     }
 
     private func upload(_ item: Outgoing, to peer: UUID, overtaking: Bool, client: Relay, clock: SyncTime) async throws {
@@ -324,15 +404,32 @@ actor Exchange {
             guard state.contacts[peer]?.outbox.contains(item) == true else { return }
             state.finish(item, peer: peer, status: status)
             state.contacts[peer]?.countSent(overtaking: overtaking)
+            if status == .sent, !overtaking { state.contacts[peer]?.retry = nil }
         }
+    }
+
+    /// Something couldn't be sent to this person. If the relay refused it, the next sync that tries again is
+    /// further away each time. Return what is wrong with the connection. A full inbox isn't.
+    private func hold(_ peer: UUID, after error: Error, stuck: inout Set<UUID>, clock: SyncTime) async throws -> Error? {
+        let first = stuck.insert(peer).inserted
+        guard case Relay.Failure.status(let code) = error, code == 429 || code >= 500 else { return error }
+        if first { try await vault.transaction { $0.contacts[peer]?.retry.backOff(now: clock.milliseconds) } }
+        return code == 429 ? nil : error
     }
 
     // Reserve the next slice in the protected vault. Track a delivery ID
     // because successful acknowledgements shrink pages.
-    private func friendCandidates(_ entries: [Entry], account: Account, clock: SyncTime) async throws -> [Entry] {
+    private func inspected(_ entries: [Entry], unplaced: Set<UUID>?, account: Account,
+                           clock: SyncTime) async throws -> [Entry] {
         guard !entries.isEmpty else { return [] }
         return try await vault.transaction { state in
-            guard state.isCurrentAccount(account), state.hasOpenFriendInvite(now: clock.milliseconds) else { return [] }
+            guard state.isCurrentAccount(account) else { return [] }
+            // Look for a friend request, or for what can be thrown away.
+            let open = state.hasOpenFriendInvite(now: clock.milliseconds)
+            let entries = entries.filter {
+                (open && $0.hasAttachment == false) || unplaced?.contains($0.sender) == false
+            }
+            guard !entries.isEmpty else { return [] }
             let start = entries.firstIndex { $0.deliveryID == state.friendScanCursor } ?? 0
             let count = min(8, entries.count)
             state.friendScanCursor = entries[(start + count) % entries.count].deliveryID
@@ -340,11 +437,36 @@ actor Exchange {
         }
     }
 
-    /// `waiting` is known here and stays on the relay until someone wants it.
-    enum Action { case skip, waiting, fetch, acknowledge, deferContent, candidate }
+    /// Finish with what nobody here asked for. That is final, so look at the groups once more. Someone may
+    /// have joined one and written to it since this sync first looked.
+    private func throwAway(_ entries: [Entry], account: Account, client: Relay, clock: SyncTime,
+                           groups: GroupService) async throws {
+        let known = try await groups.refreshGroups()
+        if let failure = known.failure { throw failure }
+        for entry in entries where !known.unplaced.contains(entry.sender) {
+            try Task.checkCancellation()
+            let finished = try await vault.transaction { state in
+                let now = clock.milliseconds
+                guard state.isCurrentAccount(account), state.refusesDirect(from: entry.sender, now: now),
+                      !state.sharesGroup(with: entry.sender, now: now),
+                      state.inboxAction(entry, ready: known.ready, now: now) == .candidate else { return false }
+                state.receipts[.delivery(sender: entry.sender, id: entry.deliveryID)] = entry.expiresAt
+                // While a link is out, their next message may be a request.
+                if state.contacts[entry.sender] == nil, !state.hasFriendLink { state.muteStranger(entry.sender, now: now) }
+                return true
+            }
+            if finished { _ = try await client.post(.ack, ["deliveryID": entry.deliveryID.relayID], as: Empty.self) }
+        }
+        await syncMutes(client: client)
+    }
+
+    /// `waiting` is known here and stays on the relay until someone wants it. `unwanted` came from someone
+    /// who has no business with this phone.
+    enum Action { case skip, waiting, fetch, acknowledge, deferContent, candidate, unwanted }
 
     /// Signal can't open a packet that waited through a long conversation. Report it once and leave
     /// it until it expires. Trying again can't help, and would show Mirage as offline for the next day.
+    /// One that this phone put off itself isn't reported, as nothing is wrong with the connection.
     private func receive(_ entry: Entry, account: Account, client: Relay, clock: SyncTime,
                          groupsReady: Set<UUID>, inspectCandidate: Bool = false) async throws -> Action {
         do {
@@ -352,15 +474,16 @@ actor Exchange {
                                     groupsReady: groupsReady, inspectCandidate: inspectCandidate)
         } catch let error as UnreadablePacket {
             let receipt = Receipt.delivery(sender: entry.sender, id: entry.deliveryID)
-            try await vault.transaction { state in
+            let waited = try await vault.transaction { state in
                 // A video's own rejection may allow a corrected envelope. One that is still downloading
                 // is fine, and the error came from an older one.
-                guard state.isCurrentAccount(account), state.videoRejections[receipt] == nil,
-                      !state.videoInbox.values.contains(where: { $0.receipt == receipt }) else { return }
-                var rejection = RejectedVideo(deadline: entry.expiresAt)
-                rejection.retry.after = rejection.deadline
-                state.videoRejections[receipt] = rejection
+                guard state.isCurrentAccount(account), state.videoRejections[receipt]?.digest == nil,
+                      !state.videoInbox.values.contains(where: { $0.receipt == receipt }) else { return false }
+                let waited = state.videoRejections[receipt] != nil
+                state.settle(receipt, until: entry.expiresAt)
+                return waited
             }
+            if waited { return .skip }
             throw error
         }
     }
@@ -379,6 +502,8 @@ actor Exchange {
         var action = plan
         if inspectCandidate {
             guard plan == .candidate else { return .skip }
+            // A friend request has no picture, so there's no need to download one.
+            guard entry.hasAttachment == false else { return .unwanted }
             action = .fetch
         }
         if action == .fetch {
@@ -388,8 +513,14 @@ actor Exchange {
             do { envelope = try await client.post(.fetch, request, as: Envelope.self) }
             catch Relay.Failure.status(404) { return .skip }
             guard !inspectCandidate || (envelope.group == nil && envelope.attachmentID == nil
-                                        && envelope.ciphertext == nil && envelope.videoManifest == nil)
-            else { return .skip }
+                                        && envelope.ciphertext == nil && envelope.videoManifest == nil) else {
+                // It isn't a request, but it isn't clear that nobody will want it.
+                try await vault.transaction { state in
+                    guard state.isCurrentAccount(account) else { return }
+                    state.putOff(receipt, until: entry.expiresAt, now: clock.milliseconds)
+                }
+                return .skip
+            }
             guard envelope.deliveryID == request["deliveryID"], envelope.sender == peer.uuidString.lowercased(),
                   envelope.recipient == account.card.id.uuidString.lowercased(),
                   envelope.expiresAt == entry.expiresAt, (2...3).contains(envelope.kind),
@@ -402,10 +533,8 @@ actor Exchange {
                 guard state.isCurrentAccount(account), state.discardsDirect(from: peer, now: now) else { return nil }
                 if direct { return media ? .acknowledge : nil }
                 guard !state.hasGroupPeer(peer, in: groupsReady, now: now) else { return nil }
-                // A group this phone can't place yet. Don't download it again on every sync.
-                var rejection = state.videoRejections[receipt] ?? RejectedVideo(deadline: entry.expiresAt)
-                rejection.retry.wait(now: now, minimum: 60_000)
-                state.videoRejections[receipt] = rejection
+                // A group this phone can't place yet.
+                state.putOff(receipt, until: entry.expiresAt, now: now)
                 return .skip
             }
             if let settled {
@@ -420,7 +549,11 @@ actor Exchange {
                     let now = clock.milliseconds
                     guard try !state.queueDownload(envelope, from: peer, deliveryID: entry.deliveryID,
                                                    owner: account.card, manifest: manifest,
-                                                   now: now, ready: groupsReady) else { return (.deferContent, nil) }
+                                                   now: now, ready: groupsReady)
+                    else {
+                        return (envelope.group.map { state.deferGroup($0.groupID, entry, now: now) }
+                                    ?? state.deferDirect(entry, now: now), nil)
+                    }
                     return (.skip, try state.prepareDownloads(account: account, now: now, ready: groupsReady))
                 }
                 // Thrown only now, so the rejection is saved.
@@ -436,9 +569,12 @@ actor Exchange {
             if let group = envelope.group {
                 let asset = UUID()
                 action = try await vault.transaction(staging: envelope.ciphertext, id: asset) { state in
+                    let now = clock.milliseconds
                     guard state.canFinishFetch(account, peer: peer, pin: pin) else { return .skip }
-                    return try state.receiveGroup(envelope, receipt: group, localID: asset,
-                                                  now: clock.milliseconds, ready: groupsReady)
+                    return try state.opening(receipt, until: entry.expiresAt, now: now) {
+                        let action = try $0.receiveGroup(envelope, receipt: group, localID: asset, now: now, ready: groupsReady)
+                        return action == .deferContent ? $0.deferGroup(group.groupID, entry, now: now) : action
+                    }
                 }
             } else if let bytes = envelope.ciphertext {
                 let asset = UUID()
@@ -447,27 +583,11 @@ actor Exchange {
                     guard entry.expiresAt > now, state.canFinishFetch(account, peer: peer, pin: pin),
                           let contact = state.contacts[peer],
                           try state.checkIdentity(packet, from: peer) else { return .skip }
-                    guard contact.canSend else { return .deferContent }
-                    let engine = SignalEngine(id: account.card.id, records: state.records,
-                                              pins: [peer: contact.card.identityKey])
-                    let snap = try JSONDecoder().decode(Snap.self, from: engine.open(packet, from: peer))
-                    guard snap.groupID == nil, snap.senderID == peer, snap.recipientID == account.card.id,
-                          snap.messageID == entry.deliveryID,
-                          snap.attachmentID.uuidString.lowercased() == envelope.attachmentID,
-                          ChatPacket.validWindow(issuedAt: snap.issuedAt, expiresAt: snap.expiresAt,
-                                                 relayExpiry: entry.expiresAt, now: now) else {
-                        throw Snap.Failure.invalidDescriptor
+                    guard contact.canSend else { return state.deferDirect(entry, now: now) }
+                    return try state.opening(receipt, until: entry.expiresAt, now: now) {
+                        try $0.receivePhoto(envelope, from: contact.card, delivery: entry.deliveryID, assetID: asset, now: now)
+                        return .acknowledge
                     }
-                    try PhotoCodec.verifyDigest(bytes, expected: snap.digest)
-                    let message = Receipt.message(sender: peer, id: snap.messageID)
-                    if state.receipts[message] == nil {
-                        state.recordPhoto(StoredPhoto(snap: snap, assetID: asset), outgoing: false)
-                        state.noteDelivered(asset, now: now)
-                        state.receipts[message] = snap.expiresAt
-                    }
-                    state.records = try engine.records()
-                    state.receipts[receipt] = snap.expiresAt
-                    return .acknowledge
                 }
             } else {
                 action = try await vault.transaction { state in
@@ -484,11 +604,18 @@ actor Exchange {
                         if state.discardsDirect(from: peer, now: now), !state.sharesGroup(with: peer, now: now) {
                             return .acknowledge
                         }
+                        if inspectCandidate, state.refusesDirect(from: peer, now: now) {
+                            guard state.mayStillAccept(packet, from: peer) else { return .unwanted }
+                            state.putOff(receipt, until: entry.expiresAt, now: now)
+                            return .skip
+                        }
                         return state.expectsFriendControl(from: peer, now: now) ? .deferContent : .skip
                     }
-                    return try state.receiveChat(packet, from: peer, deliveryID: entry.deliveryID,
-                                                 relayExpiry: entry.expiresAt, now: now, readyGroups: groupsReady)
-                        ? .acknowledge : (contact.canSend ? .skip : .deferContent)
+                    return try state.opening(receipt, until: entry.expiresAt, now: now) {
+                        try $0.receiveChat(packet, from: peer, deliveryID: entry.deliveryID,
+                                           relayExpiry: entry.expiresAt, now: now, readyGroups: groupsReady)
+                            ? .acknowledge : (contact.canSend ? .skip : .deferContent)
+                    }
                 }
             }
         }
@@ -498,6 +625,71 @@ actor Exchange {
 }
 
 private extension LocalState {
+    /// When the first wait ends of everything that waits to be sent again. Each counts once, as what still
+    /// can't go when its wait ends has another reason. Videos are left out. They ask a full inbox again
+    /// after seconds, for as long as it's full, and that would be a sync at every chance.
+    func nextSend(after moment: Int64) -> Int64? {
+        let held = contacts.filter { !$1.outbox.isEmpty && ($1.retry?.after ?? 0) > moment }
+        var waits = held.values.compactMap(\.retry?.after)
+        waits += friendOutbox.values.compactMap(\.retry?.after)
+        waits += groups.values.flatMap(\.pendingConfirmations).compactMap(\.retry?.after)
+        waits += groupOutbox.values.flatMap { send in
+            send.retryAt.filter { peer, _ in
+                peer == send.batch.sender.id ? send.deadline == nil : send.progress.recipients[peer] == .queued
+            }.values
+        }
+        // The rest goes to nobody who is still to get a message.
+        waits += (pendingOpens ?? [:]).compactMap { id, open in
+            history[id]?.author.flatMap { held[$0] } == nil ? open.retry?.after : nil
+        }
+        waits += (pendingEvents ?? [:]).values.compactMap { held[$0.peer] == nil ? $0.retry?.after : nil }
+        waits += (pendingMarks ?? [:]).values.compactMap { held[$0.peer] == nil ? $0.retry?.after : nil }
+        return waits.filter { $0 > moment }.min()
+    }
+
+    mutating func receivePhoto(_ envelope: Envelope, from peer: Card, delivery: UUID, assetID: UUID, now: Int64) throws {
+        let me = try enrolled().card
+        let engine = SignalEngine(id: me.id, records: records, pins: [peer.id: peer.identityKey])
+        let bytes = try engine.open(Packet(kind: envelope.kind, bytes: envelope.packet), from: peer.id)
+        let snap = try engine.reading(bytes) {
+            let snap = try JSONDecoder().decode(Snap.self, from: bytes)
+            guard snap.groupID == nil, snap.senderID == peer.id, snap.recipientID == me.id,
+                  ChatPacket.lastsOneDay(issuedAt: snap.issuedAt, expiresAt: snap.expiresAt)
+            else { throw Snap.Failure.invalidDescriptor }
+            guard snap.messageID == delivery, snap.fits(envelope),
+                  try ChatPacket.checkWindow(issuedAt: snap.issuedAt, expiresAt: snap.expiresAt,
+                                             relayExpiry: envelope.expiresAt, now: now)
+            else { throw MismatchedPacket() }
+            return snap
+        }
+        let message = Receipt.message(sender: peer.id, id: snap.messageID)
+        if receipts[message] == nil {
+            recordPhoto(StoredPhoto(snap: snap, assetID: assetID), outgoing: false)
+            noteDelivered(assetID, now: now)
+            receipts[message] = snap.expiresAt
+        }
+        records = try engine.records()
+        receipts[.delivery(sender: peer.id, id: delivery)] = snap.expiresAt
+    }
+
+    /// Leaves a photo or video for later, or for good if only a friend could have sent it. One for a group
+    /// would go too if it came without its receipt, as nobody opens it to see. The relay always sends the
+    /// receipt that it stored, so that doesn't happen.
+    mutating func deferDirect(_ entry: Entry, now: Int64) -> Exchange.Action {
+        guard refusesDirect(from: entry.sender, now: now) else { return .deferContent }
+        settle(.delivery(sender: entry.sender, id: entry.deliveryID), until: entry.expiresAt)
+        return .skip
+    }
+
+    /// Leaves what a member sent for the end of this sync. If the group has another key for them than this
+    /// phone, no sync helps until one of the two changes, so it waits longer each time.
+    mutating func deferGroup(_ group: UUID, _ entry: Entry, now: Int64) -> Exchange.Action {
+        guard let contact = contacts[entry.sender], let member = groups[group]?.roster.member(entry.sender),
+              member.card != contact.card else { return .deferContent }
+        putOff(.delivery(sender: entry.sender, id: entry.deliveryID), until: entry.expiresAt, now: now)
+        return .skip
+    }
+
     func canFinishFetch(_ account: Account, peer: UUID, pin: Contact?) -> Bool {
         let current = contacts[peer]
         return isCurrentAccount(account) && current?.card == pin?.card && current?.changed != true
@@ -509,7 +701,7 @@ private extension LocalState {
         guard entry.expiresAt > now, peer != account?.card.id else { return .skip }
         let receipt = Receipt.delivery(sender: peer, id: entry.deliveryID)
         if let end = receipts[receipt], end > now { return .acknowledge }
-        if let rejection = videoRejections[receipt], rejection.retry.after > now { return .skip }
+        if videoRejections[receipt]?.holds(at: now) == true { return .skip }
         if let known = videoInbox.values.first(where: { $0.receipt == receipt }) { return known.story == true ? .waiting : .skip }
         guard let contact = contacts[peer] else {
             return unknownAction(entry, now: now)
@@ -529,7 +721,10 @@ private extension LocalState {
     private func unknownAction(_ entry: Entry, now: Int64) -> Exchange.Action {
         if entry.hasAttachment == false && hasOpenFriendInvite(now: now) { return .candidate }
         // Only its envelope says whether it was sent to a group.
-        return discardsDirect(from: entry.sender, now: now) ? .fetch : .skip
+        if discardsDirect(from: entry.sender, now: now) { return .fetch }
+        // An older relay doesn't say whether there is a picture. With a link out, only a request is of interest.
+        guard contacts[entry.sender] == nil, let picture = entry.hasAttachment, !picture || !hasFriendLink else { return .skip }
+        return .candidate
     }
 }
 

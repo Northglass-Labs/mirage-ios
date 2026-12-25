@@ -149,6 +149,7 @@ private struct ThreadView: View {
         @Bindable var controls = controls
         let items = session.thread(for: target.id)
         let policy = session.policy(for: target.id)
+        let loading = session.isLoading(target.id)
         VStack(spacing: 0) {
             if session.offline {
                 Label("Sync interrupted. Retrying automatically.", systemImage: "arrow.clockwise")
@@ -158,12 +159,12 @@ private struct ThreadView: View {
             if case .group(let summary, _) = target {
                 groupStatus(summary)
             }
-            if items.isEmpty, case .friend(let friend) = target {
+            if items.isEmpty, !loading, case .friend(let friend) = target {
                 ContentUnavailableView("Start a Conversation", systemImage: "bubble.left.and.bubble.right",
                     description: Text("Send a message or take a photo for \(friend.name)."))
                     .onTapGesture { controls.typing = false }
             } else {
-                history(items)
+                history(items, loading: loading)
             }
             Composer(thread: target.id, policy: policy)
         }
@@ -322,8 +323,9 @@ private struct ThreadView: View {
             Label(pending.label, systemImage: "clock").foregroundStyle(Color.muted)
         } else if summary.memberCount == 1 {
             Text("You’re the only member.").font(.footnote).foregroundStyle(Color.muted)
-        } else if !summary.missingChecks.isEmpty {
-            Button("A safety number changed", systemImage: "exclamationmark.shield") {
+        } else if let problem = summary.keyProblem {
+            Button(problem == .different ? "A member has a different key" : "A safety number changed",
+                   systemImage: "exclamationmark.shield") {
                 session.path.append(.groupDetails(summary.id))
             }
             .foregroundStyle(Color.caution).frame(minHeight: 44)
@@ -341,7 +343,7 @@ private struct ThreadView: View {
         }
     }
 
-    private func history(_ items: [ChatItem]) -> some View {
+    private func history(_ items: [ChatItem], loading: Bool) -> some View {
         // A change belongs after earlier deliveries, before the first message
         // for the current membership. Refreshing never appends another copy.
         let transition: Int? = {
@@ -363,6 +365,7 @@ private struct ThreadView: View {
                         MessageRow(item: item)
                     }
                     if transition == items.count { membership }
+                    if loading { ProgressView().accessibilityLabel("Loading") }
                 }
                 .padding(.horizontal, 16).padding(.vertical, 12)
                 Color.clear.frame(height: 1).id("latest")
@@ -382,6 +385,9 @@ private struct ThreadView: View {
             }
             // Counts make a row taller. Someone at the end stays there, and nobody else moves.
             .onChange(of: items.count(where: \.hasReactions)) {
+                if controls.follow() { proxy.scrollTo("latest", anchor: .bottom) }
+            }
+            .onChange(of: loading) {
                 if controls.follow() { proxy.scrollTo("latest", anchor: .bottom) }
             }
             .onScrollGeometryChange(for: CGFloat.self) { $0.containerSize.height } action: { _, _ in
@@ -446,18 +452,9 @@ struct ChatTimer: View {
                             .foregroundStyle(Color.caution).textCase(nil)
                     }
                 } footer: {
-                    Text("\(group == nil ? "Either of you" : "Anyone in the group") can choose when new messages, saved photos and saved videos disappear. Earlier messages keep their timers.")
+                    Text("Applies to new messages. \(group == nil ? "Either of you" : "Anyone in the group") can change it.")
                         .foregroundStyle(Color.muted)
                 }
-                Section("When the Timer Starts") {
-                    Text("On your phone, the countdown starts when you send. For each recipient, it starts when they first see the message or photo, or open a timed photo or video.")
-                    Text("No deletion keeps each copy until it’s removed on that phone. View-once and replay snaps keep their own rules.")
-                }
-                .font(.subheadline)
-                Section("Receipts") {
-                    Text("Senders see when their messages, photos and videos reach you and when you see them. For a view-once or replay snap in a group, everyone can see who opened it. Receipts are encrypted.")
-                }
-                .font(.subheadline)
             }
             .listPage()
             .navigationTitle("Chat Timer").navigationBarTitleDisplayMode(.inline)

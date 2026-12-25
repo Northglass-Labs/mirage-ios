@@ -39,6 +39,22 @@ final class StoryTests: XCTestCase {
                             relayExpiry: packet.expiresAt, now: time ?? now)
     }
 
+    /// Adds friends whom this phone can really write to.
+    nonisolated static func befriend(_ people: [UUID], withStories: Bool = true, in state: inout LocalState) throws {
+        let me = try state.enrolled().card.id
+        let bundles = try people.map { try SignalEngine(id: $0, records: .init(), pins: [:]).bootstrap() }
+        let cards = zip(people, bundles).map { Card(id: $0, identityKey: $1.identityKey) }
+        let engine = SignalEngine(id: me, records: state.records,
+                                  pins: Dictionary(uniqueKeysWithValues: cards.map { ($0.id, $0.identityKey) }))
+        _ = try engine.bootstrap() // This phone may have no identity of its own yet.
+        for bundle in bundles { try engine.establish(bundle) }
+        state.records = try engine.records()
+        for card in cards {
+            state.contacts[card.id] = Contact(card: card, isFriend: true, localVerified: true, remoteVerified: true)
+        }
+        if withStories { state.storyPeers = (state.storyPeers ?? []).union(people) }
+    }
+
     func testPacketOnlyCountsForItsDeliveryAndDay() throws {
         let delivery = UUID(), item = story(StoryContent(media: .photo, preview: Data([1])))
         let bytes = try StoryPacket(item, to: recipient, delivery: delivery).encode()
@@ -94,7 +110,7 @@ final class StoryTests: XCTestCase {
         let me = SignalEngine(id: sender, records: .init(), pins: [recipient: bundle.identityKey])
         _ = try me.bootstrap()
         try me.establish(bundle)
-        let packet = try StoryPacket(item, to: recipient, delivery: UUID()).sealed(by: me)
+        let packet = try StoryPacket(item, to: recipient, delivery: UUID()).sealed(by: me, now: item.issuedAt)
         XCTAssertLessThan(packet.packet.count, 65_536)
     }
 

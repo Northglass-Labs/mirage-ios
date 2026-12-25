@@ -109,11 +109,13 @@ extension Exchange {
                 state.groupOutbox[message]?.backOff(peer: peer, quota: quota, now: clock.milliseconds)
             }
         }
-        if !permanent { throw error }
+        // One member's full inbox says nothing about the connection. The admission is about this account.
+        if permanent || (quota && peer != nil) { return }
+        throw error
     }
 }
 
-private extension LocalState {
+extension LocalState {
     mutating func queueGroup(_ content: GroupContent, expected: GroupAudience, message: UUID,
                              localID: UUID, issuedAt: Int64) throws {
         let me = try enrolled().card
@@ -135,7 +137,7 @@ private extension LocalState {
 
         switch content {
         case let .timer(duration):
-            let choice = try timerAudience(for: id)
+            let choice = try timerAudience(for: id, now: issuedAt)
             let stamp = choice.expectedPolicy
             guard choice.audience == expected, groups[id]?.proposedPolicy == nil,
                   stamp.revision < PolicyStamp.maximumRevision else { throw GroupService.Failure.conflict }
@@ -145,13 +147,13 @@ private extension LocalState {
             localPhoto = nil
         case let .text(body, _):
             guard ChatPacket.isValidText(body) else { throw ChatPacket.Failure.invalidText }
-            guard try audience(for: id) == expected else { throw GroupService.Failure.conflict }
+            guard try audience(for: id, now: issuedAt) == expected else { throw GroupService.Failure.conflict }
             base = PolicyStamp(expected.policy)
             timer = nil
             event = .text(body)
             localPhoto = nil
         case let .photo(image, seconds, retention):
-            guard try audience(for: id) == expected else { throw GroupService.Failure.conflict }
+            guard try audience(for: id, now: issuedAt) == expected else { throw GroupService.Failure.conflict }
             base = retention == .saved ? PolicyStamp(expected.policy) : nil
             timer = nil
             event = .photo(retention: retention, seconds: seconds)
@@ -197,7 +199,7 @@ private extension LocalState {
                                                              expiresAt: expiry, payload: payload, reply: reply,
                                                              icon: groups[id]?.icon, name: username))
             }
-            let copy = try ControlPacket(engine.seal(bytes, to: peer))
+            let copy = try ControlPacket(engine.seal(bytes, to: peer, now: issuedAt))
             guard (1...65_536).contains(copy.packet.count) else { throw Relay.Failure.status(413) }
             if timer != nil { _ = try copy.validated() }
             let envelope = copy.delivery(to: peer, id: delivery, expiresAt: expiry,
@@ -209,7 +211,7 @@ private extension LocalState {
         let batch: GroupBatch
         if peers.isEmpty, let timer, let base {
             batch = try prepareTimerReset(timer.duration, expected: expected, stamp: base, messageID: message,
-                                          expiresAt: expiry).batch
+                                          expiresAt: expiry, now: issuedAt).batch
         } else {
             if let timer { groups[id]?.proposedPolicy = timer }
             batch = GroupBatch(groupID: id, revision: expected.revision, sender: GroupParticipant(sender),

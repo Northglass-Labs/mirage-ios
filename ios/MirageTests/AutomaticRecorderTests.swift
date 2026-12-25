@@ -90,6 +90,28 @@ final class AutomaticRecorderTests: XCTestCase {
         XCTAssertEqual(clock.accept(.invalid), .gap)
     }
 
+    func testABusyEncoderIsNoGapHoweverLongItLasts() {
+        var clock = FrameClock(fps: 30)
+        for index in 0..<30 { XCTAssertEqual(clock.accept(time(Double(index) / 30)), .write(repeats: 0)) }
+        for index in 30..<42 { XCTAssertTrue(clock.skip(time(Double(index) / 30))) }
+        XCTAssertEqual(clock.frames, 30, "Nothing was written")
+        XCTAssertEqual(clock.accept(time(1.4)), .write(repeats: 12))
+        XCTAssertEqual(clock.frames, 43)
+        XCTAssertEqual(clock.accept(time(43.0 / 30)), .write(repeats: 0))
+    }
+
+    func testACameraThatStopsIsAGapAlsoWhileTheEncoderIsBusy() {
+        var clock = FrameClock(fps: 30)
+        XCTAssertFalse(clock.skip(time(-5)))
+        XCTAssertEqual(clock.accept(time(0)), .write(repeats: 0), "Nothing had begun")
+        XCTAssertTrue(clock.skip(time(0.1)))
+        XCTAssertEqual(clock.accept(time(0.361)), .gap)
+        // Frames that come after the stop don't hide it.
+        for start in [0.361, 0.394, 0.427] { XCTAssertFalse(clock.skip(time(start))) }
+        XCTAssertFalse(clock.skip(.invalid))
+        XCTAssertEqual(clock.accept(time(0.46)), .gap)
+    }
+
     // MARK: Generated camera
 
     private enum Picture { case black, noise }
@@ -446,6 +468,103 @@ final class AutomaticRecorderTests: XCTestCase {
         }
         recorder.cancel()
         XCTAssertEqual(try scratch, [])
+    }
+
+    // The encoders fall behind when the phone is hot or busy.
+    func testBusyEncodersCostFramesAndNotTheClip() async throws {
+        let recorder = try makeRecorder()
+        let ultra = try XCTUnwrap(recorder.ultra)
+        let image = try Self.image(.uhd30, luma: 16)
+        for index in 0..<60 {
+            let deadline = ContinuousClock.now + .seconds(10)
+            while !recorder.videoReady, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(1)) }
+            let busy = (30..<42).contains(index)
+            for writer in [recorder.hd, ultra] { writer.simulatesBusyVideo = busy }
+            do { _ = try recorder.appendVideo(frame(image, at: Double(index) / 30)) }
+            catch { return XCTFail("Frame \(index) ended the clip: \(error)") }
+            for writer in [recorder.hd, ultra] { writer.simulatesBusyVideo = false }
+            _ = try recorder.appendAudio(Self.sound(at: Double(index) / 30, count: 1_600, tone: nil))
+        }
+        let draft = try await recorder.finish()
+        XCTAssertEqual(draft.quality, .uhd30)
+        XCTAssertEqual(draft.durationMS, 2_000)
+    }
+
+    /// Two seconds of sound and picture. `writer` takes no picture from frame `stall` on.
+    private func feed(_ recorder: AutomaticRecorder, stalling writer: VideoRecorder, from stall: Int = 30, frames: Int = 60,
+                      source: VideoQuality) async throws {
+        let image = try Self.image(source, luma: 16)
+        for index in 0..<frames {
+            let deadline = ContinuousClock.now + .seconds(10)
+            while !recorder.videoReady, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(1)) }
+            writer.simulatesBusyVideo = index >= stall
+            _ = try recorder.appendVideo(frame(image, at: Double(index) / 30))
+            writer.simulatesBusyVideo = false
+            _ = try recorder.appendAudio(Self.sound(at: Double(index) / 30, count: 1_600, tone: nil))
+        }
+    }
+
+    func testA4KFileThatIsBehindLosesToAComplete1080pFile() async throws {
+        // A few frames are not worth losing 4K for.
+        for (stall, quality, duration) in [(30, VideoQuality.hd30, 2_000), (54, .uhd30, 1_800)] {
+            let recorder = try makeRecorder()
+            try await feed(recorder, stalling: XCTUnwrap(recorder.ultra), from: stall, source: .uhd30)
+            let draft = try await recorder.finish()
+            XCTAssertEqual(draft.quality, quality)
+            XCTAssertEqual(draft.durationMS, duration)
+            draft.discard()
+        }
+    }
+
+    /// It lacks the end of the clip, but it is all there is. It still has to fit.
+    func testA4KFileThatIsBehindIsKeptIf1080pFails() async throws {
+        for fits in [true, false] {
+            let recorder = try makeRecorder(limits: RecordingLimits(ultraBytes: fits ? VideoLimit.ultraBytes : 1_000))
+            // Too short for the check while it records, which would drop 4K before the end.
+            try await feed(recorder, stalling: XCTUnwrap(recorder.ultra), from: 6, frames: 14, source: .uhd30)
+            XCTAssertNotNil(recorder.ultra)
+            recorder.hd.cancel() // As after an error of its writer.
+            do {
+                let draft = try await recorder.finish()
+                XCTAssertTrue(fits)
+                XCTAssertEqual(draft.quality, .uhd30)
+                XCTAssertEqual(draft.durationMS, 200)
+                draft.discard()
+            } catch VideoCaptureError.invalid { XCTAssertFalse(fits, "The clip is lost") }
+            XCTAssertEqual(try scratch, [])
+        }
+    }
+
+    /// The sound went on for a second after the last picture.
+    func testAnEncoderThatIsBusyUntilTheEndCostsFramesAndNotTheClip() async throws {
+        let recorder = try makeRecorder(.hdOnly)
+        try await feed(recorder, stalling: recorder.hd, source: .hd30)
+        let draft = try await recorder.finish()
+        XCTAssertEqual(draft.durationMS, 1_000, accuracy: 34)
+        let end = try await soundEnd(draft)
+        XCTAssertEqual(end, Double(draft.durationMS) / 1_000, accuracy: VideoAudioTiming.packet.seconds)
+    }
+
+    /// The camera asks this once a second and when the finger lifts.
+    func testABusyEncoderDoesNotLookLikeAStoppedCamera() async throws {
+        let recorder = try makeRecorder(.hdOnly, audio: false)
+        let image = try Self.image(.hd30, luma: 16)
+        recorder.hd.simulatesBusyVideo = true
+        _ = try recorder.appendVideo(frame(image, at: 0))
+        XCTAssertFalse(recorder.recent(at: .now), "Nothing is recorded yet")
+        recorder.hd.simulatesBusyVideo = false
+        _ = try recorder.appendVideo(frame(image, at: 1.0 / 30))
+        recorder.hd.simulatesBusyVideo = true
+        try await Task.sleep(for: .milliseconds(20))
+        let before = ContinuousClock.now
+        _ = try recorder.appendVideo(frame(image, at: 2.0 / 30))
+        XCTAssertTrue(recorder.recent(at: before + .milliseconds(249)))
+        // After a stop, a frame says nothing. The next one that is taken ends the clip.
+        try await Task.sleep(for: .milliseconds(20))
+        let after = ContinuousClock.now
+        _ = try recorder.appendVideo(frame(image, at: 1))
+        XCTAssertFalse(recorder.recent(at: after + .milliseconds(249)))
+        recorder.cancel()
     }
 
     // MARK: Missing sound

@@ -12,6 +12,8 @@ struct FriendDelivery: Codable, Equatable, Sendable {
     let isAcknowledgement: Bool?
     /// Whether the other phone may show a notification.
     var alerts: Bool?
+    /// Set when their inbox was full.
+    var retry: VideoRetry?
 }
 
 /// This immutable transcript is repeated inside every Signal message. Neither
@@ -113,6 +115,7 @@ extension Exchange {
             do {
                 let (ready, alerts) = try await vault.inspect { state, _ in
                     (state.isCurrentAccount(account) && state.canUploadFriend(item, now: clock.milliseconds)
+                        && item.retry?.isOver(at: clock.milliseconds) != false
                         && (state.opensChat(item) || !state.awaitsFriendConfirmation(item.peer.id)),
                      item.alerts ?? (state.pendingFriendRequests?[item.requestID]?.requester == account.card))
                 }
@@ -127,6 +130,13 @@ extension Exchange {
                     rejected = false
                 } catch Relay.Failure.status(let code) where [400, 409, 413].contains(code) {
                     rejected = true
+                } catch Relay.Failure.status(429) {
+                    // Their inbox is full. That says nothing about the connection.
+                    try await vault.transaction { state in
+                        guard state.isCurrentAccount(account), state.friendOutbox[item.deliveryID] == item else { return }
+                        state.friendOutbox[item.deliveryID]?.retry.backOff(now: clock.milliseconds)
+                    }
+                    continue
                 }
                 try await vault.transaction { state in
                     guard state.isCurrentAccount(account), state.friendOutbox[item.deliveryID] == item else { return }

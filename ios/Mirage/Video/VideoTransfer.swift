@@ -10,18 +10,31 @@ struct VideoRetry: Codable, Equatable, Sendable {
         attempts = min(8, attempts + 1)
     }
 
+    /// No wait is longer than five minutes. This phone's clock may have gone back since.
+    func isOver(at now: Int64) -> Bool { Self.isOver(after, at: now) }
+    static func isOver(_ after: Int64, at now: Int64) -> Bool { after <= now || after > now + 300_000 }
+
     /// Wait just this long, however often it has failed. A frozen packet ages with every reply.
     mutating func hold(now: Int64, for delay: Int64) { self = VideoRetry(after: now + delay) }
 }
 
-struct VideoCancellation: Codable, Sendable {
+extension VideoRetry? {
+    /// Wait, and longer each time.
+    mutating func backOff(now: Int64) {
+        var next = self ?? VideoRetry()
+        next.wait(now: now)
+        self = next
+    }
+}
+
+struct VideoCancellation: Codable, Equatable, Sendable {
     let sender: Card
     let deadline: Int64
     var retry = VideoRetry()
 }
 
-struct VideoSend: Codable, Sendable {
-    struct Copy: Codable, Sendable {
+struct VideoSend: Codable, Equatable, Sendable {
+    struct Copy: Codable, Equatable, Sendable {
         let peer: Card
         let deliveryID: UUID
         // Missing until the parts are up, as a packet that waits through a long conversation
@@ -60,8 +73,12 @@ struct VideoSend: Codable, Sendable {
     var retry = VideoRetry()
 
     var isStory: Bool { needs == .stories }
-    /// Everyone who is part of the commit.
-    var active: [Copy] { copies.filter { $0.dropped != true } }
+    /// Everyone who is part of the next commit. The relay has the copies of an admitted story, except those
+    /// that it still had no room for. A group's commit is repeated whole.
+    var active: [Copy] {
+        let admitted = isStory && admitted == true
+        return copies.filter { $0.dropped != true && (!admitted || progress.recipients[$0.peer.id] == .queued) }
+    }
 
     /// Everyone still waiting for it is known to have a full inbox.
     func isRefused(by full: Set<UUID>) -> Bool {
@@ -77,18 +94,18 @@ struct VideoSend: Codable, Sendable {
     var isSealed: Bool { active.allSatisfy { $0.packet != nil } }
 
     /// Return the sessions to save together with these packets.
-    mutating func seal(_ manifest: VideoManifest, story: Story?, records: SignalRecords) throws -> SignalRecords {
+    mutating func seal(_ manifest: VideoManifest, story: Story?, records: SignalRecords, now: Int64) throws -> SignalRecords {
         let pins = Dictionary(uniqueKeysWithValues: copies.map { ($0.peer.id, $0.peer.identityKey) })
         let engine = SignalEngine(id: sender.id, records: records, pins: pins)
         for index in copies.indices where copies[index].packet == nil && copies[index].dropped != true {
             if isStory {
                 guard let story else { throw VideoDescriptor.Failure.invalidDescriptor }
                 let packet = StoryPacket(story, to: copies[index].peer.id, delivery: copies[index].deliveryID)
-                copies[index].packet = try packet.sealed(by: engine)
+                copies[index].packet = try packet.sealed(by: engine, now: now)
                 continue
             }
             guard let descriptor = copies[index].descriptor else { throw VideoDescriptor.Failure.invalidDescriptor }
-            copies[index].packet = try descriptor.sealed(by: engine)
+            copies[index].packet = try descriptor.sealed(by: engine, now: now)
             let digest = try copies[index].envelope(manifest, expiry: expiresAt)?.digest(sender: sender.id)
             batch?.entries[index].digest = digest
         }
@@ -112,7 +129,7 @@ struct VideoSend: Codable, Sendable {
         !isStory && copies.contains { !relaySkips($0) && state.awaitsFriendConfirmation($0.peer.id) }
     }
 
-    func authorized(in state: LocalState, manifest: VideoManifest) -> Bool {
+    func authorized(in state: LocalState, manifest: VideoManifest, now: Int64) -> Bool {
         guard isSealed || !submitted else { return false }
         if isStory {
             guard state.stories.values.contains(where: { $0.message == messageID && $0.author == sender.id }) else { return false }
@@ -142,7 +159,7 @@ struct VideoSend: Codable, Sendable {
             // A lost or partial admission may predate a later roster change.
             // Only the exact frozen commit can resolve it, never new uploads.
             if submitted { return true }
-            guard let roster = try? state.audience(for: batch.groupID),
+            guard let roster = try? state.audience(for: batch.groupID, now: now),
                   roster.revision == batch.revision, let me = roster.member(sender.id),
                   GroupParticipant(me) == batch.sender,
                   roster.recipients(excluding: sender.id).map(GroupParticipant.init) == batch.entries.map(\.recipient)
@@ -184,8 +201,8 @@ enum UploadState: Equatable {
 }
 
 extension VideoDescriptor {
-    func sealed(by engine: SignalEngine) throws -> ControlPacket {
-        let packet = try engine.seal(JSONEncoder().encode(self), to: recipient.id)
+    func sealed(by engine: SignalEngine, now: Int64) throws -> ControlPacket {
+        let packet = try engine.seal(JSONEncoder().encode(self), to: recipient.id, now: now)
         guard (1...65_536).contains(packet.bytes.count) else { throw Relay.Failure.status(413) }
         return ControlPacket(packet)
     }
@@ -238,7 +255,7 @@ extension LocalState {
             }
             trimStory(id)
             guard let send = videoOutbox[id] else { continue }
-            guard let manifest = videoAssets[id], !send.authorized(in: self, manifest: manifest) else { continue }
+            guard let manifest = videoAssets[id], !send.authorized(in: self, manifest: manifest, now: now) else { continue }
             failVideo(id, now: now, review: true)
         }
     }
@@ -338,7 +355,7 @@ struct VideoTransfer: Sendable {
         private static func sends(submitted: Bool, in state: LocalState, ready: Set<UUID>,
                                   now: Int64) -> [UUID: VideoSend] {
             state.videoOutbox.filter {
-                $0.value.submitted == submitted && $0.value.retry.after <= now
+                $0.value.submitted == submitted && $0.value.retry.isOver(at: now)
                     && state.canJudge($0.value.batch?.groupID, ready: ready)
                     && !$0.value.awaitsConfirmation(in: state)
             }
@@ -354,13 +371,13 @@ struct VideoTransfer: Sendable {
 
         static func next(in state: LocalState, ready: Set<UUID>, now: Int64) -> Job? {
             if let cancellation = state.videoCancellations.first(where: {
-                $0.value.sender == state.account?.card && $0.value.deadline > now && $0.value.retry.after <= now
+                $0.value.sender == state.account?.card && $0.value.deadline > now && $0.value.retry.isOver(at: now)
             }) {
                 return .cancel(cancellation.key)
             }
             let sends = sends(submitted: false, in: state, ready: ready, now: now)
             let receives = state.videoInbox.filter {
-                $0.value.retry.after <= now && ($0.value.descriptor != nil || state.stories[$0.key]?.loads == true)
+                $0.value.retry.isOver(at: now) && ($0.value.descriptor != nil || state.stories[$0.key]?.loads == true)
                     && state.canJudge($0.value.groupID, ready: ready)
             }
             // Nobody waits for a story as for a message. One that is being watched loads by itself.
@@ -379,7 +396,8 @@ struct VideoTransfer: Sendable {
         }
     }
 
-    // Each foreground pass handles chat, trust and timers first. Never spin
+    // Each foreground pass handles chat, trust and timers first. It then does
+    // one job, and another for as long as `goesOn` says so. Never spin
     // while every remaining job is waiting for a refresh or retry deadline.
     // True follows only a part, a commit or a job that ended, or a cancellation
     // that now waits to retry. So the caller can go again at once, even if
@@ -388,7 +406,7 @@ struct VideoTransfer: Sendable {
         try await step(clock: SyncTime(now))
     }
 
-    func step(clock: SyncTime) async throws -> Bool {
+    func step(clock: SyncTime, goesOn: @Sendable () async throws -> Bool = { false }) async throws -> Bool {
         try Task.checkCancellation()
         let groups: Set<UUID>
         if let ready { groups = ready }
@@ -409,19 +427,23 @@ struct VideoTransfer: Sendable {
             failure = try await run(job, account: account, clock: clock, ready: groups, full: &full)
             try Task.checkCancellation()
         }
-        // The relay may refuse them for hours, so another job runs either way.
-        let job = try await vault.inspect { state, _ in
-            try state.requireCurrentAccount(account)
-            return Job.next(in: state, ready: groups, now: clock.milliseconds)
+        // The relay may refuse them for hours, so other jobs run either way.
+        while true {
+            if let job = try await next(account, ready: groups, clock: clock),
+               let error = try await run(job, account: account, clock: clock, ready: groups, full: &full) { throw error }
+            let more = try await next(account, ready: groups, clock: clock) != nil
+            if more, try await goesOn() { continue }
+            // Throwing would also pause the other jobs until the next refresh.
+            if let failure, !more { throw failure }
+            return more
         }
-        if let job, let error = try await run(job, account: account, clock: clock, ready: groups, full: &full) { throw error }
-        let more = try await vault.inspect { state, _ in
+    }
+
+    private func next(_ account: Account, ready: Set<UUID>, clock: SyncTime) async throws -> Job? {
+        try await vault.inspect { state, _ in
             try state.requireCurrentAccount(account)
-            return Job.next(in: state, ready: groups, now: clock.milliseconds) != nil
+            return Job.next(in: state, ready: ready, now: clock.milliseconds)
         }
-        // Throwing would also pause the other jobs until the next refresh.
-        if let failure, !more { throw failure }
-        return more
     }
 
     /// Returns the error if the job stays queued to try again. Adds everyone whose inbox is full.
@@ -472,6 +494,8 @@ struct VideoTransfer: Sendable {
                         state.videoOutbox[id]?.forgetKey()
                         state.videoOutbox[id]?.retry.hold(now: clock.milliseconds, for: delay)
                     } else {
+                        // The app went away. Nothing failed, and the next sync sends the same part.
+                        guard !Task.isCancelled else { return false }
                         state.videoOutbox[id]?.retry.wait(now: clock.milliseconds, minimum: delay)
                     }
                 case .download(let id, _):
@@ -484,6 +508,8 @@ struct VideoTransfer: Sendable {
                         if state.canJudge(state.videoInbox[id]?.groupID, ready: groups) { state.revokeDownload(id) }
                         return true
                     }
+                    // Someone stopped watching a story, or the app went away. Nothing failed.
+                    guard !Task.isCancelled else { return false }
                     state.videoInbox[id]?.retry.wait(now: clock.milliseconds, minimum: delay)
                 }
                 return false
@@ -527,8 +553,9 @@ struct VideoTransfer: Sendable {
             guard state.videoOutbox[id]?.messageID == send.messageID else { return false }
             state.trimStory(id)
             guard let send = state.videoOutbox[id] else { return false }
-            guard send.deadline > clock.milliseconds, send.authorized(in: state, manifest: manifest) else {
-                state.failVideo(id, now: clock.milliseconds, review: send.deadline > clock.milliseconds)
+            let now = clock.milliseconds
+            guard send.deadline > now, send.authorized(in: state, manifest: manifest, now: now) else {
+                state.failVideo(id, now: now, review: send.deadline > now)
                 return false
             }
             return !send.awaitsConfirmation(in: state)
@@ -564,9 +591,10 @@ struct VideoTransfer: Sendable {
             guard var current = state.videoOutbox[id], current.messageID == send.messageID else { return nil }
             current.uploadID = status.uploadID
             current.deadline = min(current.deadline, status.deadline)
-            guard current.deadline > clock.milliseconds, current.authorized(in: state, manifest: manifest) else {
+            let now = clock.milliseconds
+            guard current.deadline > now, current.authorized(in: state, manifest: manifest, now: now) else {
                 state.videoOutbox[id] = current
-                state.failVideo(id, now: clock.milliseconds, review: current.deadline > clock.milliseconds)
+                state.failVideo(id, now: now, review: current.deadline > now)
                 return nil
             }
             // A receipt may have been queued during reserve/status. Keep
@@ -577,9 +605,10 @@ struct VideoTransfer: Sendable {
             }
             if status.missing.isEmpty {
                 // Save the packets with this mark and their sessions. A relaunch then sends the same ones.
-                guard let records = try? current.seal(manifest, story: state.stories[id], records: state.records) else {
+                guard let records = try? current.seal(manifest, story: state.stories[id], records: state.records,
+                                                      now: now) else {
                     state.videoOutbox[id] = current
-                    state.failVideo(id, now: clock.milliseconds, review: true)
+                    state.failVideo(id, now: now, review: true)
                     return nil
                 }
                 state.records = records
@@ -626,7 +655,7 @@ struct VideoTransfer: Sendable {
                 }
                 if current.progress.queued > 0 {
                     // Asking again costs no quota. A full inbox may take a while to drain.
-                    // A story repeats everyone's message each time, and nobody waits for it.
+                    // Nobody waits for a story as for a message.
                     current.retry.hold(now: clock.milliseconds, for: full.isEmpty ? 2_000 : send.isStory ? 300_000 : 10_000)
                 }
                 state.updateVideo(id, send: current)
@@ -666,15 +695,25 @@ struct VideoTransfer: Sendable {
         do {
             try await vault.acceptDownload(id, account: account, clock: clock, ready: ready)
         } catch {
+            // Nothing is wrong with it. It waits as it is until this phone's clock is right.
+            if case ChatPacket.Failure.wrongClock = error { throw error }
             // Existing staging files are immutable. Discard a bad set and
             // download it again. Keep verified parts after cancellation, low
             // space or a write failure.
             if error is VideoParts.Failure || error is VideoDescriptor.Failure ||
-                error is DecodingError || error is Relay.Failure || error is ChatPacket.Failure {
-                try await vault.transaction {
-                    try $0.requireCurrentAccount(account)
-                    try $0.rejectDownload(id, now: clock.milliseconds, invalidEnvelope: !(error is VideoParts.Failure))
+                error is DecodingError || error is Relay.Failure || error is ChatPacket.Failure || error is MismatchedPacket {
+                let settled = try await vault.transaction { state -> Bool in
+                    try state.requireCurrentAccount(account)
+                    let badParts = error is VideoParts.Failure
+                    let key = state.videoInbox[id]?.descriptor?.key ?? state.stories[id]?.key
+                    let hopeless = badParts && key.map {
+                        VideoParts.canNeverOpen(SealedVideo(manifest: manifest, key: $0, assetID: id), in: files.staging)
+                    } == true
+                    try state.rejectDownload(id, now: clock.milliseconds, permanent: hopeless, invalidEnvelope: !badParts)
+                    return state.videoRejections[item.receipt]?.isSettled == true
                 }
+                // No other try follows, so there is nothing to report.
+                if settled { return }
             }
             throw error
         }

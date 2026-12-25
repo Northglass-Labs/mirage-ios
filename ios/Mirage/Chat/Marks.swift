@@ -17,8 +17,8 @@ struct ItemTimes: Codable, Equatable, Sendable {
 }
 
 /// Everything one person still has to be told about one chat. It travels in a single packet.
-struct PendingMarks: Codable, Sendable {
-    struct Delivery: Codable, Sendable {
+struct PendingMarks: Codable, Equatable, Sendable {
+    struct Delivery: Codable, Equatable, Sendable {
         let id: UUID
         let expiresAt: Int64
         let marks: [ItemMark]
@@ -66,7 +66,7 @@ struct PendingMarks: Codable, Sendable {
 }
 
 /// An authentic mark for an item that this phone can't judge yet.
-struct HeldMark: Codable, Sendable {
+struct HeldMark: Codable, Equatable, Sendable {
     static let limit = 200
     let peer: UUID
     let generation: UUID
@@ -173,10 +173,10 @@ extension LocalState {
 
     mutating func prepareMarks(_ key: String, account: Account, ready: Set<UUID>, now: Int64) throws -> Envelope? {
         guard isCurrentAccount(account), var pending = pendingMarks?[key],
-              pending.retry.map({ $0.after <= now }) != false,
+              pending.retry?.isOver(at: now) != false,
               let contact = contacts[pending.peer], contact.suspensionGeneration == pending.generation,
               build7Peers?.contains(pending.peer) == true, canMessage(pending.peer, in: pending.thread),
-              reaches(pending.peer) else { return nil }
+              reaches(pending.peer, now: now) else { return nil }
         var groupID: UUID?
         if case .group(let group) = pending.thread {
             groupID = group
@@ -184,7 +184,8 @@ extension LocalState {
                 $0.confirmation.proof.recipient.id == pending.peer
             }) == false else { return nil }
         }
-        if let sending = pending.sending, sending.expiresAt > now {
+        // One sealed while this phone's clock was ahead can end too late for the relay. It never took that one.
+        if let sending = pending.sending, sending.expiresAt > now, sending.expiresAt <= ChatPacket.latestExpiry(now: now) {
             return sending.packet.delivery(to: pending.peer, id: sending.id, expiresAt: sending.expiresAt)
         }
         pending.unseal()
@@ -196,7 +197,7 @@ extension LocalState {
                               sender: account.card.id, recipient: pending.peer, groupID: groupID,
                               kind: .marks(marks, icon: icon, name: username))
         let engine = SignalEngine(id: account.card.id, records: records, pins: [pending.peer: contact.card.identityKey])
-        let packet = try ControlPacket(engine.seal(event.encode(), to: pending.peer))
+        let packet = try ControlPacket(engine.seal(event.encode(), to: pending.peer, now: now))
         records = try engine.records()
         pending.waiting.removeFirst(marks.count)
         pending.icon = nil

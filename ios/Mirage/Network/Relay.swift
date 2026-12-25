@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 
 enum Route: String, Sendable {
     case enroll, publish, count, claim, send, list, fetch, ack, mute, push
@@ -23,29 +24,106 @@ enum Route: String, Sendable {
         default: 200
         }
     }
+
+    /// The relay compares the time in these with its own. It answers 409, as it does to other conflicts.
+    var hasDeadline: Bool {
+        [.send, .groupAdmit, .groupSend, .groupTimer, .videoReserve, .videoCommit].contains(self)
+    }
 }
 
 struct Empty: Codable, Sendable {}
 
-final class TaskDelegate: NSObject, URLSessionTaskDelegate {
+/// Takes one reply in the pieces it comes in, and stops at its limit. It follows no redirection.
+private final class ReplyDelegate: NSObject, URLSessionDataDelegate {
+    private struct Reply {
+        var status = 0
+        var data = Data()
+        var refusal: Error?
+        var waiting: CheckedContinuation<(Int, Data), Error>?
+        /// It ended before anyone waited, as its task was cancelled by then.
+        var result: Result<(Int, Data), Error>?
+    }
+    private let maximum: Int
     private let sent: (@Sendable (Int64) -> Void)?
+    /// Looks at the reply before any of its body.
+    private let check: @Sendable (HTTPURLResponse) throws -> Void
+    private let reply = Mutex(Reply())
 
-    init(sent: (@Sendable (Int64) -> Void)?) { self.sent = sent }
+    init(maximum: Int, sent: (@Sendable (Int64) -> Void)?, check: @escaping @Sendable (HTTPURLResponse) throws -> Void) {
+        self.maximum = maximum
+        self.sent = sent
+        self.check = check
+    }
+
+    func run(_ task: URLSessionDataTask) async throws -> (Int, Data) {
+        task.delegate = self
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { waiting in
+                let result = reply.withLock { reply in
+                    reply.waiting = waiting
+                    return reply.result
+                }
+                if let result { waiting.resume(with: result) } else { task.resume() }
+            }
+        } onCancel: { task.cancel() }
+    }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didSendBodyData bytesSent: Int64,
                     totalBytesSent: Int64, totalBytesExpectedToSend: Int64) {
         sent?(totalBytesSent)
     }
 
-    func urlSession(_ session: URLSession, task: URLSessionTask,
-                    willPerformHTTPRedirection response: HTTPURLResponse,
-                    newRequest request: URLRequest) async -> URLRequest? { nil }
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        do {
+            guard let http = response as? HTTPURLResponse, response.expectedContentLength <= maximum
+            else { throw Relay.Failure.invalidResponse }
+            try check(http)
+            reply.withLock {
+                $0.status = http.statusCode
+                $0.data.reserveCapacity(max(0, Int(response.expectedContentLength)))
+            }
+            completionHandler(.allow)
+        } catch {
+            reply.withLock { $0.refusal = error }
+            completionHandler(.cancel)
+        }
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        let fits = reply.withLock { reply in
+            guard reply.refusal == nil, data.count <= maximum - reply.data.count else {
+                reply.refusal = reply.refusal ?? Relay.Failure.invalidResponse
+                return false
+            }
+            reply.data.append(data)
+            return true
+        }
+        if !fits { dataTask.cancel() }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        let (waiting, result) = reply.withLock { reply in
+            let result = (reply.refusal ?? error).map(Result.failure) ?? .success((reply.status, reply.data))
+            reply.result = result
+            return (reply.waiting, result)
+        }
+        waiting?.resume(with: result)
+    }
 }
 
 struct Relay: Sendable {
     enum Failure: Error { case invalidEndpoint, unauthorized, invalidResponse, status(Int) }
     /// Hears how much of a request body is on its way.
     @TaskLocal private static var bytesSent: (@Sendable (Int64) -> Void)?
+    /// Hears when the relay refuses something that has to be sent in time, and how many seconds its clock was
+    /// ahead of this phone's.
+    @TaskLocal static var refused: (@Sendable (TimeInterval) -> Void)?
     typealias Transport = @Sendable (URLRequest) async throws -> (Int, Data)
     /// Hears from an open connection until the task that reads it ends.
     typealias Listener = @Sendable (URLRequest) -> AsyncThrowingStream<LiveEvent, Error>
@@ -53,6 +131,13 @@ struct Relay: Sendable {
     private let transport: Transport
     private let listener: Listener?
     private var account: Account?
+    /// Counts how often the relay has taken new keys of this phone.
+    final class Tally: Sendable {
+        private let count = Mutex(0)
+        var value: Int { count.withLock { $0 } }
+        fileprivate func add() { count.withLock { $0 += 1 } }
+    }
+    var tally: Tally?
 
     init(base: URL, transport: Transport? = nil, listener: Listener? = nil) throws {
         var allowed = base.scheme == "https"
@@ -62,7 +147,7 @@ struct Relay: Sendable {
         guard allowed, let host = base.host, !host.isEmpty, base.user == nil, base.password == nil,
               base.query == nil, base.fragment == nil else { throw Failure.invalidEndpoint }
         self.base = base
-        self.transport = transport ?? Self.perform
+        self.transport = transport ?? { try await Self.perform($0) }
         // Another transport has nothing to listen to unless it says so.
         self.listener = listener ?? (transport == nil ? LiveSocket.listen : nil)
     }
@@ -81,27 +166,55 @@ struct Relay: Sendable {
         }
     }
 
-    private static func perform(_ request: URLRequest) async throws -> (Int, Data) {
+    /// One for the process, so that requests share a connection instead of each opening its own.
+    private static let shared = Mutex(session(patience: 30))
+
+    /// Called when the app leaves. iOS can end the connections of an app that it suspends, and a POST that meets a
+    /// dead one fails, as the system doesn't repeat it. So the first request after a return opens a new one. What is
+    /// under way still ends on the old one.
+    static func disconnect() {
+        shared.withLock {
+            $0.finishTasksAndInvalidate()
+            $0 = session(patience: 30)
+        }
+    }
+
+    /// A request may take as long as it needs while something still comes or goes. Without that for as many
+    /// seconds as its `patience`, it fails.
+    static func session(patience: TimeInterval) -> URLSession {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.urlCache = nil
         configuration.httpCookieStorage = nil
         configuration.urlCredentialStorage = nil
-        configuration.timeoutIntervalForResource = 90
-        let session = URLSession(configuration: configuration, delegate: TaskDelegate(sent: bytesSent), delegateQueue: nil)
-        defer { session.invalidateAndCancel() }
-        let (bytes, response) = try await session.bytes(for: request)
-        let maximum = limit(request)
-        guard let http = response as? HTTPURLResponse, response.expectedContentLength <= maximum else {
-            throw Failure.invalidResponse
+        configuration.timeoutIntervalForRequest = patience
+        // Only for a relay that never ends.
+        configuration.timeoutIntervalForResource = 15 * 60
+        return URLSession(configuration: configuration)
+    }
+
+    /// In the shared session, unless a test has its own.
+    static func perform(_ request: URLRequest, in session: URLSession? = nil) async throws -> (Int, Data) {
+        let asked = Date(), refused = refused
+        let delegate = ReplyDelegate(maximum: limit(request), sent: bytesSent) { http in
+            if http.statusCode == 409, let refused, let route = request.url.flatMap({ Route(rawValue: $0.lastPathComponent) }),
+               route.hasDeadline, let time = http.value(forHTTPHeaderField: "Date").flatMap(date) {
+                // The answer may have waited for a phone that slept, so any moment since the request is right.
+                refused(time < asked ? time.timeIntervalSince(asked) : max(0, time.timeIntervalSinceNow))
+            }
+            if request.url?.lastPathComponent == Route.videoRead.rawValue, http.statusCode == 200,
+               http.mimeType != "application/octet-stream" { throw Failure.invalidResponse }
         }
-        if request.url?.lastPathComponent == Route.videoRead.rawValue, http.statusCode == 200,
-           http.mimeType != "application/octet-stream" { throw Failure.invalidResponse }
-        var data = Data(capacity: max(0, Int(response.expectedContentLength)))
-        for try await byte in bytes {
-            guard data.count < maximum else { throw Failure.invalidResponse }
-            data.append(byte)
-        }
-        return (http.statusCode, data)
+        // An invalidated session takes no new task, so it must not be replaced in between.
+        return try await delegate.run(session?.dataTask(with: request) ?? shared.withLock { $0.dataTask(with: request) })
+    }
+
+    /// The only format that HTTP allows today.
+    private static func date(_ header: String) -> Date? {
+        let format = DateFormatter()
+        format.locale = Locale(identifier: "en_US_POSIX")
+        format.timeZone = TimeZone(identifier: "GMT")
+        format.dateFormat = "EEE, dd MMM yyyy HH:mm:ss 'GMT'"
+        return format.date(from: header)
     }
 
     private func request(_ route: Route, contentType: String = "application/json") throws -> URLRequest {
@@ -133,6 +246,7 @@ struct Relay: Sendable {
     private func transmit(_ http: URLRequest, route: Route) async throws -> Data {
         let (status, data) = try await transport(http)
         guard status == route.status else { throw Failure.status(status) }
+        if route == .publish { tally?.add() }
         guard data.count <= Self.limit(http), status != 204 || data.isEmpty else { throw Failure.invalidResponse }
         return data
     }

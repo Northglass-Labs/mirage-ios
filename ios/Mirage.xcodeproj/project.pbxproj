@@ -71,7 +71,7 @@
 			name = Debug;
 			buildSettings = {
 				SDKROOT = iphoneos;
-				CURRENT_PROJECT_VERSION = 13;
+				CURRENT_PROJECT_VERSION = 14;
 				MARKETING_VERSION = 0.1.1;
 				MIRAGE_APP_ID = org.example.Mirage;
 				MIRAGE_APP_GROUP = "group.$(MIRAGE_APP_ID)";
@@ -91,12 +91,13 @@
 			name = Release;
 			buildSettings = {
 				SDKROOT = iphoneos;
-				CURRENT_PROJECT_VERSION = 13;
+				CURRENT_PROJECT_VERSION = 14;
 				MARKETING_VERSION = 0.1.1;
 				MIRAGE_APP_ID = org.example.Mirage;
 				MIRAGE_APP_GROUP = "group.$(MIRAGE_APP_ID)";
 				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
 				TARGETED_DEVICE_FAMILY = 1;
+				SWIFT_COMPILATION_MODE = wholemodule;
 				SWIFT_VERSION = 6.0;
 				CLANG_ENABLE_MODULES = YES;
 			};

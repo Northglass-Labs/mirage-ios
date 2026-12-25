@@ -29,7 +29,7 @@ struct HomeView: View {
                         .background { FullHeightPager() }.tag(HomePage.chats)
                     CaptureView(thread: nil).safeAreaPadding(.bottom, TabBar.height).alwaysDark()
                         .background { FullHeightPager() }.tag(HomePage.camera)
-                    BarPage(title: "Stories", leading: [storySettings]) { StoriesView() }
+                    BarPage(title: "Stories", leading: [settings]) { StoriesView() }
                         .ignoresSafeArea().followsAppearance()
                         .background { FullHeightPager() }.tag(HomePage.stories)
                 }
@@ -52,7 +52,6 @@ struct HomeView: View {
     }
 
     private var settings: BarButton { BarButton(title: "Settings", icon: "gearshape") { open(.settings) } }
-    private var storySettings: BarButton { BarButton(title: "Story Settings", icon: "gearshape") { open(.storySettings) } }
     private var add: BarButton {
         BarButton(title: "Add", icon: "plus", menu: [
             BarButton(title: "Add Friend", icon: "person.badge.plus") { open(.add) },

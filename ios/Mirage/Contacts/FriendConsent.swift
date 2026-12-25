@@ -4,7 +4,7 @@ import SignalKit
 
 // An issuer waits for an acknowledgement of an exact acceptance. A requester
 // whose Add expired can still receive a timely decision, but cannot retry Add.
-struct FriendWait: Codable, Sendable {
+struct FriendWait: Codable, Equatable, Sendable {
     let binding: FriendBinding
     let peerGeneration: UUID
     let acceptanceID: UUID?
@@ -22,14 +22,14 @@ private extension PendingFriendRequest {
 extension Pairing {
     func request(_ link: FriendLink) async throws {
         let peer = link.issuer
-        let (account, pin, established, repeated) = try await vault.inspect { state, _ in
-            let repeated = try state.alreadyRequested(link, now: Int64(Date().timeIntervalSince1970 * 1000))
+        let (account, pin, needsBundle, repeated) = try await vault.inspect { state, _ in
+            let now = Int64(Date().timeIntervalSince1970 * 1000)
+            let repeated = try state.alreadyRequested(link, now: now)
             return (try state.enrolled(), state.contacts[peer.id]?.suspensionGeneration,
-                    state.records.hasSession(with: peer.id), repeated)
+                    try !repeated && state.records.needsBundle(for: peer.id, now: now), repeated)
         }
         if repeated { return }
-        let target = Device(id: peer.id.uuidString.lowercased())
-        let bundle = established ? nil : try await relay.authenticated(account).post(.claim, target, as: PublicBundle.self)
+        let bundle = needsBundle ? try await relay.authenticated(account).claim(from: peer.id) : nil
         let queued = try await vault.transaction { state in
             let current = try state.enrolled()
             guard current.card == account.card, current.credential == account.credential else {
@@ -39,11 +39,8 @@ extension Pairing {
             let now = Int64(Date().timeIntervalSince1970 * 1000)
             if try state.alreadyRequested(link, now: now) { return true }
             guard state.contacts[peer.id]?.suspensionGeneration == pin else { throw Failure.identityChanged }
+            if let bundle, try !state.connect(to: peer, with: bundle, now: now) { return false }
             let engine = SignalEngine(id: current.card.id, records: state.records, pins: [peer.id: peer.identityKey])
-            if let bundle {
-                guard try state.validateClaim(bundle, for: peer) else { return false }
-                if !state.records.hasSession(with: peer.id) { try engine.establish(bundle) }
-            }
             let contact = state.contacts[peer.id] ?? Contact(card: peer)
             let request = PendingFriendRequest(id: UUID(), inviteID: nil, issuer: peer, requester: current.card,
                                                peerGeneration: contact.suspensionGeneration,
@@ -52,7 +49,7 @@ extension Pairing {
             let control = FriendControl(binding: FriendBinding(request), deliveryID: UUID(), expiresAt: link.expiresAt,
                                         action: .request(challenge: link.challenge, name: username.name,
                                                          named: username.at))
-            try state.queueFriendControl(control, to: contact, using: engine)
+            try state.queueFriendControl(control, to: contact, now: now, using: engine)
             state.store(request, pin: contact)
             state.adopt(hearsay: link.username, for: peer.id)
             state.receipts[.friendLink(issuer: peer.id, digest: link.challengeDigest)] = link.expiresAt
@@ -62,9 +59,30 @@ extension Pairing {
     }
 
     func decide(_ reviewID: UUID, approve: Bool) async throws {
-        try await vault.transaction { state in
-            try state.decideFriendRequest(reviewID, approve: approve, now: Int64(Date().timeIntervalSince1970 * 1000))
+        // This phone may have asked them long ago. If they never answered that, their request doesn't always replace
+        // the session it began, and nothing can be sealed on that one any more.
+        let (account, peer) = try await vault.inspect { state, _ in
+            let now = Int64(Date().timeIntervalSince1970 * 1000)
+            let peer = try state.decision(reviewID, approve: approve, now: now).recipient?.card
+            return (try state.enrolled(), try peer.flatMap { try state.records.needsBundle(for: $0.id, now: now) ? $0 : nil })
         }
+        guard let peer else {
+            return try await vault.transaction { state in
+                try state.decideFriendRequest(reviewID, approve: approve, now: Int64(Date().timeIntervalSince1970 * 1000))
+            }
+        }
+        let bundle = try await relay.authenticated(account).claim(from: peer.id)
+        let decided = try await vault.transaction { state in
+            let now = Int64(Date().timeIntervalSince1970 * 1000)
+            guard state.isCurrentAccount(account),
+                  try state.decision(reviewID, approve: approve, now: now).recipient?.card == peer else {
+                throw Failure.identityChanged
+            }
+            guard try state.connect(to: peer, with: bundle, now: now) else { return false }
+            try state.decideFriendRequest(reviewID, approve: approve, now: now)
+            return true
+        }
+        if !decided { throw Failure.identityChanged }
     }
 }
 
@@ -102,9 +120,9 @@ extension LocalState {
                                               acceptanceID: acceptance, expiresAt: end)
     }
 
-    fileprivate mutating func queueFriendControl(_ control: FriendControl, to contact: Contact,
+    fileprivate mutating func queueFriendControl(_ control: FriendControl, to contact: Contact, now: Int64,
                                                 alerts: Bool? = nil, using engine: SignalEngine) throws {
-        let packet = try engine.seal(control.encode(), to: contact.card.id)
+        let packet = try engine.seal(control.encode(), to: contact.card.id, now: now)
         let delivery = FriendDelivery(owner: try enrolled().card, peer: contact.card,
                                       peerGeneration: contact.suspensionGeneration, requestID: control.binding.id,
                                       deliveryID: control.deliveryID, expiresAt: control.expiresAt, packet: packet,
@@ -113,7 +131,9 @@ extension LocalState {
         friendOutbox[delivery.deliveryID] = delivery
     }
 
-    mutating func decideFriendRequest(_ reviewID: UUID, approve: Bool, now: Int64) throws {
+    /// What this decides, and whoever hears of it. Fails if it can't be decided any more.
+    fileprivate func decision(_ reviewID: UUID, approve: Bool, now: Int64) throws
+        -> (request: PendingFriendRequest, recipient: Contact?) {
         let me = try enrolled().card
         guard let invite = friendInvites?[reviewID], invite.id == reviewID,
               let request = pendingFriendRequests?.values.first(where: { $0.reviewID == reviewID }),
@@ -121,19 +141,25 @@ extension LocalState {
               now >= request.issuedAt, now <= Int64.max - FriendLink.lifetime,
               FriendLink.validWindow(issuedAt: request.issuedAt, expiresAt: request.expiresAt, now: now)
         else { throw Pairing.Failure.invalidInvite }
-        // Someone from a group sees them again there, so they aren't told.
-        if !approve, request.group != nil {
+        // Someone from a group sees them again there, so they aren't told about a no.
+        if !approve, request.group != nil { return (request, nil) }
+        guard let pin = contacts[request.requester.id], pin.card == request.requester, !pin.changed,
+              pin.suspensionGeneration == request.peerGeneration else { throw Pairing.Failure.identityChanged }
+        return (request, pin)
+    }
+
+    mutating func decideFriendRequest(_ reviewID: UUID, approve: Bool, now: Int64) throws {
+        let me = try enrolled().card, (request, recipient) = try decision(reviewID, approve: approve, now: now)
+        guard let pin = recipient else {
             pendingFriendRequests?[request.id] = nil
             friendInvites?[reviewID] = nil
             return
         }
-        let peer = request.requester
-        guard let pin = contacts[peer.id], pin.card == peer, !pin.changed,
-              pin.suspensionGeneration == request.peerGeneration else { throw Pairing.Failure.identityChanged }
+        let peer = pin.card
         let engine = SignalEngine(id: me.id, records: records, pins: [peer.id: peer.identityKey])
         let control = FriendControl(binding: FriendBinding(request), deliveryID: UUID(),
                                     expiresAt: now + FriendLink.lifetime, action: approve ? .accept(name: username) : .decline)
-        try queueFriendControl(control, to: pin, alerts: approve && request.named != nil, using: engine)
+        try queueFriendControl(control, to: pin, now: now, alerts: approve && request.named != nil, using: engine)
         if approve {
             wait(for: request, acceptance: control.deliveryID, until: control.expiresAt)
             // The request ends here, and it can hold the only copy of their name.
@@ -335,10 +361,8 @@ extension LocalState {
                                                issuedAt: invite.issuedAt, expiresAt: invite.expiresAt, name: name, named: named)
             records = try engine.records()
             store(request, pin: pin)
-            // This phone asked them in a group meanwhile, so its owner has already said yes.
-            if pendingFriendRequests?.values.contains(where: { $0.group != nil && $0.issuer == pin.card }) == true {
-                try? decideFriendRequest(invite.id, approve: true, now: now)
-            }
+            // If nothing can be sealed for them yet, `answerKnownOffers` does this after a later claim.
+            if hasOffered(to: pin.card) { try? decideFriendRequest(invite.id, approve: true, now: now) }
 
         case .accept, .decline:
             if let request = pendingFriendRequests?[binding.id] {
@@ -352,7 +376,7 @@ extension LocalState {
             if case .accept(let name) = control.action {
                 let ack = FriendControl(binding: binding, deliveryID: UUID(), expiresAt: control.expiresAt,
                                         action: .acknowledgement(acceptanceID: delivery))
-                try queueFriendControl(ack, to: pin, using: engine)
+                try queueFriendControl(ack, to: pin, now: now, using: engine)
                 // A fresh request may be repairing a missed receipt. Preserve
                 // an older grant until this one has reached the relay.
                 if pin.linkConsent == nil { connect(pin, request: binding.id) }

@@ -64,7 +64,9 @@ struct StoryShelf: Sendable {
             return first == second ? $0.author.uuidString < $1.author.uuidString : first > second
         }
         readers = state.contacts.values.compactMap { contact in
-            state.storyAccess(for: contact).map { Reader(id: contact.card.id, access: $0) }
+            state.storyAccess(for: contact, now: Int64(now.timeIntervalSince1970 * 1000)).map {
+                Reader(id: contact.card.id, access: $0)
+            }
         }
         settings = state.storySettings
     }
@@ -84,7 +86,7 @@ struct StoryShelf: Sendable {
         settings.hidesInChats ? nil : friends.first { $0.author == friend && $0.unseen > 0 }
     }
 
-    /// How many friends the next story goes to.
+    /// How many friends the next story goes to. `StoryAccess` decides, here and when it is queued.
     var audience: Int { readers.count { $0.access == .included } }
     var excluded: Int { readers.count { $0.access == .excluded } }
 

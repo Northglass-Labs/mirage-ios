@@ -131,7 +131,7 @@ final class StoryPlayer: NSObject {
         halt()
         sounding.withLock { $0 = nil }
         video?.stop()
-        for task in [loading, ahead, end] { task?.cancel() }
+        for task in [loading, ahead, end, timer] { task?.cancel() }
     }
 
     /// Nothing of it is left on the screen or in memory.
@@ -173,7 +173,7 @@ final class StoryPlayer: NSObject {
 
     private func stop() {
         halt()
-        for task in [loading, ahead, end] { task?.cancel() }
+        for task in [loading, ahead, end, timer] { task?.cancel() }
         turn = UUID()
         sounding.withLock { $0 = nil }
         video?.stop()
@@ -191,10 +191,7 @@ final class StoryPlayer: NSObject {
         index = next
         guard let item else { return }
         let turn = turn
-        end = Task { [weak self, left = max(0, item.ends.timeIntervalSince(wall()))] in
-            do { try await Task.sleep(for: .seconds(left)) } catch { return }
-            self?.clear()
-        }
+        end = after(.seconds(max(0, item.ends.timeIntervalSince(wall())))) { $0.clear() }
         loading = Task { [weak self, exchange, vault, wall] in
             do {
                 try await exchange.loadStory(item.id, now: wall()) { part in
@@ -235,10 +232,7 @@ final class StoryPlayer: NSObject {
         access = source.access
         sounding.withLock { $0 = (source.access, player) }
         video = player
-        timer = Task { [weak self, frameTimeout] in
-            do { try await Task.sleep(for: frameTimeout) } catch { return }
-            if let self, self.turn == turn, !visible { failed = true }
-        }
+        timer = after(frameTimeout) { if !$0.visible { $0.failed = true } }
     }
 
     /// The view shows the photo now.
@@ -260,12 +254,22 @@ final class StoryPlayer: NSObject {
         // The next one can start at once then.
         if index + 1 < reel.items.count {
             ahead = Task { [exchange, wall, next = reel.items[index + 1].id] in
-                try? await exchange.loadStory(next, now: wall())
+                try? await exchange.loadStory(next, now: wall(), ahead: true)
             }
         }
     }
 
     // MARK: Time
+
+    /// Waits, then acts on the story that is on the screen now, unless it was cancelled or another one has
+    /// come since. A sleep that has just ended can't be cancelled any more, so ask again after it.
+    private func after(_ time: Duration, _ act: @escaping @MainActor (StoryPlayer) -> Void) -> Task<Void, Never> {
+        Task { [weak self, turn] in
+            try? await Task.sleep(for: time)
+            guard !Task.isCancelled, let self, self.turn == turn else { return }
+            act(self)
+        }
+    }
 
     private func run() {
         guard isOpen, visible, !isPaused else { return }
@@ -275,10 +279,7 @@ final class StoryPlayer: NSObject {
             since = .now
             // Whoever listens to VoiceOver decides when to go on.
             guard !UIAccessibility.isVoiceOverRunning else { return }
-            timer = Task { [weak self, left = photoTime - spent] in
-                do { try await Task.sleep(for: left) } catch { return }
-                self?.forward()
-            }
+            timer = after(photoTime - spent) { $0.forward() }
         }
     }
 

@@ -64,10 +64,6 @@ struct MessageRow: View {
                 } else if item.isNotice {
                     metadata
                 } else {
-                    if let openers {
-                        Text(verbatim: openers).font(.footnote).foregroundStyle(Color.muted)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
                     if let reactions { counts(reactions) }
                     if let savedLifetime {
                         savedLifetime
@@ -112,6 +108,9 @@ struct MessageRow: View {
             // The lazy list can drop the row. A question that nobody sees must not block the conversation.
             if controls.deletion == item.id { controls.deletion = nil }
         }
+        #if DEBUG
+        .task(id: preview == nil) { if preview != nil { await SyntheticScenario.showThumbnail(in: session, open: openSnap) } }
+        #endif
     }
 
     private var me: UUID? { session.inbox.card?.id }
@@ -132,12 +131,6 @@ struct MessageRow: View {
     private func answer() {
         guard idle, session.setReply(item, in: item.conversation) else { return }
         controls.typing = true
-    }
-
-    /// The sender of a snap sees at once who in the group opened it. The others hold it to see.
-    private var openers: String? {
-        guard item.isSnap, item.outgoing, item.group != nil else { return nil }
-        return session.openers(of: item)
     }
 
     /// Nil if holding this row has nothing to offer.
@@ -241,7 +234,7 @@ struct MessageRow: View {
                 .accessibilityActions { spokenActions }
                 .allowsHitTesting(failed || revealed)
                 .accessibilityHidden(!failed && !revealed)
-                .task(id: session.viewer.generation) { await loadPreview() }
+                .task(id: session.viewer.visit) { await loadPreview() }
         case let .photo(retention, seconds):
             mediaRow(retention, seconds: seconds)
         }
@@ -265,7 +258,7 @@ struct MessageRow: View {
         return layout {
             if retention == .saved {
                 let status = item.status.map(delivery)
-                marker(status ?? "Open \(kind.lowercased())", video: video, accessory: "bookmark.fill",
+                marker(item.status.map(title) ?? "Open \(kind.lowercased())", video: video, accessory: "bookmark.fill",
                        seconds: seconds)
                     .accessibilityElement(children: .ignore)
                     .accessibilityLabel("Open saved \(kind.lowercased())")
@@ -275,7 +268,7 @@ struct MessageRow: View {
                     .mediaGestures(open: openSnap, menu: menu, twice: likes)
                     .accessibilityActions { spokenActions }
             } else if let status = item.status {
-                opened(marker(delivery(status), video: video))
+                opened(marker(title(status), spoken: delivery(status), video: video))
             } else if item.isUnread {
                 let once = retention == .once
                 marker("Open \(kind.lowercased())", video: video,
@@ -300,9 +293,17 @@ struct MessageRow: View {
             } else {
                 opened(marker("Opened", video: video))
             }
-            Text(item.sent, style: .time).font(.caption).foregroundStyle(Color.muted).fixedSize()
+            sentTime
         }
         .buttonStyle(.plain)
+    }
+
+    private var sentTime: some View {
+        let time = Text(item.sent, style: .time)
+        return (item.openedTally.map { Text("\($0) · \(item.sent, style: .time)") } ?? time)
+            .font(.caption).monospacedDigit().foregroundStyle(Color.muted).fixedSize()
+            // The row has said how many already.
+            .accessibilityLabel(time)
     }
 
     /// A row with nothing to open, but perhaps something to react to.
@@ -343,6 +344,12 @@ struct MessageRow: View {
             "\(name) set the chat timer to \(duration.label)"
     }
 
+    /// What the row of a snap says about it. VoiceOver hears `delivery`.
+    private func title(_ status: SendStatus) -> String {
+        if status == .sent, let opened = item.openedTitle { return opened }
+        return delivery(status)
+    }
+
     private func delivery(_ status: SendStatus) -> String {
         if status == .sent, let opened = item.openedLabel { return opened }
         if status == .sent, item.isSnap == false, item.group == nil, let stage = item.stage { return stage.rawValue.capitalized }
@@ -370,10 +377,11 @@ struct MessageRow: View {
         }
     }
 
-    private var bubble: some Shape {
-        UnevenRoundedRectangle(topLeadingRadius: 20, bottomLeadingRadius: item.outgoing ? 20 : 6,
-                               bottomTrailingRadius: item.outgoing ? 6 : 20, topTrailingRadius: 20)
+    private var corners: Corners {
+        Corners(topLeading: 20, bottomLeading: item.outgoing ? 20 : 6, bottomTrailing: item.outgoing ? 6 : 20, topTrailing: 20)
     }
+
+    private var bubble: some Shape { UnevenRoundedRectangle(cornerRadii: corners) }
 
     private var metadata: some View {
         let layout = ViewThatFits(in: .horizontal) {
@@ -408,15 +416,6 @@ struct MessageRow: View {
         }
     }
 
-    /// Legible on any picture.
-    private var mediaMarks: some View {
-        BubbleMarks(item: item).foregroundStyle(.white)
-            .padding(.horizontal, 12).padding(.bottom, reactions == nil ? 9 : 15).padding(.top, 26)
-            .frame(maxWidth: .infinity, alignment: .trailing)
-            .background(LinearGradient(colors: [.clear, .black.opacity(0.62)], startPoint: .top, endPoint: .bottom))
-            .allowsHitTesting(false).accessibilityHidden(true)
-    }
-
     private func inlinePhoto(revealed: Bool) -> some View {
         ZStack {
             Color.lagoon
@@ -439,9 +438,7 @@ struct MessageRow: View {
             }
         }
         .frame(width: 168, height: 218)
-        .overlay(alignment: .bottom) { mediaMarks }
-        .clipShape(bubble)
-        .overlay { bubble.stroke(.primary.opacity(0.15)) }
+        .modifier(Thumbnail(item: item, shape: corners, playable: false))
         .contentShape(bubble)
     }
 
@@ -452,26 +449,10 @@ struct MessageRow: View {
             if let preview {
                 Image(decorative: preview, scale: 1).resizable().scaledToFill().frame(width: 168, height: 218)
             }
-            if preview != nil || failed {
-                Image(systemName: "play.fill").font(.title2).foregroundStyle(.white)
-                    .frame(width: 54, height: 54).background(.black.opacity(0.55), in: Circle())
-            } else {
-                ProgressView()
-            }
+            if preview == nil, !failed { ProgressView() }
         }
         .frame(width: 168, height: 218)
-        .overlay(alignment: .bottom) { mediaMarks }
-        .overlay(alignment: .topTrailing) {
-            HStack(spacing: 4) {
-                if playback == .loop { Image(systemName: "repeat") }
-                Text(VideoElapsed.text(seconds)).monospacedDigit()
-            }
-            .font(.caption.bold()).foregroundStyle(.white)
-            .padding(.horizontal, 9).padding(.vertical, 4)
-            .background(.black.opacity(0.66), in: Capsule()).padding(10)
-        }
-        .clipShape(bubble)
-        .overlay { bubble.stroke(.primary.opacity(0.15)) }
+        .modifier(Thumbnail(item: item, shape: corners, playable: preview != nil || failed))
         .contentShape(bubble)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Open saved video")
@@ -481,7 +462,7 @@ struct MessageRow: View {
         .trackVisibility($visible)
         .mediaGestures(open: openSnap, menu: menu, twice: likes)
         .accessibilityActions { spokenActions }
-        .task(id: session.viewer.generation) { await loadPreview() }
+        .task(id: session.viewer.visit) { await loadPreview() }
     }
 
     private func loadPreview() async {
@@ -497,7 +478,8 @@ struct MessageRow: View {
         }
     }
 
-    private func marker(_ title: String, video: Bool, accessory: String? = nil, seconds: Int? = nil) -> some View {
+    private func marker(_ title: String, spoken: String? = nil, video: Bool, accessory: String? = nil,
+                        seconds: Int? = nil) -> some View {
         let accent = video ? Color.glow : .photo
         return HStack(spacing: 7) {
             MediaGlyph(outgoing: item.outgoing, filled: item.outgoing ? item.openedLabel == nil : item.isUnread,
@@ -507,7 +489,7 @@ struct MessageRow: View {
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(item.status == .failed ? Color.caution : accent)
                 .fixedSize(horizontal: false, vertical: true)
-                .accessibilityValue(video ? "Video" : "Photo")
+                .accessibilityLabel(spoken ?? title).accessibilityValue(video ? "Video" : "Photo")
             if let accessory {
                 Image(systemName: accessory).font(.caption.bold()).foregroundStyle(accent)
                     .accessibilityHidden(true)
@@ -530,19 +512,14 @@ struct MessageRow: View {
     }
 
     private func replay(video: Bool) {
-        guard !controls.covered else { return }
-        do {
-            if video { try session.viewer.replayVideo(item.id) }
-            else { _ = try session.viewer.replay(item.id) }
-        } catch {
-            // AirPlay leaves it for later.
-            session.alert = session.viewer.replayIDs.contains(item.id) ? "Couldn’t play this video."
-                : "That replay is no longer available."
-        }
+        if !controls.covered { session.replay(item.id, video: video) }
     }
 
     private func openSnap() {
         guard !controls.covered, !session.viewer.isOpening, !session.viewer.isPresenting else { return }
+        if let preview, let spot = session.zoom.spot(of: item.id) {
+            session.zoom.lift(item.id, from: spot, shape: corners, still: item.showsFrame ? preview : nil)
+        }
         session.openSnap(item.id, in: item.conversation)
     }
 }

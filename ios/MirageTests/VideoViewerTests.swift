@@ -465,6 +465,35 @@ final class VideoViewerTests: XCTestCase {
         }
     }
 
+    func testAFirstFrameOutlivesTheDeletionOfAnotherVideoOnly() async throws {
+        let vault = try Vault(namespace: namespace)
+        let clip = try await Self.movie(vault.videoFiles), thread = ConversationID.direct(author.id)
+        let kept = try await seed(vault, .saved, clip: clip), other = try await seed(vault, .saved, clip: clip)
+        let holding = Mutex(false), reading = Mutex(false), resume = DispatchSemaphore(value: 0)
+        let viewer = try await viewer(vault) { range, sealed, root in
+            let bytes = try VideoParts.read(range, from: sealed, in: root)
+            if holding.withLock({ held in defer { held = false }; return held }) {
+                reading.withLock { $0 = true }
+                _ = resume.wait(timeout: .now() + 6)
+            }
+            return bytes
+        }
+        for id in [kept, other] {
+            try await viewer.openVideo(id, now: now)
+            viewer.dismiss()
+        }
+        for deleted in [other, kept] {
+            holding.withLock { $0 = true }
+            reading.withLock { $0 = false }
+            let loading = Task { try? await viewer.frame(of: kept, in: thread) }
+            try await waitFor { reading.withLock { $0 } }
+            try await viewer.deleteItem(deleted, in: thread)
+            resume.signal()
+            let frame = await loading.value
+            XCTAssertEqual(frame != nil, deleted == other)
+        }
+    }
+
     func testSavedTimerStopsLoopBeyondDeliveryDeadline() async throws {
         let vault = try Vault(namespace: namespace)
         let clip = try await Self.movie(vault.videoFiles)

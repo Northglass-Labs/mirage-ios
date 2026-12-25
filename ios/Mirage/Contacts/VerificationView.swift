@@ -86,6 +86,8 @@ struct InPersonView: View {
                 await session.refresh()
                 guard session.active, session.path.last == .inPerson else { return }
                 session.path = [.profile(card.id)]
+            } catch Pairing.Failure.identityChanged {
+                session.alert = "This card doesn’t match the one you have for this person. Nothing was changed."
             } catch {
                 await session.refresh()
                 session.alert = "Couldn’t add this card. Check it with your friend and try again."
@@ -104,6 +106,27 @@ struct SafetyNumberTarget: Equatable {
     let review: GroupReview?
     /// Their phone may still wait for this phone's check.
     let canRepeat: Bool
+}
+
+extension SafetyNumberTarget {
+    /// How a comparison with them stands. One check counts everywhere: a friend's goes to them directly, anyone
+    /// else's through the group.
+    static func live(_ friend: Friend?, _ member: GroupDetails.Person?) -> Self? {
+        if let friend {
+            return Self(card: friend.card, name: friend.name, verified: friend.verified || friend.waiting,
+                        verifiedByThem: friend.comparedByThem, review: nil, canRepeat: friend.waiting)
+        }
+        guard let member, let review = member.review else { return nil }
+        return Self(card: review.proof.recipient.card, name: member.name,
+                    verified: member.canSend && member.compared, verifiedByThem: member.comparedByThem,
+                    review: review, canRepeat: member.waiting && !member.comparedByThem)
+    }
+
+    /// What their page offers to compare: nothing for a key that only this group has. A comparison that is open
+    /// goes on, because a changed number can turn into such a key by matching.
+    static func offered(_ friend: Friend?, _ member: GroupDetails.Person?) -> Self? {
+        member?.differentKey == true ? nil : live(friend, member)
+    }
 }
 
 struct SafetyNumberView: View {

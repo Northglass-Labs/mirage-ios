@@ -109,6 +109,14 @@ struct CaptureView: View {
         if live, request == camera.generation, !Task.isCancelled { recordsVideo = !choices.isEmpty }
     }
 
+    /// The button and two taps on the picture both come here. A capture has its owner until it's over.
+    private func flip() {
+        Task {
+            guard live, session.cameraIdle, owner == nil, camera.state == .ready else { return }
+            await restart(flip: true)
+        }
+    }
+
     private func cancelCapture() {
         guard let owner else { return }
         capture?.cancel()
@@ -155,9 +163,10 @@ struct CaptureView: View {
             }
         }
         // Inside the shape below, which would otherwise take its touches. A swipe would then change the
-        // page and lose the clip.
+        // page and lose the clip. Behind the controls, so that these keep their own.
         .background {
             if locked { ZoomSurface(zoom: camera.zoom, lens: camera.base) { camera.zoomVideo(travel: $0) } }
+            else { Color.clear.contentShape(Rectangle()).onTapGesture(count: 2, perform: flip).accessibilityHidden(true) }
         }
         .contentShape(Rectangle())
         .gesture(PinchZoom(camera: camera, enabled: owner == nil && camera.state == .ready))
@@ -221,10 +230,8 @@ struct CaptureView: View {
                         .accessibilityHint("Use flash for photos and continuous light while recording")
                     }
                     Spacer()
-                    Button("Flip camera", systemImage: "arrow.triangle.2.circlepath.camera") {
-                        Task { if live, session.cameraIdle { await restart(flip: true) } }
-                    }
-                    .accessibilityValue(camera.front ? "Front" : "Back")
+                    Button("Flip camera", systemImage: "arrow.triangle.2.circlepath.camera", action: flip)
+                        .accessibilityValue(camera.front ? "Front" : "Back")
                 }
                 .labelStyle(.iconOnly).buttonStyle(CircleControl()).dynamicTypeSize(...DynamicTypeSize.xxxLarge)
                 .disabled(busy)

@@ -103,6 +103,8 @@ final class Camera {
     fileprivate let surface = CameraSurface.Surface()
     @ObservationIgnored private var vault: Vault?
     @ObservationIgnored private var interruptions: [NSObjectProtocol] = []
+    /// These watch the picture while nothing is recorded.
+    @ObservationIgnored private var idleInterruptions: [NSObjectProtocol] = []
     @ObservationIgnored private var finishing: ClipEnding?
     // The clip of a recording that the user did not end.
     @ObservationIgnored private var kept: (id: UUID, interruptions: [NSObjectProtocol], lost: @MainActor () -> Void)?
@@ -163,6 +165,7 @@ final class Camera {
         let request = UUID()
         generation = request
         state = .starting
+        observeIdleInterruptions(for: request)
         #if DEBUG
         if let synthetic {
             if synthetic == .denied { state = .denied; return }
@@ -257,6 +260,7 @@ final class Camera {
         generation = UUID()
         stops += 1
         state = .starting
+        stopObservingIdleInterruptions()
         device.stop(keeping: kept?.id)
     }
 
@@ -500,6 +504,51 @@ final class Camera {
                 if let onMicrophoneTaken { onMicrophoneTaken() } else { cancelVideo() }
             }
         }
+    }
+
+    private enum IdleInterruption { case lost, ended, reset }
+
+    private func handle(_ interruption: IdleInterruption, for request: UUID) {
+        // A recording has its own observers, and checks the camera when it is over.
+        guard generation == request, videoID == nil else { return }
+        switch interruption {
+        case .lost: photoUnavailable(for: request)
+        // The camera screen starts it again.
+        case .ended: if state == .unavailable { stops += 1 }
+        case .reset: stops += 1
+        }
+    }
+
+    /// Without these the last picture would stay, looking like a working camera, until someone takes a photo.
+    private func observeIdleInterruptions(for request: UUID) {
+        stopObservingIdleInterruptions()
+        func watch(_ name: Notification.Name, as interruption: @escaping @Sendable (Notification) -> IdleInterruption?) {
+            idleInterruptions.append(NotificationCenter.default.addObserver(forName: name, object: device.session, queue: nil) {
+                [weak self] note in
+                guard let interruption = interruption(note) else { return }
+                Task { @MainActor in self?.handle(interruption, for: request) }
+            })
+        }
+        watch(AVCaptureSession.wasInterruptedNotification) { note in
+            let reason = note.userInfo?[AVCaptureSessionInterruptionReasonKey] as? Int
+            return reason == AVCaptureSession.InterruptionReason.audioDeviceInUseByAnotherClient.rawValue ? nil : .lost
+        }
+        watch(AVCaptureSession.interruptionEndedNotification) { _ in .ended }
+        var generated = false
+        #if DEBUG
+        // As below, an error of the simulator's own session says nothing about the generated source.
+        generated = synthetic != nil
+        #endif
+        watch(AVCaptureSession.runtimeErrorNotification) { [generated] note in
+            // Only this one passes by itself. After another error, starting again at once could go on forever.
+            if (note.userInfo?[AVCaptureSessionErrorKey] as? AVError)?.code == .mediaServicesWereReset { return .reset }
+            return generated ? nil : .lost
+        }
+    }
+
+    private func stopObservingIdleInterruptions() {
+        idleInterruptions.forEach(NotificationCenter.default.removeObserver)
+        idleInterruptions = []
     }
 
     private func observeInterruptions(id: UUID, audio: Bool) {

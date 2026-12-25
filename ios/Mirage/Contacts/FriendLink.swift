@@ -117,7 +117,7 @@ extension FriendLink {
     }
 }
 
-struct FriendInvite: Codable, Sendable, Identifiable {
+struct FriendInvite: Codable, Equatable, Sendable, Identifiable {
     let id: UUID
     let issuer: Card
     let challengeDigest: Data
@@ -129,7 +129,7 @@ struct FriendInvite: Codable, Sendable, Identifiable {
     var group: UUID?
 }
 
-struct PendingFriendRequest: Codable, Sendable, Identifiable {
+struct PendingFriendRequest: Codable, Equatable, Sendable, Identifiable {
     let id: UUID
     // The issuer creates a fresh local ID for every single-use invitation.
     // It never travels in the link. The wire request ID is chosen by the peer

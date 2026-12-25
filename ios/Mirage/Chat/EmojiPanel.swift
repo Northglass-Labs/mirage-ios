@@ -19,6 +19,8 @@ struct EmojiPanel: View {
     let choose: (String) -> Void
     @State private var search = EmojiSearch()
     @State private var failed = false
+    /// The section at the top of the list. Nothing was scrolled yet while this is nil.
+    @State private var category: String?
 
     var body: some View {
         NavigationStack {
@@ -38,9 +40,21 @@ struct EmojiPanel: View {
                             }
                         }
                         .scrollDismissesKeyboard(.immediately)
+                        .onScrollTargetVisibilityChange(idType: String.self) { visible in
+                            guard !search.searching, let name = catalog.section(showing: visible)?.name,
+                                  name != category else { return }
+                            category = name
+                        }
                         .safeAreaInset(edge: .bottom, spacing: 0) {
                             if !search.searching { categories(catalog.sections, proxy: proxy) }
                         }
+                        #if DEBUG
+                        .task {
+                            guard SyntheticScenario.opened == "emoji" else { return }
+                            try? await Task.sleep(for: .seconds(1))
+                            proxy.scrollTo("Objects", anchor: .top)
+                        }
+                        #endif
                     }
                 } else if failed {
                     ContentUnavailableView("Couldn’t Load Emoji", systemImage: "exclamationmark.circle")
@@ -66,6 +80,8 @@ struct EmojiPanel: View {
 
     private func grid(@ViewBuilder _ content: () -> some View) -> some View {
         LazyVGrid(columns: [GridItem(.adaptive(minimum: 46), spacing: 2)], spacing: 4) { content() }
+            // The emoji on screen tell which category to mark.
+            .scrollTargetLayout()
             .padding(.horizontal, 12).padding(.bottom, 12)
     }
 
@@ -108,18 +124,29 @@ struct EmojiPanel: View {
         let icons = ["Smileys & Emotion": "face.smiling", "People & Body": "person", "Animals & Nature": "pawprint",
                      "Food & Drink": "fork.knife", "Travel & Places": "car", "Activities": "soccerball",
                      "Objects": "lightbulb", "Symbols": "heart", "Flags": "flag"]
-        return ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 0) {
-                ForEach(sections) { section in
-                    Button(section.name, systemImage: icons[section.name] ?? "circle") {
-                        proxy.scrollTo(section.name, anchor: .top)
+        let current = category ?? sections.first?.name
+        return ScrollViewReader { bar in
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 0) {
+                    ForEach(sections) { section in
+                        let selected = section.name == current
+                        Button(section.name, systemImage: icons[section.name] ?? "circle") {
+                            category = section.name
+                            proxy.scrollTo(section.name, anchor: .top)
+                        }
+                        .labelStyle(.iconOnly).font(.system(size: 18))
+                        .foregroundStyle(selected ? Color.primary : Color.muted)
+                        .frame(minWidth: 44, minHeight: 48)
+                        // As on the system's emoji keyboard.
+                        .background { if selected { Circle().fill(Color(.tertiarySystemFill)).frame(width: 36, height: 36) } }
+                        .contentShape(Rectangle())
+                        .containerRelativeFrame(.horizontal) { width, _ in max(44, width / CGFloat(sections.count)) }
+                        .accessibilityAddTraits(selected ? .isSelected : [])
                     }
-                    .labelStyle(.iconOnly).font(.system(size: 18))
-                    .foregroundStyle(Color.muted)
-                    .frame(minWidth: 44, minHeight: 48).contentShape(Rectangle())
-                    .containerRelativeFrame(.horizontal) { width, _ in max(44, width / CGFloat(sections.count)) }
                 }
             }
+            // On a narrow iPhone the last categories are off the edge.
+            .onChange(of: current) { if let current { bar.scrollTo(current) } }
         }
         .buttonStyle(.plain)
         .background(Color.ink)

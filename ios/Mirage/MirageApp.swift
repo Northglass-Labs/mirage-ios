@@ -127,7 +127,7 @@ extension Session {
     }
 }
 
-private struct RootView: View {
+struct RootView: View {
     @Bindable var session: Session
 
     var body: some View {
@@ -144,15 +144,21 @@ private struct RootView: View {
                             destination(page)
                         }
                 }
-                .disabled(session.showsSnaps || session.saves.showsCard)
-                .accessibilityHidden(session.showsSnaps || session.saves.showsCard)
-                .allowsHitTesting(!session.saves.covers)
+                // For a hardware keyboard. It turns the controls grey, so not before the snap covers them.
+                .disabled(session.showsSnaps && !session.isGrowing || session.saves.showsCard)
+                .accessibilityHidden(session.coversChat || session.saves.showsCard)
+                // This takes the chat's touches. When its hit testing was switched off instead, a touch on the
+                // navigation bar while a picture returned could leave Back dead afterwards (iOS 26).
+                if session.coversChat || session.saves.covers {
+                    Color.clear.contentShape(Rectangle()).ignoresSafeArea().accessibilityHidden(true)
+                }
                 if session.showsSnaps {
                     SnapView().alwaysDark()
                         .disabled(session.saves.showsCard)
                         .accessibilityHidden(session.saves.showsCard)
                         .allowsHitTesting(!session.saves.covers)
                 }
+                if let copy = session.zoom.leaving { ReturningPicture(copy: copy, flight: session.zoom.flight) }
                 SaveStatus()
             }
         }
@@ -171,7 +177,6 @@ private struct RootView: View {
                 case .capture: EmptyView()
                 case .add: FriendLinkView()
                 case .settings: SettingsView()
-                case .storySettings: StorySettingsView()
                 case .storyAudience: StoryAudienceView()
                 case .inPerson: InPersonView()
                 case .reviewLink: FriendLinkReview()
@@ -191,25 +196,39 @@ private struct RootView: View {
 /// An opened snap. A tap closes it, and from Chats shows the next one.
 struct SnapView: View {
     @Environment(Session.self) private var session
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    /// How far a picture has come from its thumbnail.
+    @State private var progress = 0.0
+    @State private var showsMarks = true
 
     var body: some View {
         ZStack {
             ZStack {
-                Color.black.ignoresSafeArea()
+                Color.black.ignoresSafeArea().opacity(session.showsLifted ? progress : 1)
                 if let image = session.viewer.image {
-                    named(Image(image, scale: 1, label: Text("Opened snap"))
-                        .resizable().scaledToFit())
+                    grown(named(Image(image, scale: 1, label: Text("Opened snap"))
+                        .resizable().scaledToFit()), size: CGSize(width: image.width, height: image.height))
+                        .opacity(session.showsLifted && reduceMotion ? progress : 1)
                         .onAppear { session.viewer.didDisplay() }
                         // Every snap has to appear by itself, or its timer would not start.
                         .id(session.viewer.appearance)
                 } else if let video = session.viewer.video {
-                    named(VideoSurface(video: video).accessibilityLabel("Opened video"))
+                    let still = session.showsLifted ? session.zoom.still : nil
+                    // The surface can't fade in, so the still does that before anything plays.
+                    let isFading = reduceMotion && session.isGrowing
+                    grown(named(VideoSurface(video: video).accessibilityLabel("Opened video"))
                         .overlay { text(on: video) }
+                        .overlay {
+                            // Only this fades. The player has to see that its own surface is visible.
+                            if let still, session.viewer.isWaitingForFrame {
+                                StillPicture(image: still, isVideo: true).opacity(reduceMotion ? progress : 1)
+                            }
+                        }, size: still.map { CGSize(width: $0.width, height: $0.height) } ?? .zero, isVideo: true)
                         .ignoresSafeArea()
-                        .task { await video.play() }
+                        .task(id: isFading) { if !isFading { await video.play() } }
                         .onDisappear { video.stop() }
                         .id(ObjectIdentifier(video))
-                    if session.viewer.isWaitingForFrame { ProgressView().tint(.white) }
+                    if session.viewer.isWaitingForFrame, !session.isGrowing { ProgressView().tint(.white) }
                 } else {
                     ProgressView().tint(.white)
                 }
@@ -233,8 +252,26 @@ struct SnapView: View {
                 }
                 Spacer()
             }.padding()
+            .opacity(session.isGrowing ? 0 : 1)
+            .animation(.easeOut(duration: 0.15), value: session.isGrowing)
         }
         .accessibilityAction(.escape) { session.closeSnap() }
+        .onAppear {
+            guard session.showsLifted, let id = session.zoom.lifted else { return }
+            showsMarks = false
+            withAnimation(reduceMotion ? .easeOut(duration: 0.2) : .spring(duration: session.zoom.growth, bounce: 0)) { progress = 1 }
+                completion: { session.zoom.land(id) }
+        }
+    }
+
+    /// Moves a picture from its thumbnail to its place. The rest is in its place at once.
+    @ViewBuilder private func grown(_ picture: some View, size: CGSize, isVideo: Bool = false) -> some View {
+        if session.showsLifted {
+            picture.modifier(Zoomed(progress: reduceMotion ? 1 : progress, thumbnail: session.zoom.thumbnail,
+                                    shape: session.zoom.shape, picture: size, isVideo: isVideo,
+                                    // Without movement they stay in the chat, which the picture fades over.
+                                    item: reduceMotion || !session.isGrowing ? nil : session.liftedItem, showsMarks: showsMarks))
+        } else { picture }
     }
 
     private func text(on video: VideoPlayer) -> some View {

@@ -30,6 +30,23 @@ struct EmojiCatalog: Sendable {
     }
 
     let sections: [Section]
+    /// Where each emoji and each section's name is, as an index into `sections`.
+    private let places: [String: Int]
+
+    init(sections: [Section]) {
+        self.sections = sections
+        var places: [String: Int] = [:]
+        for (index, section) in sections.enumerated() {
+            places[section.name] = index
+            for entry in section.entries { places[entry.value] = index }
+        }
+        self.places = places
+    }
+
+    /// The uppermost section that any of these emoji or section names belongs to.
+    func section(showing ids: [String]) -> Section? {
+        ids.compactMap { places[$0] }.min().map { sections[$0] }
+    }
 
     /// Made once, away from the screen. A panel that opens later finds it ready.
     static let shared = Task.detached(priority: .userInitiated) { try load() }

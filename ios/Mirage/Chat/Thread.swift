@@ -43,7 +43,7 @@ struct ChatActivity: Sendable {
     var compactLabel: String {
         switch kind {
         case .photoSent, .videoSent: opened ?? "Sent"
-        case .messageSent: stage == .read ? "Read" : stage == .delivered ? "Delivered" : "Sent"
+        case .messageSent: stage == .read ? "Opened" : stage == .delivered ? "Delivered" : "Sent"
         case .messageReceived, .photoReceived, .videoReceived: "Received"
         default: label
         }
@@ -126,6 +126,16 @@ extension ChatItem {
         guard group != nil else { return status == .sent ? "Opened" : nil }
         guard let progress, openedCount <= progress.sent else { return nil }
         return "Opened by \(openedCount) of \(progress.recipients.count)"
+    }
+
+    /// In its row, where the count stands beside the time and the names are in the details.
+    var openedTitle: String? { openedLabel == nil ? nil : "Opened" }
+
+    /// How many people in a group have opened it, until all have. Only beside "Opened": the longer title
+    /// of one that didn't get to everybody has the count already.
+    var openedTally: String? {
+        guard status == .sent, openedLabel != nil, group != nil, let progress, openedCount < progress.recipients.count else { return nil }
+        return "\(openedCount)/\(progress.recipients.count)"
     }
 
     fileprivate static func earlier(_ left: ChatItem, _ right: ChatItem) -> Bool {

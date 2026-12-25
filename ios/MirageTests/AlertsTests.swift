@@ -1,3 +1,4 @@
+import SignalKit
 import Synchronization
 import UserNotifications
 import XCTest
@@ -143,6 +144,300 @@ final class AlertsTests: XCTestCase {
         session.active = false
         session.open(direct)
         XCTAssertEqual(session.path, [])
+    }
+
+    // MARK: What arrived
+
+    /// Holds back what the relay answers to one route, until the test lets it go.
+    private final class Gate: Sendable {
+        private struct State {
+            var held: Set<String> = []
+            var waiting: [(String, CheckedContinuation<Void, Never>)] = []
+            var failing: Set<String> = []
+        }
+        private let state = Mutex(State())
+        func hold(_ route: String) { state.withLock { _ = $0.held.insert(route) } }
+        func fail(_ route: String) { state.withLock { _ = $0.failing.insert(route) } }
+        func waits(at route: String) -> Bool { state.withLock { $0.waiting.contains { $0.0 == route } } }
+
+        /// The next request goes on, or every one from now on.
+        func release(_ route: String, all: Bool = true) {
+            let ready = state.withLock { state in
+                if all { state.held.remove(route) }
+                let ready = state.waiting.filter { $0.0 == route }
+                state.waiting.removeAll { $0.0 == route }
+                return ready
+            }
+            for (_, next) in ready { next.resume() }
+        }
+
+        func pass(_ request: URLRequest) async throws {
+            guard let route = request.url?.lastPathComponent else { return }
+            await withCheckedContinuation { next in
+                let held = state.withLock { state in
+                    guard state.held.contains(route) else { return false }
+                    state.waiting.append((route, next))
+                    return true
+                }
+                if !held { next.resume() }
+            }
+            if state.withLock({ $0.failing.contains(route) }) { throw URLError(.notConnectedToInternet) }
+        }
+    }
+
+    private func wait(_ what: String, until condition: () async throws -> Bool) async throws {
+        for _ in 0..<300 {
+            if try await condition() { return }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTFail("Never \(what)")
+    }
+
+    private func connected(_ phone: GroupPhone, to mail: VideoMailbox, through gate: Gate? = nil) throws -> GroupPhone {
+        let relay = try Relay(base: phone.relay.base) { request in
+            try await gate?.pass(request)
+            return try await mail.respond(request)
+        }
+        return GroupPhone(namespace: phone.namespace, card: phone.card, vault: phone.vault, relay: relay)
+    }
+
+    /// Two friends who have a chat, and the second one's app.
+    private func friends(_ mail: VideoMailbox, _ gate: Gate) async throws -> (GroupPhone, GroupPhone, Session) {
+        let phones = try await mail.groups.phones(namespaces)
+        let (a, b) = try (connected(phones.0, to: mail), connected(phones.1, to: mail, through: gate))
+        _ = try await a.exchange.sendText("Hi", to: b.id, expectedPolicy: .initial)
+        try await a.sync()
+        try await b.sync()
+        let session = Session(vault: b.vault, relay: b.relay, camera: Camera())
+        session.active = true
+        session.page = .chats
+        await session.refresh()
+        return (a, b, session)
+    }
+
+    private func texts(_ session: Session, from peer: UUID) -> [ChatItem.Content] {
+        session.thread(for: peer).map(\.content)
+    }
+
+    func testATextShowsWhileTheRestOfItsSyncGoesOn() async throws {
+        let mail = VideoMailbox(), gate = Gate()
+        let (a, b, session) = try await friends(mail, gate)
+        session.path = [.conversation(a.id)]
+        try await wait("opened the chat") { session.isViewing(a.id) }
+        XCTAssertEqual(texts(session, from: a.id), [.text("Hi")])
+
+        // A story's photo loads by itself, long after the text was stored.
+        _ = try await a.exchange.sendText("Look at this", to: b.id, expectedPolicy: .initial)
+        let photo = try VideoParts.seal(Data(repeating: 7, count: 5_000), in: a.vault.videoFiles.staging, id: UUID())
+        _ = try await a.exchange.postStory(photo, content: StoryContent(media: .photo, preview: Data([1, 2, 3])))
+        for _ in 0..<4 { _ = try await a.exchange.sync(now: Date()) }
+        for route in ["count", "video-read"] { gate.hold(route) }
+        session.sync()
+        try await wait("showed the text") { texts(session, from: a.id).last == .text("Look at this") }
+        // Not even for whether new keys are needed.
+        try await wait("asked for the keys") { gate.waits(at: "count") }
+        gate.release("count")
+        try await wait("asked for the photo") { gate.waits(at: "video-read") }
+        XCTAssertNotNil(session.syncing)
+        XCTAssertTrue(gate.waits(at: "video-read"))
+        XCTAssertEqual(session.inbox.activity[a.id]?.unread, 2)
+        XCTAssertEqual(session.shelf.friends.count, 1, "The ring is there too")
+        gate.release("video-read")
+        await session.syncing?.value
+        XCTAssertFalse(session.offline)
+    }
+
+    /// A sync can move videos and stories for a while. That holds up neither them nor anything new.
+    func testNewsAndFinishedVideosShowWhileOthersLoad() async throws {
+        let mail = VideoMailbox(), gate = Gate()
+        let (a, b, session) = try await friends(mail, gate)
+        session.path = [.conversation(a.id)]
+        try await wait("opened the chat") { session.isViewing(a.id) }
+        for _ in 0..<4 {
+            let clip = try VideoParts.seal(Data(repeating: 7, count: 5_000), in: a.vault.videoFiles.staging, id: UUID())
+            _ = try await a.exchange.sendVideo(clip, draft: VideoMetadata(quality: .hd60, durationMS: 2_345, hasAudio: true),
+                                               to: .direct(b.id), playback: .loop, retention: .saved,
+                                               expectedPolicy: .initial, audience: nil)
+        }
+        for _ in 0..<8 { _ = try await a.exchange.sync(now: Date()) }
+        let before = await mail.count("list")
+        session.offline = true
+        gate.hold("video-read")
+        session.sync()
+        try await wait("asked for a video") { gate.waits(at: "video-read") }
+        gate.release("video-read", all: false)
+        try await wait("asked for the next one") { gate.waits(at: "video-read") }
+        try await wait("showed the first one") { texts(session, from: a.id).count == 2 }
+        XCTAssertFalse(session.offline)
+        var lists = await mail.count("list")
+        XCTAssertEqual(lists, before + 1)
+
+        // The relay says that something is here.
+        _ = try await a.exchange.sendText("Look at this", to: b.id, expectedPolicy: .initial)
+        try await a.sync()
+        let told = await mail.count("list")
+        session.sync()
+        gate.release("video-read", all: false)
+        try await wait("showed the text") { texts(session, from: a.id).contains(.text("Look at this")) }
+        lists = await mail.count("list")
+        XCTAssertEqual(lists, told + 1)
+        let reads = await mail.reads
+        XCTAssertLessThan(reads.count, 4, "It didn't wait for the other videos")
+        gate.release("video-read")
+        await session.syncing?.value
+        XCTAssertEqual(texts(session, from: a.id).count, 6)
+    }
+
+    /// A sync that moves videos can go on long after something else in it has failed.
+    func testAFailureShowsWhileTheVideosOfItsSyncLoad() async throws {
+        let mail = VideoMailbox(), gate = Gate()
+        let (a, b, session) = try await friends(mail, gate)
+        for _ in 0..<2 {
+            let clip = try VideoParts.seal(Data(repeating: 7, count: 5_000), in: a.vault.videoFiles.staging, id: UUID())
+            _ = try await a.exchange.sendVideo(clip, draft: VideoMetadata(quality: .hd60, durationMS: 2_345, hasAudio: true),
+                                               to: .direct(b.id), playback: .loop, retention: .saved,
+                                               expectedPolicy: .initial, audience: nil)
+        }
+        for _ in 0..<4 { _ = try await a.exchange.sync(now: Date()) }
+        XCTAssertFalse(session.offline)
+        gate.fail("count")
+        gate.hold("video-read")
+        session.sync()
+        try await wait("asked for a video") { gate.waits(at: "video-read") }
+        XCTAssertFalse(session.offline)
+        gate.release("video-read", all: false)
+        try await wait("showed that something failed") { session.offline }
+        try await wait("asked for the next video") { gate.waits(at: "video-read") }
+        XCTAssertNotNil(session.syncing)
+        gate.release("video-read")
+        await session.syncing?.value
+        XCTAssertTrue(session.offline)
+    }
+
+    /// The refresh that opens a chat may end while a newer one is under way, which knows about a new message.
+    func testOpeningAChatKeepsNewerNews() async throws {
+        let (a, b, session) = try await friends(VideoMailbox(), Gate())
+        let vault = b.vault, peer = a.id
+        let holding = DispatchSemaphore(value: 0), (entered, enters) = AsyncStream<Void>.makeStream()
+        // The vault is busy, so everything below waits for it in this order.
+        let busy = Task.detached {
+            try await vault.transaction { _ in
+                enters.yield()
+                _ = holding.wait(timeout: .now() + 5)
+            }
+        }
+        for await _ in entered { break }
+        session.path = [.conversation(peer)]
+        let storing = Task {
+            try await vault.transaction { state in
+                state.record(.text("News"), id: UUID(), peer: peer, issuedAt: Int64(Date().timeIntervalSince1970 * 1000),
+                             outgoing: false, policy: .initial)
+            }
+        }
+        let newer = Task { await session.refresh() }
+        for _ in 0..<20 { await Task.yield() }
+        holding.signal()
+        try await busy.value
+        try await storing.value
+        await newer.value
+        XCTAssertEqual(texts(session, from: peer).last, .text("News"))
+    }
+
+    func testAChatOpenedByANotificationLoadsUntilTheInboxIsTaken() async throws {
+        let mail = VideoMailbox(), gate = Gate()
+        let (a, b, session) = try await friends(mail, gate)
+        let thread = ConversationID.direct(a.id), note = PushNames.Note(sender: a.id, media: false)
+        // Opened from Chats.
+        session.path = [.conversation(thread)]
+        XCTAssertFalse(session.isLoading(thread))
+        session.path = []
+
+        // This sync asked before the tap, so what the notification was about may have come since.
+        gate.hold("list")
+        session.sync()
+        try await wait("asked for the inbox") { gate.waits(at: "list") }
+        session.open(note)
+        XCTAssertEqual(session.path, [.conversation(thread)])
+        XCTAssertTrue(session.isLoading(thread))
+        gate.release("list", all: false)
+        try await wait("asked again") { gate.waits(at: "list") }
+        XCTAssertTrue(session.isLoading(thread))
+        _ = try await a.exchange.sendText("Look at this", to: b.id, expectedPolicy: .initial)
+        _ = try await a.sync()
+        // It ends with the message on the screen, not before.
+        gate.hold("send")
+        gate.release("list")
+        try await wait("ended") { !session.isLoading(thread) }
+        XCTAssertEqual(texts(session, from: a.id).last, .text("Look at this"))
+        XCTAssertNotNil(session.syncing)
+        gate.release("send")
+        await session.syncing?.value
+
+        // The chat was still open. Nothing is new this time.
+        session.open(note)
+        XCTAssertTrue(session.isLoading(thread))
+        await session.syncing?.value
+        XCTAssertFalse(session.isLoading(thread))
+
+        // The chat is left.
+        gate.hold("list")
+        session.open(note)
+        session.path = []
+        XCTAssertFalse(session.isLoading(thread))
+        session.path = [.conversation(thread)]
+        XCTAssertFalse(session.isLoading(thread))
+        gate.release("list")
+        await session.syncing?.value
+
+        // Control Center covers it. The sync after that finds the message.
+        gate.hold("list")
+        session.open(note)
+        session.setActive(false)
+        gate.release("list")
+        XCTAssertTrue(session.isLoading(thread))
+        session.active = true
+        session.sync()
+        await session.syncing?.value
+        XCTAssertFalse(session.isLoading(thread))
+
+        // The relay can't be reached.
+        gate.fail("list")
+        session.open(note)
+        XCTAssertTrue(session.isLoading(thread))
+        await session.syncing?.value
+        XCTAssertTrue(session.offline)
+        XCTAssertFalse(session.isLoading(thread))
+        session.setActive(false)
+    }
+
+    func testASyncTellsOnceAboutTheInboxAndOnceAboutStrangers() async throws {
+        let mail = VideoMailbox(), phones = try await mail.groups.phones(namespaces)
+        let (a, b, c) = try (connected(phones.0, to: mail), connected(phones.1, to: mail), connected(phones.2, to: mail))
+        func told() async throws -> [Bool] {
+            let heard = Mutex<[Bool]>([])
+            _ = try await Exchange.$taken.withValue({ stored, _ in heard.withLock { $0.append(stored) } }) {
+                try await b.exchange.syncAll(now: Date())
+            }
+            return heard.withLock { $0 }
+        }
+        var heard = try await told()
+        XCTAssertEqual(heard, [false])
+        for text in ["One", "Two", "Three"] { _ = try await a.exchange.sendText(text, to: b.id, expectedPolicy: .initial) }
+        try await a.sync()
+        heard = try await told()
+        XCTAssertEqual(heard, [true])
+
+        // Someone who has a link of theirs. What strangers send is looked at last.
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        for phone in [b, c] { try await phone.vault.transaction { try $0.setUsername("Sam", now: now) } }
+        let link = try await Pairing(vault: b.vault, relay: b.relay).issueLink(now: now)
+        let asking = Pairing(vault: c.vault, relay: c.relay)
+        try await asking.request(asking.previewLink(link, now: now))
+        try await c.sync()
+        heard = try await told()
+        XCTAssertEqual(heard, [false, true])
+        let asked = try await b.state().pendingFriendRequests?.count
+        XCTAssertEqual(asked, 1)
     }
 
     func testAnOpenAppSyncsWhenTheRelaySaysSoAndReconnects() async throws {

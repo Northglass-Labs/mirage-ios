@@ -41,6 +41,8 @@ struct StoryPicture: View {
                 if let picture { Image(decorative: picture, scale: 1).resizable().scaledToFill() }
             }
             .clipped()
+            // What is clipped isn't drawn, but it would still take the taps of whatever it hangs over.
+            .contentShape(Rectangle())
             .onAppear { load() }
             .onChange(of: item.id) { load() }
     }
@@ -131,6 +133,9 @@ struct StoryCounts: View {
             Image(systemName: icon).foregroundStyle(tint)
             Text("\(number)")
         }
+        // Two numbers of the same length share the room equally, and the eye is wider than the heart.
+        // Without this the views lose part of their last digit.
+        .fixedSize()
     }
 }
 

@@ -38,38 +38,54 @@ final class FriendLinkRoutingTests: XCTestCase {
         return (session, try FriendLink(issuer: issuer, now: session.friendTime).url(origin: origin))
     }
 
-    func testTheButtonsAboveChatsOpenTheirPages() async throws {
-        let (session, _) = try await fixture(try Vault(namespace: namespace), path: [])
-        session.page = .chats
+    /// The buttons in the bar of a page, from left to right. The window has to stay for them to work.
+    private func buttons(above page: HomePage, _ session: Session) async throws -> (window: UIWindow, buttons: [UIBarButtonItem]) {
+        session.page = page
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let window = UIWindow(windowScene: scene)
         // In a stack, as in the app. Without it, iOS 18 keeps the buttons in another property.
         let home = NavigationStack { HomeView().toolbar(.hidden, for: .navigationBar) }
         window.rootViewController = UIHostingController(rootView: home.environment(session))
         window.isHidden = false
-        defer { window.isHidden = true }
         func bars(in view: UIView) -> [UINavigationBar] {
             view.subviews.flatMap { ($0 as? UINavigationBar).map { [$0] } ?? bars(in: $0) }
         }
-        var chats: UINavigationItem?
-        for _ in 0..<200 where chats == nil {
+        var item: UINavigationItem?
+        for _ in 0..<200 where item == nil {
             try await Task.sleep(for: .milliseconds(10))
-            chats = bars(in: window).compactMap(\.topItem).first { $0.title == "Chats" }
+            item = bars(in: window).compactMap(\.topItem).first { $0.title == page.rawValue }
         }
-        let item = try XCTUnwrap(chats)
-        let buttons = (item.leftBarButtonItems ?? []) + (item.rightBarButtonItems ?? [])
-        XCTAssertEqual(buttons.map(\.accessibilityLabel), ["Settings", "Add"])
-        let menu = try XCTUnwrap(buttons.last?.menu).children.compactMap { $0 as? UIAction }
-        XCTAssertEqual(menu.map(\.title), ["Add Friend", "New Group"])
-        XCTAssertNil(buttons.last?.primaryAction, "A tap has to open the menu")
-        let actions = [try XCTUnwrap(buttons.first?.primaryAction)] + menu
-        XCTAssertEqual(actions.count, 3)
-        for (action, screen) in zip(actions, [Screen.settings, .add, .newGroup]) {
+        let found = try XCTUnwrap(item)
+        return (window, (found.leftBarButtonItems ?? []) + (found.rightBarButtonItems ?? []))
+    }
+
+    private func check(_ actions: [UIAction], open screens: [Screen], in session: Session) {
+        XCTAssertEqual(actions.count, screens.count)
+        for (action, screen) in zip(actions, screens) {
             session.path = []
             action.performWithSender(nil, target: nil)
             action.performWithSender(nil, target: nil)
             XCTAssertEqual(session.path, [screen], "A fast second tap must not open it twice")
         }
+    }
+
+    func testTheButtonsAboveChatsOpenTheirPages() async throws {
+        let (session, _) = try await fixture(try Vault(namespace: namespace), path: [])
+        let (window, buttons) = try await buttons(above: .chats, session)
+        defer { window.isHidden = true }
+        XCTAssertEqual(buttons.map(\.accessibilityLabel), ["Settings", "Add"])
+        let menu = try XCTUnwrap(buttons.last?.menu).children.compactMap { $0 as? UIAction }
+        XCTAssertEqual(menu.map(\.title), ["Add Friend", "New Group"])
+        XCTAssertNil(buttons.last?.primaryAction, "A tap has to open the menu")
+        check([try XCTUnwrap(buttons.first?.primaryAction)] + menu, open: [.settings, .add, .newGroup], in: session)
+    }
+
+    func testTheButtonAboveStoriesOpensTheSameSettings() async throws {
+        let (session, _) = try await fixture(try Vault(namespace: namespace), path: [])
+        let (window, buttons) = try await buttons(above: .stories, session)
+        defer { window.isHidden = true }
+        XCTAssertEqual(buttons.map(\.accessibilityLabel), ["Settings"])
+        check(try buttons.map { try XCTUnwrap($0.primaryAction) }, open: [.settings], in: session)
     }
 
     func testDirectSendMustRestoreTheDraftBeforeReviewCanNavigate() async throws {
@@ -178,10 +194,9 @@ final class FriendLinkRoutingTests: XCTestCase {
 
     func testUnlockRetriesFirstVaultRefreshAndClearsOnlyTheStartupAlert() async throws {
         let locked = Mutex(false)
-        let vault = try Vault(namespace: namespace, writeFile: { data, url, options in
-            if locked.withLock({ $0 }) { throw CocoaError(.fileWriteNoPermission) }
-            try data.write(to: url, options: options)
-        })
+        let vault = try Vault(namespace: namespace, deviceKey: DeviceKey(account: namespace.uuidString, copy: { query, item in
+            locked.withLock { $0 } ? errSecInteractionNotAllowed : SecItemCopyMatching(query, item)
+        }))
         let (session, link) = try await fixture(vault, path: [])
         session.loaded = false
         let launch = AppLaunch { session }

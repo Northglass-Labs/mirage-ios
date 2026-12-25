@@ -39,6 +39,8 @@ final class AutomaticRecorder {
     // Twice per second of video.
     private static let checkInterval = VideoQuality.hd30.fps / 2
     private var nextCheck = checkInterval
+    // A quarter of a second.
+    private static let allowedLag = VideoQuality.hd30.fps / 4
     private var sizes: [(frames: Int, bytes: Int)] = []
     private var secondsRemaining: Int?
     // Asking for free space can take a while, so it happens away from the
@@ -180,13 +182,26 @@ final class AutomaticRecorder {
 
     private func best() async throws -> VideoDraft {
         defer { cancel() } // Removes the file that was not kept.
+        // An encoder that fell behind can leave the 4K file without the end of the clip. 1080p has it then.
+        let behind = ultra.map { hd.frames - $0.frames > Self.allowedLag } == true
+        if !behind, let draft = try await finish4K() { return draft }
+        do { return try await hd.finish() } catch {
+            // A clip without its end is better than none.
+            try Task.checkCancellation()
+            guard behind, let draft = try await finish4K() else { throw error }
+            return draft
+        }
+    }
+
+    /// Returns nil if 4K failed or is too big.
+    private func finish4K() async throws -> VideoDraft? {
         if let ultra {
             do {
                 let draft = try await ultra.finish()
                 if ultra.bytes <= limits.ultraBytes { return draft }
-            } catch { try Task.checkCancellation() }
+            } catch {}
         }
         try Task.checkCancellation()
-        return try await hd.finish()
+        return nil
     }
 }

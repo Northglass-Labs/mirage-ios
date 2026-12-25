@@ -109,7 +109,9 @@ private struct ChatRow: View {
         case .group(let group):
             guard group.active else { return ("Archived group", "archivebox") }
             if let pending = group.pending { return (pending.label, "clock") }
-            if !group.missingChecks.isEmpty { return ("Safety number changed", "exclamationmark.shield") }
+            if let problem = group.keyProblem {
+                return (problem == .different ? "Different key for a member" : "Safety number changed", "exclamationmark.shield")
+            }
             return ("\(group.memberCount) members", "person.2")
         }
     }
@@ -166,7 +168,7 @@ private struct ChatRow: View {
                 .foregroundStyle(.primary)
                 .lineLimit(typeSize.isAccessibilitySize ? nil : 2)
             if case .group(let group) = chat, activity != nil,
-               !group.active || group.pending != nil || !group.missingChecks.isEmpty {
+               !group.active || group.pending != nil || group.keyProblem != nil {
                 Image(systemName: state.icon).font(.footnote).foregroundStyle(Color.muted)
             }
             if unread > 0 {

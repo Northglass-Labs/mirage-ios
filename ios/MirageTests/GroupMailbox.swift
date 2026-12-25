@@ -16,6 +16,20 @@ struct GroupPhone: Sendable {
     func state() async throws -> LocalState { try await vault.inspect { state, _ in state } }
     func sync(now: Date = Date()) async throws { try await exchange.sync(now: now) }
 
+    /// One sync that has time for a single part, commit or cancellation. Returns whether more could go on.
+    @discardableResult
+    func syncPart(now: Date = Date()) async throws -> Bool {
+        try await Exchange(vault: vault, relay: relay, videoTime: .zero).sync(now: now)
+    }
+
+    /// Fails if this looks like a lost connection. Returns the seconds until the next wait ends, to the nearest one.
+    /// A sync counts in whole milliseconds, so a wait can end just before its last second is full.
+    func resend(now: Date) async throws -> Int? {
+        let result = try await exchange.syncAll(now: now)
+        XCTAssertNil(result.failure)
+        return result.resend.map { Int($0.timeIntervalSince(now).rounded()) }
+    }
+
     func verify(_ peer: Self, in group: UUID) async throws {
         let pairing = Pairing(vault: vault, relay: relay)
         let number = try await pairing.fingerprint(for: peer.card).number
@@ -23,12 +37,29 @@ struct GroupPhone: Sendable {
     }
 }
 
+extension Packet {
+    /// The first message from a phone that has the sender's ID, but not the key this phone knows for them.
+    static func underAnotherKey(from sender: UUID, to recipient: PublicBundle) throws -> Packet {
+        let peer = try XCTUnwrap(UUID(uuidString: recipient.owner))
+        let engine = SignalEngine(id: sender, records: .init(), pins: [peer: recipient.identityKey])
+        _ = try engine.bootstrap()
+        try engine.establish(recipient)
+        return try engine.seal(Data([1]), to: peer)
+    }
+}
+
+/// A busy Mac takes a while for a sync, and a wait begins when the relay refuses.
+func assertClose(_ seconds: Int?, _ expected: Int?, _ message: String = "", file: StaticString = #filePath, line: UInt = #line) {
+    guard let seconds, let expected else { return XCTAssertEqual(seconds, expected, message, file: file, line: line) }
+    XCTAssertTrue((expected...expected + 5).contains(seconds), "\(seconds), not \(expected). \(message)", file: file, line: line)
+}
+
 // Local transport only. Each vault has its own identity, prekeys and Signal sessions.
 // Only the creator (first phone) starts with friends.
 actor GroupMailbox {
     typealias Object = [String: Any]
 
-    private var keys: [String: [PublicBundle]] = [:]
+    private(set) var bundles = RelayBundles()
     private var snapshots: [String: Object] = [:]
     private var staleRead: Object?
     private var changes: [String: Data] = [:]
@@ -37,6 +68,11 @@ actor GroupMailbox {
     private var winners: [UUID: PolicyStamp] = [:]
     private(set) var admissions: [GroupBatch] = []
     private(set) var uploads: [GroupUpload] = []
+    private(set) var fetched: [String] = []
+    private(set) var acknowledged: [String] = []
+    private(set) var muted: [String] = []
+    /// An older relay leaves this out of the list.
+    private var listsAttachments = false
     private var deliveries: [String: Object] = [:]
     private(set) var requests: [Data] = []
     private var faults: Set<String> = []
@@ -46,8 +82,15 @@ actor GroupMailbox {
     func limitInbox(of peer: UUID) { singleSlot = peer.relayID }
 
     func fail(_ fault: String) { faults.insert(fault) }
+    func listAttachments() { listsAttachments = true }
     func evictChangeReceipts() { changes.removeAll() }
     func limit(_ maximum: Int) { capacity = maximum }
+    func replaceKeys(of peer: UUID, with bundles: [PublicBundle]) { self.bundles.stock(bundles, for: peer.relayID) }
+    func useUpKeys(of peer: UUID) { bundles.empty(peer) }
+    func setOlder(_ value: Bool) { bundles.isOlder = value }
+    func answerLastResort(with status: Int?) { bundles.lastResortAnswer = status }
+    /// How many deliveries wait for them.
+    func waiting(for peer: UUID) -> Int { deliveries.values.count { $0["recipient"] as? String == peer.relayID } }
 
     func phones(_ namespaces: [UUID]) async throws -> (GroupPhone, GroupPhone, GroupPhone, GroupPhone) {
         let relay = try Relay(base: URL(string: "https://fixture.invalid")!) { try await self.respond($0) }
@@ -62,7 +105,7 @@ actor GroupMailbox {
         for index in namespaces.indices {
             let engine = index == 0 ? owner : engines[index]
             // Each one-time key opens one session, as with a real relay.
-            keys[ids[index].relayID] = try (0..<6).map { _ in try engine.bootstrap() }
+            self.bundles.stock(try (0..<6).map { _ in try engine.bootstrap() }, for: ids[index].relayID)
             let records = try engine.records()
             let vault = try Vault(namespace: namespaces[index])
             try await vault.transaction { state in
@@ -113,8 +156,12 @@ actor GroupMailbox {
         switch path {
         case "/v1/count": return try json(["count": 16])
         case "/v1/claim":
-            if faults.remove("noKeys") != nil { return (409, Data()) }
-            return (200, try JSONEncoder().encode(keys[body["id"] as! String]!.removeFirst()))
+            // Neither an ordinary bundle nor, when asked for it next, a last-resort one.
+            if faults.contains("noKeys") {
+                if body["lastResort"] != nil { faults.remove("noKeys") }
+                return (409, Data())
+            }
+            return try bundles.claim(bytes)
         case "/v1/group-list":
             if faults.remove("list") != nil { throw URLError(.timedOut) }
             if faults.remove("omit") != nil { return try json(["capacity": capacity, "entries": []]) }
@@ -244,10 +291,13 @@ actor GroupMailbox {
                 rows.sort { ($0["group"] as? Object)?["verificationPeer"] == nil &&
                     ($1["group"] as? Object)?["verificationPeer"] != nil }
             }
-            return try json(["entries": rows.map {
-                $0.filter { ["sender", "deliveryID", "expiresAt"].contains($0.key) }
+            return try json(["entries": rows.map { row in
+                var entry = row.filter { ["sender", "deliveryID", "expiresAt"].contains($0.key) }
+                if listsAttachments { entry["hasAttachment"] = row["attachmentID"] is String }
+                return entry
             }])
         case "/v1/fetch":
+            fetched.append(try XCTUnwrap(deliveryID))
             var message = try XCTUnwrap(deliveries[try XCTUnwrap(deliveryID)])
             if faults.remove("stripReceipt") != nil { message["group"] = nil }
             if faults.remove("logical") != nil {
@@ -263,7 +313,10 @@ actor GroupMailbox {
             return try json(message)
         case "/v1/ack":
             if faults.remove("ack") != nil { throw URLError(.timedOut) }
+            acknowledged.append(try XCTUnwrap(deliveryID))
             deliveries[try XCTUnwrap(deliveryID)] = nil
+        case "/v1/publish": return (try bundles.publish(bytes, by: actor), Data())
+        case "/v1/mute": muted.append(try XCTUnwrap(body["id"] as? String))
         default: throw URLError(.badURL)
         }
         return (204, Data())

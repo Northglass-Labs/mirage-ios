@@ -3,7 +3,7 @@ import SignalKit
 
 // The relay carries a normal attachment-free delivery. Only the two endpoints
 // see what happened, the item it happened to and the optional group scope.
-struct ChatEvent: Codable, Sendable {
+struct ChatEvent: Codable, Equatable, Sendable {
     enum Kind: Codable, Equatable, Sendable {
         case reaction(ItemReference, Reaction)
         case saved(notice: UUID, ItemReference, SavedKind)
@@ -48,7 +48,7 @@ enum SavedKind: String, Codable, Sendable {
     func notice(from name: String) -> String { "\(name) saved your \(rawValue)" }
 }
 
-struct PendingEvent: Codable, Sendable {
+struct PendingEvent: Codable, Equatable, Sendable {
     let peer: UUID
     // A packet sealed before a suspension belongs to a discarded session.
     let generation: UUID
@@ -84,6 +84,15 @@ struct PendingEvent: Codable, Sendable {
         delivered = nil
     }
 
+    /// This phone's clock was ahead, so the event would end more than a day from now. The relay refuses that
+    /// for good. A packet that may have been sent stays as it is, unless the relay can't have taken it.
+    mutating func correctExpiry(now: Int64) {
+        // An offer says itself when it was made, and the other phone ignores one from the future without a
+        // word. If the relay refuses it, it can be made again.
+        if case .friendOffer = kind { return }
+        if expiresAt > (packet == nil ? now + Snap.lifetimeMilliseconds : ChatPacket.latestExpiry(now: now)) { renew(now: now) }
+    }
+
     // One entry for each person and item, so a newer choice replaces an older one.
     static func reactionKey(_ reference: ItemReference, in thread: ConversationID, for peer: UUID) -> String {
         let scope = switch thread {
@@ -96,7 +105,7 @@ struct PendingEvent: Codable, Sendable {
 
 /// An authentic event that can't be applied yet. Signal keeps the keys for an unread
 /// packet through only a few replies, so it is opened once and waits here instead.
-struct HeldEvent: Codable, Sendable {
+struct HeldEvent: Codable, Equatable, Sendable {
     // The relay keeps at most this many deliveries waiting for one person.
     static let limit = 100
 
@@ -140,7 +149,7 @@ extension LocalState {
 
     /// Nothing else holds this event back. Its turn may still depend on the relay or the group.
     private func isDue(_ pending: PendingEvent, now: Int64) -> Bool {
-        guard pending.retry.map({ $0.after <= now }) != false else { return false }
+        guard pending.retry?.isOver(at: now) != false else { return false }
         switch pending.kind {
         case .reaction:
             return target(of: pending, now: now).map { delivery(of: $0, to: pending.peer) == .sent } == true
@@ -190,7 +199,7 @@ extension LocalState {
 
     mutating func prepareEvent(_ key: String, account: Account, ready: Set<UUID>, now: Int64) throws -> Envelope? {
         guard isCurrentAccount(account), var pending = pendingEvents?[key], isDue(pending, now: now),
-              let contact = contacts[pending.peer], reaches(pending.peer) else { return nil }
+              let contact = contacts[pending.peer], reaches(pending.peer, now: now) else { return nil }
         var groupID: UUID?
         if case .group(let group) = pending.thread {
             groupID = group
@@ -200,6 +209,7 @@ extension LocalState {
             }) == false else { return nil }
         }
         let peer = contact.card.id
+        pending.correctExpiry(now: now)
         let packet: ControlPacket
         if let frozen = pending.packet {
             packet = frozen
@@ -216,7 +226,7 @@ extension LocalState {
                                   expiresAt: pending.expiresAt, sender: account.card.id, recipient: peer,
                                   groupID: groupID, kind: pending.kind)
             let engine = SignalEngine(id: account.card.id, records: records, pins: [peer: contact.card.identityKey])
-            packet = try ControlPacket(engine.seal(event.encode(), to: peer))
+            packet = try ControlPacket(engine.seal(event.encode(), to: peer, now: now))
             records = try engine.records()
             pending.packet = packet
             pendingEvents?[key] = pending
@@ -373,7 +383,7 @@ extension Exchange {
                         guard state.isCurrentAccount(account) else { return }
                         state.pendingEvents?[key]?.backOff(now: clock.milliseconds)
                     }
-                    throw Relay.Failure.status(429)
+                    continue // A full inbox says nothing about the connection.
                 }
                 try await vault.transaction { [rejected] state in
                     // A newer choice may have taken this place during the request.

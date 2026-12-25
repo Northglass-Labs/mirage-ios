@@ -307,7 +307,7 @@ extension VideoPartsTests {
                 return ((), wrong)
             }
             XCTFail("A failed tag check advanced local state")
-        } catch CryptoKitError.authenticationFailure {}
+        } catch VideoParts.Failure.invalidPart {}
         let previous = try await recovered.inspect { state, _ in state }
         XCTAssertEqual(previous.videoDownloads, [id: manifest])
         XCTAssertTrue(previous.videoAssets.isEmpty)

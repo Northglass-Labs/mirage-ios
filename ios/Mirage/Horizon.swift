@@ -63,7 +63,12 @@ extension View {
     func systemButtons() -> some View { tint(.blue) }
 
     /// For a list or form.
-    func listPage() -> some View { scrollContentBackground(.hidden).background(Color.paper.ignoresSafeArea()) }
+    func listPage() -> some View {
+        scrollContentBackground(.hidden).background(Color.paper.ignoresSafeArea())
+            // At half height, iOS 26 makes a sheet of glass and tints the rows with what is behind them.
+            // Pulled up, they would turn gray.
+            .presentationBackground(Color.paper)
+    }
 }
 
 /// The one main action of a page: the system's prominent button, as wide as the page.

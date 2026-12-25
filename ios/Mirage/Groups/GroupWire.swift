@@ -45,6 +45,10 @@ struct PolicyStamp: Codable, Comparable, Sendable {
     static func < (lhs: Self, rhs: Self) -> Bool {
         (lhs.revision, lhs.author ?? "") < (rhs.revision, rhs.author ?? "")
     }
+
+    func canFollow(_ known: Self) -> Bool {
+        self >= known && revision - known.revision <= ChatPolicy.furthestStep
+    }
 }
 
 struct GroupParticipant: Codable, Hashable, Sendable {
@@ -81,7 +85,7 @@ struct ControlPacket: Codable, Equatable, Sendable {
     }
 }
 
-struct GroupChange: Codable, Sendable {
+struct GroupChange: Codable, Equatable, Sendable {
     enum Operation: String, Codable, Sendable { case create, replace, remove, leave, close }
 
     @RelayID var groupID: UUID

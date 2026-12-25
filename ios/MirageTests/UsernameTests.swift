@@ -152,7 +152,7 @@ final class UsernameTests: XCTestCase {
         // One of the two had none.
         XCTAssertThrowsError(try state.audience(for: group))
         XCTAssertEqual(Inbox(state).groups.first?.canSend, false)
-        XCTAssertEqual(Inbox(state).groups.first?.missingChecks, [], "There is nothing for anyone to do")
+        XCTAssertNil(try XCTUnwrap(Inbox(state).groups.first).keyProblem, "There is nothing for anyone to do")
         try await b.sync()
         state = try await b.state()
         XCTAssertNoThrow(try state.audience(for: group))
@@ -198,6 +198,6 @@ final class UsernameTests: XCTestCase {
         let changed = try await b.state()
         XCTAssertFalse(changed.compared(with: c.id))
         XCTAssertThrowsError(try changed.audience(for: first))
-        XCTAssertEqual(Inbox(changed).groups.first { $0.id == first }?.missingChecks, [c.id])
+        XCTAssertEqual(Inbox(changed).groups.first { $0.id == first }?.keyProblem, .changed)
     }
 }

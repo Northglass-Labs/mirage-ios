@@ -24,8 +24,8 @@ struct GroupProgress: Codable, Equatable, Sendable {
 
 // Persist the manifest before the first network request. Only ciphertext is
 // needed to retry. In particular, no temporary-photo descriptor lives here.
-struct GroupSend: Codable, Sendable {
-    enum Admission: Codable, Sendable {
+struct GroupSend: Codable, Equatable, Sendable {
+    enum Admission: Codable, Equatable, Sendable {
         case queued
         case uncertain
         case admitted(Int64)
@@ -105,13 +105,13 @@ extension LocalState {
                     finishGroupSend(message, peer: nil, status: .failed, review: true)
                     return nil
                 }
-                guard (try? timerAudience(for: id)) != nil else { return nil }
+                guard (try? timerAudience(for: id, now: now)) != nil else { return nil }
             } else {
                 if let base = batch.expectedPolicy, base != group.stamp {
                     finishGroupSend(message, peer: nil, status: .failed, review: true)
                     return nil
                 }
-                guard (try? audience(for: id)) != nil else { return nil }
+                guard (try? audience(for: id, now: now)) != nil else { return nil }
             }
         case .uncertain:
             // Retrying the original immutable POST is the only way to learn
@@ -119,7 +119,7 @@ extension LocalState {
             break
         case .setting, .admitted: return nil
         }
-        guard send.retryAt[owner.id, default: 0] <= now else { return nil }
+        guard VideoRetry.isOver(send.retryAt[owner.id, default: 0], at: now) else { return nil }
         groupOutbox[message]?.admission = .uncertain
         return send
     }
@@ -128,7 +128,8 @@ extension LocalState {
                               vault: isolated Vault) throws -> GroupUpload? {
         guard try enrolled().card == owner else { throw Pairing.Failure.identityChanged }
         guard let send = groupOutbox[message], let deadline = send.deadline, send.batch.sender.id == owner.id,
-              send.progress.recipients[peer] == .queued, send.retryAt[peer, default: 0] <= now,
+              send.progress.recipients[peer] == .queued,
+              VideoRetry.isOver(send.retryAt[peer, default: 0], at: now),
               let target = send.members.first(where: { $0.id == peer }),
               let entry = send.batch.entries.first(where: { $0.recipient == GroupParticipant(target) }),
               let packet = send.packets[peer.relayID] else { return nil }

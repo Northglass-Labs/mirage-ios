@@ -194,14 +194,15 @@ final class GroupServiceTests: XCTestCase {
     }
 
     private func installTimer(_ packet: Packet, in roster: GroupAudience, from author: GroupPhone,
-                              to recipient: GroupPhone) async throws -> PolicyStamp {
-        let stamp = PolicyStamp(ChatPolicy(duration: .never, revision: 1, author: author.id))
+                              to recipient: GroupPhone, revision: UInt64 = 1) async throws -> PolicyStamp {
+        let stamp = PolicyStamp(ChatPolicy(duration: .never, revision: revision, author: author.id))
+        let base = revision == 1 ? .initial : ChatPolicy(duration: .never, revision: revision - 1, author: author.id)
         let copy = ControlPacket(packet)
         let expiresAt = Int64(Date().timeIntervalSince1970 * 1000) + Snap.lifetimeMilliseconds
         let delivery = UUID()
         let receipt = try GroupReceipt(groupID: roster.id, revision: roster.revision,
                                        sender: GroupParticipant(XCTUnwrap(roster.member(author.id))),
-                                       messageID: UUID(), expiresAt: expiresAt, expectedPolicy: PolicyStamp(.initial),
+                                       messageID: UUID(), expiresAt: expiresAt, expectedPolicy: PolicyStamp(base),
                                        verificationPeer: nil, recipient: GroupParticipant(XCTUnwrap(roster.member(recipient.id))),
                                        deliveryID: delivery,
                                        digest: copy.delivery(to: recipient.id, id: delivery, expiresAt: expiresAt)
@@ -259,6 +260,33 @@ final class GroupServiceTests: XCTestCase {
         let recovered = try await a.state()
         XCTAssertEqual(try recovered.audience(for: id).policy, ChatPolicy(duration: .oneHour, revision: 2, author: a.id))
         XCTAssertEqual(recovered.history.values.map(\.content), [.setting])
+    }
+
+    /// The relay counts one up for each change, so only a relay that lies can name a revision like these.
+    func testAGroupTimerRevisionFarAheadIsIgnored() async throws {
+        let (a, b, c, _) = try await mail.phones(namespaces)
+        let id = try await a.service.create(title: "Circle", peers: [b.id, c.id])
+        let roster = try await a.state().roster(for: id)
+        let furthest: UInt64 = 1 << 32
+        for revision in [PolicyStamp.maximumRevision, furthest + 1] {
+            _ = try await installTimer(Packet(kind: 2, bytes: Data([1])), in: roster, from: c, to: a, revision: revision)
+            do {
+                try await a.service.refresh()
+                XCTFail("Took revision \(revision)")
+            } catch Relay.Failure.invalidResponse {}
+            let state = try await a.state()
+            XCTAssertEqual(state.groups[id]?.stamp, PolicyStamp(.initial))
+        }
+        let stamp = try await installTimer(Packet(kind: 2, bytes: Data([1])), in: roster, from: c, to: a, revision: furthest)
+        try await a.service.refresh()
+        let pending = try await a.state()
+        XCTAssertEqual(pending.groups[id]?.stamp, stamp)
+        try await a.service.remove(c.id, from: pending.roster(for: id))
+        let choice = try await a.state().timerAudience(for: id)
+        _ = try await a.exchange.sendGroup(.timer(.oneHour), expected: choice.audience)
+        try await a.sync()
+        let changed = try await a.state()
+        XCTAssertEqual(try changed.audience(for: id).policy, ChatPolicy(duration: .oneHour, revision: furthest + 1, author: a.id))
     }
 
     func testUnreadableTimerAfterSessionLossStillAllowsLeave() async throws {

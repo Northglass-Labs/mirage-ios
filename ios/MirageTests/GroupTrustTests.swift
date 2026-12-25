@@ -121,12 +121,13 @@ final class GroupTrustTests: XCTestCase {
         let details = try XCTUnwrap(GroupDetails(first, state: state))
         let summary = try XCTUnwrap(Inbox(state).groups.first { $0.id == first })
         XCTAssertEqual(details.notice, "\(details.name(b.card.id)) rejoined this group.")
-        XCTAssertEqual(summary.missingChecks, [])
+        XCTAssertNil(summary.keyProblem)
         XCTAssertTrue(summary.canSend)
         XCTAssertEqual(details.members.first { $0.id == b.card.id }?.compared, true, "Their key is the same")
         state.suspend(b.card.id)
         let blocked = try XCTUnwrap(Inbox(state).groups.first { $0.id == first })
-        XCTAssertEqual(blocked.missingChecks, [b.card.id])
+        XCTAssertEqual(blocked.keyProblem, .changed)
+        XCTAssertEqual(GroupDetails(first, state: state)?.members.filter { !$0.canSend }.map(\.id), [b.card.id])
         XCTAssertFalse(blocked.canSend)
     }
 
@@ -217,17 +218,13 @@ final class GroupTrustTests: XCTestCase {
         XCTAssertTrue(state.groups[first]?.pendingConfirmations.isEmpty == true)
     }
 
-    func testRestoringCardDuringGroupClaimCannotClearNewSuspension() async throws {
+    func testAGroupClaimCannotClearANewerSuspension() async throws {
         let (a, b, _) = try await phones()
         let peer = b.card.id
         try await a.vault.transaction { $0.suspend(peer) }
         let number = try await b.pairing.fingerprint(for: a.card).number
-        let replacement = try SignalEngine(id: peer, records: .init(), pins: [:]).bootstrap()
         let relay = try Relay(base: URL(string: "https://fixture.invalid")!) { _ in
-            try await a.vault.transaction { state in
-                state.observe(Card(id: peer, identityKey: replacement.identityKey))
-                state.observe(b.card)
-            }
+            try await a.vault.transaction { $0.suspend(peer) }
             let bundle = try await b.vault.transaction { state in
                 try SignalEngine(id: peer, records: state.records, pins: [:]).bootstrap()
             }
@@ -235,7 +232,7 @@ final class GroupTrustTests: XCTestCase {
         }
         do {
             try await Pairing(vault: a.vault, relay: relay).verify(b.card, proof: .number(number), in: first)
-            XCTFail("Restoring the original card allowed a stale group verification")
+            XCTFail("A stale group verification cleared a later suspension")
         } catch Pairing.Failure.identityChanged {}
         let blocked = try await a.vault.transaction { $0 }
         XCTAssertTrue(blocked.contacts[peer]?.changed == true)
@@ -290,9 +287,11 @@ final class GroupTrustTests: XCTestCase {
         let before = try await a.vault.transaction { $0 }
         XCTAssertTrue(before.canMessage(peer, in: .group(first)))
         XCTAssertTrue(before.canMessage(peer, in: .group(second)))
-        let replacement = try SignalEngine(id: peer, records: .init(), pins: [:]).bootstrap()
-        _ = try await a.pairing.fingerprint(for: Card(id: peer, identityKey: replacement.identityKey))
-        let changed = try await a.vault.transaction { $0 }
+        let changed = try await a.vault.transaction { state in
+            let bundle = try SignalEngine(id: a.card.id, records: state.records, pins: [:]).bootstrap()
+            XCTAssertFalse(try state.checkIdentity(.underAnotherKey(from: peer, to: bundle), from: peer))
+            return state
+        }
         XCTAssertFalse(changed.records.hasSession(with: peer))
         XCTAssertTrue(changed.contacts[peer]?.changed == true)
         XCTAssertFalse(Inbox(changed).friends.contains { $0.id == peer })
@@ -342,6 +341,216 @@ final class GroupTrustTests: XCTestCase {
         state.groups[first]?.pendingPolicy = unknown
         state.groups[first]?.active = false
         XCTAssertThrowsError(try state.timerAudience(for: first))
+    }
+
+    /// Neither of the two is the other's friend. A has compared numbers with B, and B with nobody.
+    func testAScannedCardReplacesOnlyAMembersKeyThatWasNeverCompared() async throws {
+        let (a, b, _) = try await phones()
+        _ = try await verify(a, b, in: first)
+        for (phone, peer, compared) in [(a, b.card, true), (b, a.card, false)] {
+            let other = try SignalEngine(id: peer.id, records: .init(), pins: [:]).bootstrap()
+            let card = Card(id: peer.id, identityKey: other.identityKey)
+            do {
+                try await phone.pairing.addFriend(card, name: "Alex")
+                XCTAssertFalse(compared, "Took another key for someone who was compared")
+            } catch Pairing.Failure.identityChanged { XCTAssertTrue(compared, "The key only came from the creator") }
+            let state = try await phone.vault.inspect { state, _ in state }
+            XCTAssertEqual(state.contacts[peer.id]?.card, compared ? peer : card)
+            XCTAssertEqual(state.contacts[peer.id]?.changed, !compared)
+            XCTAssertEqual(state.contacts[peer.id]?.isFriend, !compared)
+            XCTAssertEqual(state.compared(with: peer.id), compared)
+            XCTAssertEqual(state.canMessage(peer.id, in: .group(first)), compared)
+        }
+        try await b.pairing.addFriend(a.card, name: "Alex")
+        let back = try await b.vault.inspect { state, _ in state.contacts[a.card.id] }
+        XCTAssertEqual(back?.card, a.card)
+        XCTAssertEqual(back?.changed, true, "Their own card is no proof either")
+    }
+
+    /// B isn't a friend, and the second group names them with another key than the first.
+    func testAGroupWithADifferentKeySaysSoUnlessTheKnownKeyIsInDoubt() async throws {
+        let (a, b, _) = try await phones()
+        let peer = b.card.id
+        _ = try await verify(a, b, in: first)
+        var state = try await a.vault.inspect { state, _ in state }
+        let other = try SignalEngine(id: peer, records: .init(), pins: [:]).bootstrap().identityKey
+        let members = try state.roster(for: second).members.map { member in
+            member.id != peer ? member : GroupMember(card: Card(id: peer, identityKey: other), period: member.period)
+        }
+        state.groups[second]?.roster = GroupAudience(id: second, revision: 1, members: members, policy: .initial)
+        func person(in group: UUID) throws -> GroupDetails.Person {
+            try XCTUnwrap(GroupDetails(group, state: state)?.members.first { $0.id == peer })
+        }
+        let here = try person(in: first), there = try person(in: second)
+        XCTAssertEqual([here.compared, here.changed, here.differentKey], [true, false, false])
+        XCTAssertEqual([there.compared, there.changed, there.differentKey], [false, true, true])
+        XCTAssertNotNil(here.review)
+        XCTAssertNil(there.review)
+
+        // Now it may be the known key that is wrong, and their page has to say how to mend that.
+        state.suspend(peer)
+        for group in [first, second] {
+            let person = try person(in: group)
+            XCTAssertEqual([person.compared, person.changed, person.differentKey], [false, true, false])
+        }
+    }
+
+    /// Nobody can compare a key that only the group has, so nothing may ask for that. Whoever made the group can mend it.
+    func testAGroupHeldUpOnlyByADifferentKeyIsNotCalledChanged() async throws {
+        let (a, b, creator) = try await phones()
+        let peer = b.card.id
+        var state = try await a.vault.inspect { state, _ in state }
+        let other = try SignalEngine(id: peer, records: .init(), pins: [:]).bootstrap().identityKey
+        let members = try state.roster(for: second).members.map { member in
+            member.id != peer ? member : GroupMember(card: Card(id: peer, identityKey: other), period: member.period)
+        }
+        state.groups[second]?.roster = GroupAudience(id: second, revision: 1, members: members, policy: .initial)
+        func check(_ group: UUID, _ expected: KeyProblem?, _ message: String, line: UInt = #line) {
+            XCTAssertEqual(Inbox(state).groups.first { $0.id == group }?.keyProblem, expected, message, line: line)
+            XCTAssertEqual(GroupDetails(group, state: state)?.keyProblem, expected, message, line: line)
+        }
+        func notes(_ group: UUID) throws -> [UUID: String] {
+            let people = try XCTUnwrap(GroupDetails(group, state: state)?.members)
+            return Dictionary(uniqueKeysWithValues: people.compactMap { person in person.keyNote.map { (person.id, $0) } })
+        }
+        check(first, nil, "Everyone has the key that this phone knows")
+        check(second, .different, "Only the group's key for them is another")
+        XCTAssertEqual(try notes(first), [:])
+        XCTAssertEqual(try notes(second), [peer: "Different key in this group"])
+
+        // The owner of this phone can compare that one.
+        let settled = state
+        state.suspend(creator.id)
+        check(first, .changed, "A safety number changed")
+        check(second, .changed, "One changed, and another member has a different key")
+        XCTAssertEqual(try notes(second), [creator.id: "Safety number changed", peer: "Different key in this group"])
+        state = settled
+        state.suspend(peer)
+        check(second, .changed, "Now the known key is in doubt")
+        XCTAssertEqual(try notes(second), [peer: "Safety number changed"])
+        state = settled
+        state.groups[second]?.archive()
+        check(second, nil, "Nobody writes to an archived group")
+    }
+
+    /// The page was opened from a group that lists another key for this friend. Their own changed, and is compared there.
+    func testAnOpenComparisonShowsItsResultAlsoInAGroupWithADifferentKey() async throws {
+        let (a, b, _) = try await phones()
+        let peer = b.card.id, group = second
+        let other = try SignalEngine(id: peer, records: .init(), pins: [:]).bootstrap().identityKey
+        try await a.vault.transaction { state in
+            let members = try state.roster(for: group).members.map { member in
+                member.id != peer ? member : GroupMember(card: Card(id: peer, identityKey: other), period: member.period)
+            }
+            state.groups[group]?.roster = GroupAudience(id: group, revision: 1, members: members, policy: .initial)
+            state.befriend(peer)
+            state.suspend(peer)
+        }
+        func targets() async throws -> (live: SafetyNumberTarget?, offered: SafetyNumberTarget?) {
+            let state = try await a.vault.inspect { state, _ in state }
+            let friend = Inbox(state).friends.first { $0.id == peer }
+            let member = GroupDetails(group, state: state)?.members.first { $0.id == peer }
+            return (.live(friend, member), .offered(friend, member))
+        }
+        let before = try await targets()
+        XCTAssertEqual(before.live?.verified, false)
+        XCTAssertEqual(before.offered, before.live, "The changed number can be compared here")
+
+        try await a.pairing.verify(b.card, proof: .number(a.pairing.fingerprint(for: b.card).number))
+        let mine = try await targets()
+        XCTAssertNil(mine.offered, "The page offers nothing for a key that only the group has")
+        XCTAssertEqual(mine.live?.card, b.card)
+        XCTAssertEqual(mine.live?.verified, true, "The open sheet has to say so")
+        XCTAssertEqual(mine.live?.canRepeat, true)
+        XCTAssertEqual(mine.live?.verifiedByThem, false)
+
+        // Then the check mark ends it.
+        try await a.vault.transaction { $0.contacts[peer]?.remoteVerified = true }
+        let both = try await targets()
+        XCTAssertEqual([both.live?.verified, both.live?.verifiedByThem], [true, true])
+        XCTAssertNil(both.offered)
+    }
+
+    /// It names a way out only if there is one.
+    func testTheNoteOnADifferentKeySaysWhoCanMendIt() async throws {
+        let (a, b, creator) = try await phones()
+        var state = try await a.vault.inspect { state, _ in state }
+        state.friendNames = [creator.id: "River", b.card.id: "Alex"]
+        func note(on peer: UUID) throws -> String {
+            let details = try XCTUnwrap(GroupDetails(first, state: state))
+            return details.differentKeyNote(for: try XCTUnwrap(details.members.first { $0.id == peer }), name: "Alex")
+        }
+        let fact = "This group has another key for Alex than the one you know, so nothing can be sent here."
+        XCTAssertEqual(try note(on: b.card.id), "\(fact) Only River can add or remove people.")
+        XCTAssertEqual(try note(on: creator.id), fact, "Nobody can remove whoever made the group")
+        state.friendNames = nil
+        XCTAssertEqual(try note(on: b.card.id), fact, "Nobody knows who “Friend · 1A2B3C” is")
+
+        state.groups[first] = GroupState(title: "Friends", creator: a.card.id, roster: try state.roster(for: first))
+        XCTAssertEqual(try note(on: b.card.id), "\(fact) Remove them from the group.", "Only a friend can be added")
+        state.contacts[b.card.id] = Contact(card: b.card, isFriend: true, localVerified: true)
+        XCTAssertEqual(try note(on: b.card.id), "\(fact) Remove them from the group.", "They still have to verify this phone")
+        state.contacts[b.card.id]?.remoteVerified = true
+        XCTAssertEqual(try note(on: b.card.id), "\(fact) Remove them from the group and add them again.")
+    }
+
+    func testAClaimThatFailsStillConnectsTheOtherMembers() async throws {
+        func device() throws -> (Card, PublicBundle, SignalRecords) {
+            let id = UUID(), engine = SignalEngine(id: id, records: .init(), pins: [:])
+            let bundle = try engine.bootstrap()
+            return (Card(id: id, identityKey: bundle.identityKey), bundle, try engine.records())
+        }
+        let (me, _, records) = try device(), (creator, founding, _) = try device()
+        let strangers = try (0..<3).map { _ in try device() }.sorted { $0.0.id.uuidString < $1.0.id.uuidString }
+        let engine = SignalEngine(id: me.id, records: records, pins: [creator.id: creator.identityKey])
+        try engine.establish(founding)
+        let connected = try engine.records(), account = Account(card: me, credential: Data(), pending: [])
+        let members = ([me, creator] + strangers.map(\.0)).map { GroupMember(card: $0, period: UUID()) }
+        let vault = try Vault(namespace: left), group = first
+        func change(_ bundle: PublicBundle, _ body: (inout [String: Any]) -> Void) throws -> Data {
+            var fields = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(bundle)) as? [String: Any])
+            body(&fields)
+            return try JSONSerialization.data(withJSONObject: fields)
+        }
+        let bundle = strangers[0].1
+        let answers: [(String, Int, Data)] = try [
+            ("refused", 429, Data()),
+            ("mixed IDs", 200, change(bundle) { $0["oneTimeID"] = 999 }),
+            ("bad signature", 200, change(bundle) { fields in
+                var key = fields["signed"] as? [String: Any]
+                key?["signature"] = Data(repeating: 1, count: 64).base64EncodedString()
+                fields["signed"] = key
+            }),
+            ("unreadable", 200, Data("{}".utf8)),
+        ]
+        let start: @Sendable (inout LocalState) -> Void = { state in
+            state = LocalState()
+            state.account = account
+            state.records = connected
+            state.contacts[creator.id] = Contact(card: creator, isFriend: true, localVerified: true, remoteVerified: true)
+            for (card, _, _) in strangers { state.observe(card) }
+            state.groups[group] = GroupState(title: "Friends", creator: creator.id,
+                                             roster: GroupAudience(id: group, revision: 1, members: members, policy: .initial))
+        }
+        let order = strangers.map(\.0.id), bundles = Dictionary(uniqueKeysWithValues: strangers.map { ($0.0.id.relayID, $0.1) })
+        for (name, status, answer) in answers {
+            try await vault.transaction(start)
+            let before = try await vault.inspect { state, _ in state.strangers(in: [group]).map(\.id) }
+            XCTAssertEqual(before, order, name)
+            let relay = try Relay(base: URL(string: "https://fixture.invalid")!) { request in
+                guard request.url?.lastPathComponent == "claim" else { throw URLError(.badURL) }
+                let id = try JSONDecoder().decode(Pairing.Device.self, from: XCTUnwrap(request.httpBody)).id
+                if id == order[0].relayID { return (status, answer) }
+                return (200, try JSONEncoder().encode(XCTUnwrap(bundles[id])))
+            }
+            do {
+                let service = GroupService(vault: vault, relay: relay)
+                let problem = try await service.connect(account: account, clock: SyncTime(Date()), ready: [group], pauses: ClaimPauses())
+                XCTAssertEqual(problem == nil, status == 429, name)
+            } catch { XCTFail("\(name): \(error)") }
+            let after = try await vault.inspect { state, _ in order.map { state.records.hasSession(with: $0) } }
+            XCTAssertEqual(after, [false, true, true], name)
+        }
     }
 
     func testFingerprintAndDirectConfirmationDoNotAddFriend() async throws {

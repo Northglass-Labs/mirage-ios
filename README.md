@@ -6,6 +6,18 @@ Mirage is a SwiftUI messenger for a small circle of friends. Tap the shutter for
 
 This repository contains the iOS client, tests and relay protocol. You can explore the app offline using the simulator. Live messaging requires a compatible relay, which is operated separately.
 
+**New in Build 14**
+
+- **Photos and videos in a chat** open from their thumbnail and go back into it.
+- **One Settings.** The gear on **Chats** and on **Stories** opens the same screen. What was in **Story Settings** is under **Stories** there.
+- **Camera.** Double tap the picture to switch between the front and back camera.
+- **Chats** is right as soon as you’re back in it, and says “Opened” for a text they’ve read. A snap to a group says “Opened”, with a count until everyone has.
+- **Notifications.** A chat opened from one shows what arrived sooner.
+- **After a month apart.** A friend who didn’t answer for 30 days can be written to again.
+- **Fixes.** Deleting Mirage and installing it again starts fresh. A slow connection no longer ends an upload. A busy phone no longer ends a recording.
+
+A phone with Build 14 keeps a last-resort key bundle on a relay that knows [them](contract/v1.json), so that someone can still write to it first when its other bundles are used up. Without one, everything else works.
+
 **New in Build 13**
 
 - **Stories.** Share a photo or video with your friends for 24 hours. **Who Can See My Story** leaves people out.
@@ -138,7 +150,7 @@ xcodebuild test -project ios/Mirage.xcodeproj -scheme Mirage \
   -parallel-testing-enabled NO
 ```
 
-To build Mirage 0.1.1 (13) for a device without signing, run this command.
+To build Mirage 0.1.1 (14) for a device without signing, run this command.
 
 ```sh
 xcodebuild build -project ios/Mirage.xcodeproj -scheme Mirage \
@@ -155,7 +167,8 @@ The offline exchange integration test skips unless a separate local test harness
 - [SignalKit](ios/SignalKit) connects the client to the Signal protocol library. [PhotoCodec](ios/Mirage/Photos/PhotoCodec.swift) re-encodes photos and encrypts them with a fresh key before upload. [VideoParts](ios/Mirage/Video/VideoParts.swift) encrypts each clip in parts. You can record without sound if microphone access is off.
 - The relay handles encrypted payloads and can observe routing information, group membership, sizes and timing. A recipient can capture or copy what they see, even when a message has a timer.
 - A story is encrypted on your phone, and each friend gets its key in a Signal message of their own. Friends can’t see who else gets it. The relay sees which accounts do. It keeps the encrypted story for up to 24 hours.
-- For notifications the relay keeps each phone’s Apple push token, app identifier and a random key. Apple sees when a phone is notified and gets a generic text with a sealed note of fixed length. The phone opens the note and adds names from a small local file that is readable after the first unlock. The relay learns whom you removed as a friend and which groups you still share, so that it notifies you only about those groups.
+- For notifications the relay keeps each phone’s Apple push token, app identifier and a random key. Apple sees when a phone is notified and gets a generic text with a sealed note of fixed length. The phone opens the note and adds names from a small local file that is readable after the first unlock. The relay learns whom you removed as a friend and which groups you still share, so that it notifies you only about those groups. From Build 14 it also learns whom this phone muted as a stranger, for a day.
+- The relay keeps the public key bundles that a phone publishes in advance, and hands out each one once. From Build 14 it can also keep one last-resort bundle per phone, which it hands out again and again when the others are gone. The first messages to that bundle, up to the first reply, can be read by someone who recorded them and later gets the phone’s keys, for about 34 days, or longer if the phone rarely syncs. For 24 hours the relay keeps which account was given a bundle of which other account.
 - This is development software. Use test data. The client has not undergone an independent security audit.
 
 ## License

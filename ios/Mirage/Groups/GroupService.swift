@@ -69,7 +69,8 @@ struct GroupService: Sendable {
                       state.groups[id]?.pendingPolicy == nil else { throw Failure.conflict }
             }
             guard let name = title ?? state.groups[id]?.title else { throw Failure.conflict }
-            let chosen = emoji.map { GroupEmoji(emoji: $0, at: Int64(Date().timeIntervalSince1970 * 1000)) }
+            let now = Int64(Date().timeIntervalSince1970 * 1000)
+            let chosen = emoji.map { GroupEmoji(emoji: $0, at: now) }
             let icon = chosen ?? state.groups[id]?.icon
             let revision = (expected?.revision ?? 0) + 1
             var members = [expected?.member(me.id) ?? GroupMember(card: me, period: UUID())]
@@ -96,7 +97,7 @@ struct GroupService: Sendable {
             }
             var copies: [String: ControlPacket] = [:]
             for peer in peers {
-                let packet = try engine.seal(JSONEncoder().encode(introduction(peer)), to: peer)
+                let packet = try engine.seal(JSONEncoder().encode(introduction(peer)), to: peer, now: now)
                 let copy = ControlPacket(packet)
                 _ = try copy.validated()
                 copies[peer.relayID] = copy
@@ -183,7 +184,9 @@ struct GroupService: Sendable {
 
     // Only a failed listing invalidates the whole pass. An unsolicited
     // introduction must not stall unrelated groups' verification or delivery.
-    func refreshGroups(reportUnverified: Bool = false) async throws -> (ready: Set<UUID>, failure: Error?) {
+    // `unplaced` is everyone in the groups that were ignored.
+    func refreshGroups(reportUnverified: Bool = false) async throws
+        -> (ready: Set<UUID>, unplaced: Set<UUID>, failure: Error?) {
         let (account, pending) = try await vault.inspect { state, _ in
             (try state.enrolled(), Array((state.pendingGroupChanges ?? [:]).values))
         }
@@ -219,7 +222,7 @@ struct GroupService: Sendable {
         }
         // A change can straddle two pages. Missing entries always get an
         // individual authenticated read before local permissions are retired.
-        var ready = Set<UUID>()
+        var ready = Set<UUID>(), unplaced = Set<UUID>()
         for id in Set(entries.keys).union(active.keys) {
             try Task.checkCancellation()
             if let entry = entries[id], let group = active[id],
@@ -230,13 +233,14 @@ struct GroupService: Sendable {
             }
             do {
                 if try await read(id, account: account, summary: entries[id]) != nil { ready.insert(id) }
-            } catch Pairing.Failure.notReady where !reportUnverified && active[id] == nil {
+            } catch let group as UnplacedGroup {
                 // An unknown creator can list us without our consent. Ignore
                 // the invitation during polling and keep connectivity accurate.
-                continue
+                if !reportUnverified, active[id] == nil { unplaced.formUnion(group.members) }
+                else { failure = failure ?? Pairing.Failure.notReady }
             } catch { failure = failure ?? error }
         }
-        return (ready, failure)
+        return (ready, unplaced, failure)
     }
 
     private func page(_ account: Account, cursor: String?) async throws -> GroupPage {
@@ -295,12 +299,17 @@ struct GroupService: Sendable {
             } catch let warning as GroupIdentityWarning {
                 state.suspend(warning.peer)
                 return false
+            } catch Pairing.Failure.notReady {
+                throw UnplacedGroup(members: result.head.members.map(\.id))
             }
         }
         if !accepted { throw Pairing.Failure.identityChanged }
         return result
     }
 }
+
+/// This phone doesn't trust whoever made the group.
+private struct UnplacedGroup: Error { let members: [UUID] }
 
 private extension Contact {
     /// Only a friend can be added. Someone who is in the group already stays, whatever became of the friendship.

@@ -1,31 +1,41 @@
 import Foundation
 import SignalKit
 
-/// Whether a friend gets your next story, and if not, why.
+/// Whether a friend gets your next story, and if not, why. The number on the screens and the limit count those
+/// who are included. The story is queued for them. If there is room, it is also queued for those who seem to need
+/// an update, because the relay may know of a newer Mirage (`storyFriends`).
 enum StoryAccess: Equatable, Sendable {
     case included, excluded
+    /// Nothing can go to them for now. They were approved a moment ago, and this phone's own answer hasn't gone out. Or
+    /// they haven't answered for 30 days, and this phone has to claim another key bundle of theirs first.
+    case connecting
     /// Their Mirage is too old, or hasn't been open since the update.
     case needsUpdate
     case changed
 }
 
 extension LocalState {
-    func storyAccess(for contact: Contact) -> StoryAccess? {
+    func storyAccess(for contact: Contact, now: Int64) -> StoryAccess? {
         guard contact.isFriend, contact.changed || contact.canSend else { return nil }
         if storySettings.excluded.contains(contact.card.id) { return .excluded }
         if contact.changed { return .changed }
-        return storyPeers?.contains(contact.card.id) == true ? .included : .needsUpdate
+        guard storyPeers?.contains(contact.card.id) == true else { return .needsUpdate }
+        return reaches(contact.card.id, now: now) ? .included : .connecting
     }
 
-    /// Friends who should get a story now. Who has the right version is settled just before the upload.
-    private func storyFriends() -> [Contact] {
-        contacts.values.filter { contact in
-            [.included, .needsUpdate].contains(storyAccess(for: contact)) && reaches(contact.card.id)
-        }.sorted { $0.card.id.relayID < $1.card.id.relayID }
+    /// Everyone who is included. Then, as far as there is room, those whose Mirage may be newer than this
+    /// phone knows. The relay is asked about them just before the upload.
+    private func storyFriends(now: Int64) -> [Contact] {
+        func friends(_ access: StoryAccess) -> [Contact] {
+            contacts.values.filter { storyAccess(for: $0, now: now) == access }.sorted { $0.card.id.relayID < $1.card.id.relayID }
+        }
+        let others = friends(.needsUpdate).filter { reaches($0.card.id, now: now) }
+        // The relay wants all of them in the order of their IDs.
+        return (friends(.included) + others).prefix(Story.friendLimit).sorted { $0.card.id.relayID < $1.card.id.relayID }
     }
 
     fileprivate mutating func queueStory(_ video: SealedVideo, content: StoryContent, now: Int64) throws -> Story {
-        let me = try enrolled().card, friends = storyFriends()
+        let me = try enrolled().card, friends = storyFriends(now: now)
         guard !friends.isEmpty else { throw Pairing.Failure.notReady }
         try content.validate(clearSize: video.manifest.validate())
         let expiry = now + Snap.lifetimeMilliseconds, message = UUID()
@@ -35,7 +45,7 @@ extension LocalState {
         // Find out now if it can't be sealed. As for a video, this packet and its session are dropped.
         let pins = Dictionary(uniqueKeysWithValues: friends.map { ($0.card.id, $0.card.identityKey) })
         let engine = SignalEngine(id: me.id, records: records, pins: pins)
-        _ = try StoryPacket(story, to: friends[0].card.id, delivery: UUID()).sealed(by: engine)
+        _ = try StoryPacket(story, to: friends[0].card.id, delivery: UUID()).sealed(by: engine, now: now)
         stories[video.assetID] = story
         videoOutbox[video.assetID] = VideoSend(
             sender: me, messageID: message, expiresAt: expiry, batch: nil,
@@ -145,27 +155,41 @@ extension Exchange {
         }
     }
 
-    /// Loads a story that someone waits for. Syncs go on between its parts.
-    func loadStory(_ reference: ItemReference, now: Date = Date(),
+    /// Loads a story that someone waits for. It keeps its turn from part to part, and a sync that waits gets one
+    /// only once that has taken `videoTime`. If nobody watches any more, the syncs finish the story. Looking
+    /// `ahead` to one that nobody has opened yet makes way after each part, and leaves them nothing to finish.
+    func loadStory(_ reference: ItemReference, now: Date = Date(), ahead: Bool = false,
                    progress: @Sendable (Double) -> Void = { _ in }) async throws {
         let clock = SyncTime(now)
         // What is here already doesn't wait for a sync that is busy.
         guard try await !vault.inspect({ state, _ in
             state.story(reference).map { state.videoAssets[$0.asset] != nil } == true
         }) else { return }
+        try Task.checkCancellation()
+        await enter()
+        defer { leave() }
+        var end = ContinuousClock.now + videoTime
         while true {
-            try Task.checkCancellation()
-            await enter()
-            defer { leave() }
             let (account, asset) = try await vault.transaction { state -> (Account, UUID?) in
                 guard let story = state.story(reference), state.canWatch(story) else { throw Viewer.Failure.unavailable }
                 guard state.videoAssets[story.asset] == nil else { return (try state.enrolled(), nil) }
                 guard state.videoInbox[story.asset] != nil else { throw Viewer.Failure.unavailable }
-                if story.wanted != true { state.stories[story.asset]?.wanted = true }
+                if !ahead, story.wanted != true { state.stories[story.asset]?.wanted = true }
                 return (try state.enrolled(), story.asset)
             }
             guard let asset else { return }
-            progress(try await VideoTransfer(vault: vault, relay: relay, ready: []).load(asset, account: account, clock: clock))
+            // A sync can take a while, and whoever waited may be gone. What they opened is marked by now,
+            // so the next sync loads it.
+            try Task.checkCancellation()
+            let part = try await VideoTransfer(vault: vault, relay: relay, ready: []).load(asset, account: account, clock: clock)
+            progress(part)
+            try Task.checkCancellation()
+            // What is complete can be shown, so it doesn't wait for anybody.
+            if part < 1, ahead || (!waiting.isEmpty && .now >= end) {
+                leave()
+                await enter()
+                end = .now + videoTime
+            }
         }
     }
 }

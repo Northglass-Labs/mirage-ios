@@ -169,7 +169,8 @@ struct GroupDetailsView: View {
             } else if session.inbox.groupCapacity == nil || group.roster.unavailablePolicy != nil {
                 Text("You can add people once Mirage has connected.")
             } else if !group.canAddMembers {
-                Text("Verify the safety number that changed before adding people.")
+                Text(group.keyProblem == .different ? "Remove the member with a different key before adding people."
+                                                    : "Verify the safety number that changed before adding people.")
             }
         }
     }
@@ -211,8 +212,8 @@ private struct MemberRow: View {
                             .accessibilityLabel("Verified")
                     }
                 }
-                if person.changed {
-                    Text("Safety number changed").font(.subheadline).foregroundStyle(Color.caution)
+                if let note = person.keyNote {
+                    Text(note).font(.subheadline).foregroundStyle(Color.caution)
                 }
             }
             Spacer(minLength: 0)

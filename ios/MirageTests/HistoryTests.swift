@@ -78,6 +78,28 @@ final class HistoryTests: XCTestCase {
         XCTAssertEqual(Set(left.history.keys), [neverExpires])
     }
 
+    func testATimerRevisionFarAheadIsIgnored() {
+        let furthest: UInt64 = 1 << 32
+        for known in [0, 1, furthest + 7] as [UInt64] {
+            for (step, accepted) in [(1, true), (furthest, true), (furthest + 1, false), (.max - 2 - known, false)] {
+                var state = device(talkingTo: peer)
+                state.contacts[peer]?.policy = known == 0 ? .initial : ChatPolicy(duration: .oneHour, revision: known, author: me)
+                let before = state.policy(for: peer)
+                let sent = ChatPolicy(duration: .never, revision: known + step, author: peer)
+                state.record(.setting, id: UUID(), peer: peer, issuedAt: 1_000_000, outgoing: false, policy: sent)
+                XCTAssertEqual(state.policy(for: peer), accepted ? sent : before, "\(known) + \(step)")
+                XCTAssertEqual(state.history.count, accepted ? 1 : 0, "No notice of a change that wasn't made")
+
+                // The rest of a message still arrives, and that copy keeps the time it came with.
+                let text = UUID()
+                state.record(.text("Hello"), id: text, peer: peer, issuedAt: 1_000_000, outgoing: false, policy: sent)
+                XCTAssertEqual(state.history[text]?.policy, sent)
+                XCTAssertEqual(state.policy(for: peer), accepted ? sent : before, "\(known) + \(step)")
+                XCTAssertEqual(state.history.count, accepted ? 2 : 1)
+            }
+        }
+    }
+
     func testRestartAndStatus() async throws {
         let vault = try Vault(namespace: namespace)
         let notice = UUID(), text = UUID(), now = sent, other = peer, policy = short
@@ -165,6 +187,20 @@ final class HistoryTests: XCTestCase {
         XCTAssertEqual(latest.unread, 1)
     }
 
+    /// The list has one word for whatever they have looked at. Inside the chat a text is "Read".
+    func testATextTheyHaveReadSaysOpenedInTheList() throws {
+        var item = ChatItem(id: UUID(), peer: peer, issuedAt: 1_000_000, content: .text("Private"), policy: .initial,
+                            temporaryExpiry: nil, status: .sent)
+        XCTAssertEqual(ChatActivity([item])?.compactLabel, "Sent")
+        XCTAssertEqual(ChatActivity([item])?.label, "Message sent")
+        item.marks = [peer: ItemTimes(delivered: 1_000_001)]
+        XCTAssertEqual(ChatActivity([item])?.compactLabel, "Delivered")
+        XCTAssertEqual(ChatActivity([item])?.label, "Message delivered")
+        item.marks = [peer: ItemTimes(delivered: 1_000_001, seen: 1_000_002)]
+        XCTAssertEqual(ChatActivity([item])?.compactLabel, "Opened")
+        XCTAssertEqual(ChatActivity([item])?.label, "Message opened")
+    }
+
     func testActivityAgeUsesElapsedSendTimeEvenAfterReadingAnOlderSnap() throws {
         var item = ChatItem(id: UUID(), peer: peer, issuedAt: 1_000_000,
                             content: .photo(retention: .saved, seconds: nil), policy: .initial,
@@ -202,6 +238,48 @@ final class HistoryTests: XCTestCase {
         item.progress?.recipients[other] = .failed
         item.status = .failed
         XCTAssertEqual(ChatActivity([item])?.label, "Send failed · Opened by 1 of 2")
+    }
+
+    func testASentGroupSnapSaysOpenedAndCountsUntilAllHave() {
+        let author = GroupMember(card: Card(id: me, identityKey: Data()), period: UUID())
+        let group = GroupMessageContext(groupID: UUID(), revision: 1, messageID: UUID(), sender: author, owner: author)
+        let people = [peer] + (1...4).map { _ in UUID() }
+        let photo = ChatItem.Content.photo(retention: .once, seconds: 5)
+        let video = ChatItem.Content.video(retention: .saved, playback: .once, durationMS: 2_000)
+        func item(_ content: ChatItem.Content, opened: Int, inGroup: Bool = true) -> ChatItem {
+            ChatItem(id: UUID(), peer: inGroup ? group.groupID : peer, issuedAt: 1_000_000, content: content, policy: nil,
+                     temporaryExpiry: nil, status: .sent, group: inGroup ? group : nil,
+                     progress: inGroup ? GroupProgress(recipients: Dictionary(uniqueKeysWithValues: people.map { ($0, .sent) })) : nil,
+                     openedBy: Set(people.prefix(opened)))
+        }
+        for content in [photo, video] {
+            XCTAssertNil(item(content, opened: 0).openedTally)
+            XCTAssertNil(item(content, opened: 0).openedTitle)
+            let some = item(content, opened: 2), all = item(content, opened: 5)
+            XCTAssertEqual(some.openedTally, "2/5")
+            XCTAssertEqual(some.openedTitle, "Opened")
+            XCTAssertEqual(some.openedLabel, "Opened by 2 of 5")
+            XCTAssertNil(all.openedTally)
+            XCTAssertEqual(all.openedTitle, "Opened")
+            XCTAssertEqual(all.openedLabel, "Opened by 5 of 5")
+            let direct = item(content, opened: 1, inGroup: false)
+            XCTAssertNil(direct.openedTally)
+            XCTAssertEqual(direct.openedTitle, "Opened")
+        }
+        // The long title has the count already.
+        for status in [SendStatus.partial, .failed] {
+            var some = item(photo, opened: 2)
+            some.status = status
+            some.progress?.recipients[people[4]] = status == .partial ? .queued : .failed
+            XCTAssertEqual(some.openedLabel, "Opened by 2 of 5")
+            XCTAssertNil(some.openedTally, "\(status)")
+        }
+        XCTAssertNil(item(.text("Private"), opened: 2).openedTally)
+        XCTAssertNil(item(.text("Private"), opened: 2).openedTitle)
+        var received = item(photo, opened: 2)
+        received.status = nil
+        XCTAssertNil(received.openedTally)
+        XCTAssertNil(received.openedTitle)
     }
 
     func testSentMediaFitsOneRowAndOmitsViewingRules() throws {

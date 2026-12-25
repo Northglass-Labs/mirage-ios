@@ -33,6 +33,11 @@ extension LocalState {
         pendingFriendRequests?.values.contains { $0.inviteID == nil && $0.issuer == card && $0.expiresAt > now } == true
     }
 
+    /// This phone asked them in a group, so its owner has already said yes.
+    func hasOffered(to card: Card) -> Bool {
+        pendingFriendRequests?.values.contains { $0.group != nil && $0.issuer == card } == true
+    }
+
     /// What they asked this phone, to be decided here.
     private func question(from card: Card, now: Int64) -> PendingFriendRequest? {
         pendingFriendRequests?.values.first { $0.reviewID != nil && $0.requester == card && $0.expiresAt > now }
@@ -84,9 +89,10 @@ extension LocalState {
 
     /// Both asked, or this phone already has them as a friend. Neither is a question for its owner.
     mutating func answerKnownOffers(now: Int64) {
-        for request in (pendingFriendRequests ?? [:]).values where request.group != nil {
+        for request in (pendingFriendRequests ?? [:]).values {
             guard let review = request.reviewID, let contact = contacts[request.requester.id],
-                  contact.canSend || hasAsked(contact.card, now: now) else { continue }
+                  request.group == nil ? hasOffered(to: contact.card) : contact.canSend || hasAsked(contact.card, now: now)
+            else { continue }
             // Whatever stands in the way leaves it for the owner to decide.
             try? decideFriendRequest(review, approve: true, now: now)
         }

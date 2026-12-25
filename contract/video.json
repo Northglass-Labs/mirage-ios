@@ -10,7 +10,8 @@
     "maximumDeliveries": 15,
     "maximumStoryDeliveries": 50,
     "deliveriesPerSenderPerRollingHour": 600,
-    "pendingDeliveriesPerInbox": 100,
+    "pendingDeliveriesPerInbox": 150,
+    "pendingDeliveriesPerInboxFromOneSender": 75,
     "minimumPartBytes": 29,
     "maximumPartBytes": 4194304,
     "maximumParts": 120,
@@ -59,7 +60,7 @@
     },
     "VideoResult": {
       "deliveryID": "Reserved UUID",
-      "status": "204 for a published or acknowledged copy, 409 for revoked or conflicting delivery, 429 for a full inbox, 500 or 503 for an interrupted publication"
+      "status": "204 for a published or acknowledged copy, 409 for revoked or conflicting delivery, 429 for an inbox, or your share of it, that is full, 500 or 503 for an interrupted publication"
     },
     "VideoStatus": {
       "uploadID": "Opaque server UUID. Only the sender can use it.",

@@ -22,6 +22,23 @@ final class EmojiCatalogTests: XCTestCase {
         XCTAssertEqual(Set(Emoji.defaults).subtracting(entries.map(\.value)), [])
     }
 
+    func testTheUppermostSectionOnScreenIsTheOneMarked() throws {
+        let catalog = try EmojiCatalog.load(canDraw: { _ in true })
+        XCTAssertNil(catalog.section(showing: []))
+        XCTAssertNil(catalog.section(showing: ["not an emoji"]))
+        XCTAssertEqual(catalog.section(showing: ["😀"])?.name, catalog.sections[0].name)
+        // The end of one section above the start of the next, in whatever order the list reports them.
+        let animals = try XCTUnwrap(catalog.sections.first { $0.name == "Animals & Nature" })
+        let food = try XCTUnwrap(catalog.sections.first { $0.name == "Food & Drink" })
+        let seam = try [food.name, food.entries[0].value, XCTUnwrap(animals.entries.last).value]
+        XCTAssertEqual(catalog.section(showing: seam)?.name, animals.name)
+        XCTAssertEqual(catalog.section(showing: seam.reversed())?.name, animals.name)
+        XCTAssertEqual(catalog.section(showing: [food.name, "not an emoji"])?.name, food.name)
+        for section in catalog.sections {
+            XCTAssertEqual(catalog.section(showing: section.entries.map(\.value))?.name, section.name)
+        }
+    }
+
     func testOnlyDrawableEmojiAreOffered() throws {
         let catalog = try EmojiCatalog.load(canDraw: { $0 != "🌮" && $0 != "👍🏽" })
         let entries = catalog.sections.flatMap(\.entries)

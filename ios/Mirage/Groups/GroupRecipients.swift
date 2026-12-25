@@ -55,8 +55,8 @@ struct GroupRecipients: View {
                     Initials(name: person.name, diameter: 40)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(person.name)
-                        if person.changed {
-                            Text("Safety number changed").font(.subheadline).foregroundStyle(Color.caution)
+                        if let note = person.keyNote {
+                            Text(note).font(.subheadline).foregroundStyle(Color.caution)
                         }
                     }
                 }

@@ -1,4 +1,5 @@
 import Foundation
+import SignalKit
 
 /// Removing a friend ends the direct chat and deletes it. The pinned card and its session stay, so that
 /// a changed key is still noticed and a later friend link works from either side.
@@ -10,12 +11,41 @@ extension Contact {
 }
 
 extension LocalState {
-    /// Someone removed isn't told, so what they still send directly is finished with unseen.
-    /// It waits while a new friend request between the two is being decided.
-    func discardsDirect(from peer: UUID, now: Int64) -> Bool {
-        removedFriends?.contains(peer) == true && contacts[peer]?.isFriend != true
+    /// Someone who isn't a friend can't write to this phone directly. What they send waits only while a
+    /// friend request between the two is being decided.
+    func refusesDirect(from peer: UUID, now: Int64) -> Bool {
+        contacts[peer]?.isFriend != true && !awaitsFriendConfirmation(peer)
             && !expectsFriendControl(from: peer, now: now) && !reviewingFriendRequest(from: peer, now: now)
     }
+
+    /// Someone removed isn't told, so what they still send directly is finished with unseen.
+    func discardsDirect(from peer: UUID, now: Int64) -> Bool {
+        removedFriends?.contains(peer) == true && refusesDirect(from: peer, now: now)
+    }
+
+    /// What someone may send before they are a friend: that they compared numbers with this phone, which
+    /// counts once its owner does the same, or a request through a link that this phone still has.
+    func mayStillAccept(_ bytes: Data, from sender: Card) -> Bool {
+        if FriendControl.hasPrefix(bytes) {
+            guard let control = FriendControl.decode(bytes) else { return false }
+            return friendInvites?.values.contains(where: control.binding.matches) == true
+        }
+        guard let chat = try? JSONDecoder().decode(ChatPacket.self, from: bytes),
+              case let .confirmation(senderKey, recipientKey) = chat.payload else { return false }
+        return senderKey == sender.identityKey && recipientKey == account?.card.identityKey
+    }
+
+    /// The same, for someone this phone may not know. Looking changes nothing.
+    func mayStillAccept(_ packet: Packet, from peer: UUID) -> Bool {
+        guard let me = account?.card,
+              let key = contacts[peer]?.card.identityKey ?? (try? SignalEngine.presentedKey(packet)) else { return false }
+        let engine = SignalEngine(id: me.id, records: records, pins: [peer: key])
+        guard let bytes = try? engine.open(packet, from: peer) else { return false }
+        return mayStillAccept(bytes, from: Card(id: peer, identityKey: key))
+    }
+
+    /// A link that someone may still answer, even if this phone's clock is wrong at the moment.
+    var hasFriendLink: Bool { friendInvites?.values.contains { $0.group == nil } == true }
 
     /// Whether or not the relay has confirmed the group in this sync.
     func sharesGroup(with peer: UUID, now: Int64) -> Bool {
@@ -30,6 +60,26 @@ extension LocalState {
         contacts[peer]?.isFriend = true
         // Groups they kept go on meanwhile, because this friendship may still wait for a comparison.
         removedFriends?.remove(peer)
+        lookAgain(at: peer)
+    }
+
+    /// What was put off while this phone didn't know them may be wanted now.
+    mutating func lookAgain(at peer: UUID) {
+        for (receipt, rejection) in videoRejections where rejection.digest == nil && !rejection.isSettled {
+            if case .delivery(peer, _) = receipt { videoRejections[receipt] = nil }
+        }
+    }
+
+    /// The relay remembers this many muted people for each account.
+    private static let muteLimit = 1_000
+
+    mutating func muteStranger(_ peer: UUID, now: Int64) {
+        var strangers = mutedStrangers ?? [:]
+        strangers[peer] = now + 86_400_000
+        if strangers.count > Self.muteLimit, let oldest = strangers.min(by: { $0.value < $1.value }) {
+            strangers[oldest.key] = nil
+        }
+        mutedStrangers = strangers
     }
 
     /// People the relay should not notify about, each with the groups in which it still should.
@@ -37,9 +87,14 @@ extension LocalState {
         // Someone this phone has asked again may answer.
         let asked = Set((pendingFriendRequests ?? [:]).values.filter { $0.inviteID == nil }.map(\.issuer.id))
             .union((friendWaits ?? [:]).values.filter { $0.acceptanceID == nil }.map(\.peer.id))
-        return Dictionary(uniqueKeysWithValues: (removedFriends ?? []).subtracting(asked).map { peer in
+        var people = Dictionary(uniqueKeysWithValues: (removedFriends ?? []).subtracting(asked).map { peer in
             (peer, Set(groups.filter { $0.value.active && $0.value.roster.member(peer) != nil }.keys))
         })
+        // Until this phone knows them. The most recent ones get what the removed friends leave of the limit.
+        let strangers = (mutedStrangers ?? [:]).filter { contacts[$0.key] == nil && people[$0.key] == nil }
+            .sorted { ($0.value, $0.key.uuidString) > ($1.value, $1.key.uuidString) }
+        for stranger in strangers.prefix(max(0, Self.muteLimit - people.count)) { people[stranger.key] = [] }
+        return people
     }
 
     mutating func removeFriend(_ card: Card, now: Int64) throws {
@@ -117,7 +172,9 @@ extension Exchange {
     func syncMutes(client: Relay) async {
         guard let (wanted, told) = try? await vault.inspect({ state, _ in (state.silencedPeople, state.silenced ?? [:]) })
         else { return }
-        for peer in Set(wanted.keys).union(told.keys) where wanted[peer] != told[peer] {
+        // Lift mutes first, as the relay refuses more than its limit.
+        let people = Set(wanted.keys).union(told.keys).filter { wanted[$0] != told[$0] }
+        for peer in people.filter({ wanted[$0] == nil }) + people.filter({ wanted[$0] != nil }) {
             let groups = wanted[peer]
             let mute = Mute(id: peer.relayID, muted: groups != nil, groups: groups?.map(\.relayID).sorted())
             guard (try? await client.post(.mute, mute, as: Empty.self)) != nil else { return }

@@ -1,3 +1,4 @@
+import Network
 import SignalKit
 import Synchronization
 import UIKit
@@ -5,15 +6,23 @@ import XCTest
 @testable import Mirage
 
 private actor Mailbox {
-    var keys: [String: PublicBundle] = [:]
+    private var bundles = RelayBundles()
     var messages: [[String: Any]] = []
     var uploads: [Data] = []
     var acks = 0
+    var fetched: [String] = []
     var faults: Set<String> = []
     var substitute: Data?
     var malformed = false
     var paginate = false
     var newestOnly = false
+    /// What the relay answers when something is sent to this person.
+    private var refusals: [String: Int] = [:]
+    func refuse(_ peer: UUID, with status: Int?) { refusals[peer.relayID] = status }
+    /// Everything that was posted for this person, whatever came of it.
+    func attempts(for peer: UUID) throws -> Int {
+        try uploads.map { try JSONDecoder().decode(Envelope.self, from: $0) }.count { $0.recipient == peer.relayID }
+    }
     func showNewestOnly(_ value: Bool) { newestOnly = value }
     func changeNewest(id: UUID, expiry: Int64) {
         guard !messages.isEmpty else { return XCTFail("Expected a pending delivery") }
@@ -21,7 +30,7 @@ private actor Mailbox {
         messages[0]["expiresAt"] = expiry
     }
     func replaceSender(of recipient: UUID, from sender: UUID) throws {
-        let target = try XCTUnwrap(keys[recipient.uuidString.lowercased()])
+        let target = try XCTUnwrap(bundles.next(of: recipient))
         let replacement = SignalEngine(id: sender, records: .init(), pins: [recipient: target.identityKey])
         _ = try replacement.bootstrap()
         try replacement.establish(target)
@@ -46,14 +55,13 @@ private actor Mailbox {
         }
         switch request.url?.lastPathComponent {
         case "enroll": return try json(["id": try XCTUnwrap(body["id"])], status: 201)
-        case "publish":
-            let key = try XCTUnwrap(JSONDecoder().decode(Pairing.Publish.self, from: bytes).keys.first)
-            keys[key.owner] = key
+        case "publish": return (try bundles.publish(bytes, by: try XCTUnwrap(device)), Data())
         case "count": return try json(["count": 18])
         case "group-list": return try json(["capacity": 16, "entries": []])
-        case "claim": return (200, try JSONEncoder().encode(keys[body["id"] as! String]))
+        case "claim": return try bundles.claim(bytes)
         case "send":
             uploads.append(bytes)
+            if let recipient = body["recipient"] as? String, let status = refusals[recipient] { return (status, Data()) }
             if !messages.contains(where: { $0["deliveryID"] as? String == id }) {
                 var message = body
                 message["sender"] = device
@@ -68,6 +76,7 @@ private actor Mailbox {
             if newestOnly { return try json(["entries": Array(entries.prefix(1))]) }
             return try json(["entries": entries])
         case "fetch":
+            fetched.append(try XCTUnwrap(id))
             var message = try XCTUnwrap(messages.first { $0["deliveryID"] as? String == id })
             if malformed, id == messages.first?["deliveryID"] as? String {
                 message["packet"] = "!"
@@ -84,9 +93,74 @@ private actor Mailbox {
     }
 }
 
+/// Answers over HTTP, for what a closure can't stand in for: the time in the relay's answer.
+private final class LocalRelay: Sendable {
+    typealias Answer = @Sendable (URLRequest) async throws -> (Int, Data)
+    private let listener: NWListener
+
+    init(date: @escaping @Sendable () -> Date, answer: @escaping Answer) throws {
+        let parameters = NWParameters.tcp
+        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+        listener = try NWListener(using: parameters)
+        listener.newConnectionHandler = { connection in
+            connection.start(queue: .global())
+            Task {
+                defer { connection.cancel() }
+                let (status, data) = try await answer(Self.request(on: connection))
+                let format = DateFormatter()
+                format.locale = Locale(identifier: "en_US_POSIX")
+                format.timeZone = TimeZone(identifier: "GMT")
+                format.dateFormat = "EEE, dd MMM yyyy HH:mm:ss 'GMT'"
+                let head = "HTTP/1.1 \(status) Answer\r\nDate: \(format.string(from: date()))\r\n"
+                    + (status == 204 ? "" : "Content-Length: \(data.count)\r\n") + "Connection: close\r\n\r\n"
+                await withCheckedContinuation { done in
+                    connection.send(content: Data(head.utf8) + data, isComplete: true,
+                                    completion: .contentProcessed { _ in done.resume() })
+                }
+            }
+        }
+    }
+
+    func start() async throws -> Relay {
+        let (states, reached) = AsyncStream<NWListener.State>.makeStream()
+        listener.stateUpdateHandler = { reached.yield($0) }
+        listener.start(queue: .global())
+        for await state in states {
+            if case .ready = state { break }
+            if case .failed(let error) = state { throw error }
+        }
+        return try Relay(base: XCTUnwrap(URL(string: "http://127.0.0.1:\(XCTUnwrap(listener.port).rawValue)")))
+    }
+
+    func stop() { listener.cancel() }
+
+    private static func request(on connection: NWConnection) async throws -> URLRequest {
+        var bytes = Data()
+        while true {
+            bytes += try await withCheckedThrowingContinuation { (next: CheckedContinuation<Data, Error>) in
+                connection.receive(minimumIncompleteLength: 1, maximumLength: 1 << 20) { data, _, _, error in
+                    if let data { next.resume(returning: data) }
+                    else { next.resume(throwing: error ?? NWError.posix(.ECONNRESET)) }
+                }
+            }
+            guard let end = bytes.range(of: Data("\r\n\r\n".utf8)) else { continue }
+            let lines = String(decoding: bytes[..<end.lowerBound], as: UTF8.self).components(separatedBy: "\r\n")
+            var request = try URLRequest(url: XCTUnwrap(URL(string: "http://127.0.0.1" + lines[0].split(separator: " ")[1])))
+            for line in lines.dropFirst() {
+                let field = line.split(separator: ":", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
+                request.setValue(field[1], forHTTPHeaderField: field[0])
+            }
+            let length = request.value(forHTTPHeaderField: "Content-Length").flatMap { Int($0) } ?? 0
+            guard bytes.count - end.upperBound >= length else { continue }
+            request.httpBody = Data(bytes[end.upperBound...])
+            return request
+        }
+    }
+}
+
 @MainActor
 final class ExchangeTests: XCTestCase {
-    private let alice = UUID(), bob = UUID()
+    private let alice = UUID(), bob = UUID(), carol = UUID()
     private let mail = Mailbox()
     private var relay: Relay {
         get throws {
@@ -95,7 +169,7 @@ final class ExchangeTests: XCTestCase {
     }
 
     override func tearDown() async throws {
-        for id in [alice, bob] {
+        for id in [alice, bob, carol] {
             SecItemDelete([kSecClass: kSecClassGenericPassword, kSecAttrService: "Mirage.Vault",
                            kSecAttrAccount: id.uuidString] as CFDictionary)
             try? FileManager.default.removeItem(at: URL.applicationSupportDirectory.appending(path: id.uuidString))
@@ -197,6 +271,297 @@ final class ExchangeTests: XCTestCase {
         }
         let total = await mail.uploads.count
         XCTAssertEqual(total, uploads + 2)
+    }
+
+    // MARK: Deliveries that open and can't be read
+
+    /// Seals anything for someone, as a later build or a broken one might, and sends it like any other delivery.
+    private func post(_ content: Data, from sender: UUID, to peer: UUID, delivery: UUID, attachment: UUID? = nil,
+                      media: Data? = nil, issuedAt: Int64) async throws {
+        let (account, packet) = try await Vault(namespace: sender).transaction { state in
+            let account = try state.enrolled(), pin = try XCTUnwrap(state.contacts[peer]?.card.identityKey)
+            let engine = SignalEngine(id: account.card.id, records: state.records, pins: [peer: pin])
+            let packet = try engine.seal(content, to: peer)
+            state.records = try engine.records()
+            return (account, ControlPacket(packet))
+        }
+        let envelope = packet.delivery(to: peer, id: delivery, expiresAt: issuedAt + Snap.lifetimeMilliseconds,
+                                       attachment: attachment, bytes: media)
+        _ = try await relay.authenticated(account).post(.send, envelope, as: Empty.self)
+    }
+
+    private func replacing(_ old: String, with new: String, in content: Data) throws -> Data {
+        let text = String(decoding: content, as: UTF8.self), changed = text.replacingOccurrences(of: old, with: new)
+        XCTAssertNotEqual(changed, text)
+        return Data(changed.utf8)
+    }
+
+    /// It was fetched once, nothing failed, and its Signal message is spent.
+    private func assertSettled(_ delivery: UUID, from peer: UUID, _ name: String) async throws {
+        let envelope = await mail.uploads.compactMap { try? JSONDecoder().decode(Envelope.self, from: $0) }
+            .last { $0.deliveryID == delivery.relayID }
+        let packet = try XCTUnwrap(envelope.map { Packet(kind: $0.kind, bytes: $0.packet) })
+        for attempt in 1...2 {
+            do { try await sync(bob) } catch { XCTFail("\(name), sync \(attempt): \(error)") }
+            let fetched = await mail.fetched.filter { $0 == delivery.relayID }
+            XCTAssertEqual(fetched.count, 1, "\(name), sync \(attempt)")
+        }
+        let state = try await Vault(namespace: bob).inspect { state, _ in state }
+        XCTAssertTrue(state.history.isEmpty && state.attachmentIDs.isEmpty, name)
+        let engine = try SignalEngine(id: state.enrolled().card.id, records: state.records,
+                                      pins: [peer: XCTUnwrap(state.contacts[peer]?.card.identityKey)])
+        XCTAssertThrowsError(try engine.open(packet, from: peer), name) { XCTAssertTrue($0 is UnreadablePacket, name) }
+    }
+
+    func testATextThatOpensAndCannotBeReadIsSettledOnce() async throws {
+        let b = try await ready()
+        let a = try await Vault(namespace: alice).inspect { state, _ in try state.enrolled().card.id }
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        func text(body: String = "Hello", version: Int = 1, to recipient: UUID = b, lasting: Int64 = Snap.lifetimeMilliseconds,
+                  _ delivery: UUID) throws -> Data {
+            try JSONEncoder().encode(ChatPacket(version: version, deliveryID: delivery, senderID: a, recipientID: recipient,
+                                                issuedAt: now, expiresAt: now + lasting,
+                                                payload: .text(body: body, policy: .initial)))
+        }
+        let cases: [(String, (UUID) throws -> Data)] = [
+            ("no shape", { _ in Data("untyped".utf8) }),
+            ("unknown kind", { try self.replacing("\"text\"", with: "\"poll\"", in: text($0)) }),
+            ("later version", { try text(version: 2, $0) }),
+            ("blank", { try text(body: " \n", $0) }),
+            ("for someone else", { try text(to: UUID(), $0) }),
+            ("wrong lifetime", { try text(lasting: 1000, $0) }),
+            ("broken receipt", { _ in Data("mirage-snap-open-v1\0{}".utf8) })
+        ]
+        for (name, content) in cases {
+            let delivery = UUID()
+            try await post(content(delivery), from: alice, to: b, delivery: delivery, issuedAt: now)
+            try await assertSettled(delivery, from: a, name)
+        }
+        _ = try await Exchange(vault: Vault(namespace: alice), relay: relay).sendText("Still here", to: b, expectedPolicy: .initial)
+        try await sync(alice)
+        try await sync(bob)
+        let after = try await Vault(namespace: bob).inspect { state, _ in state }
+        XCTAssertEqual(after.history.values.map(\.content), [.text("Still here")])
+        // Remembered for as long as the relay lists them.
+        XCTAssertEqual(after.videoRejections.count, cases.count)
+        var later = after
+        _ = later.sweepVideoTransfers(at: now + Snap.lifetimeMilliseconds)
+        XCTAssertTrue(later.videoRejections.isEmpty)
+    }
+
+    func testAPhotoThatOpensAndCannotBeReadIsSettledOnce() async throws {
+        let b = try await ready()
+        let a = try await Vault(namespace: alice).inspect { state, _ in try state.enrolled().card.id }
+        let now = Int64(Date().timeIntervalSince1970 * 1000), image = try photo()
+        func snap(_ delivery: UUID, _ attachment: UUID, group: UUID? = nil) throws -> Data {
+            try JSONEncoder().encode(Snap(senderID: a, recipientID: b, issuedAt: now, digest: image.digest, key: image.key,
+                                          messageID: delivery, attachmentID: attachment, groupID: group))
+        }
+        let cases: [(String, (UUID, UUID) throws -> Data)] = [
+            ("no shape", { _, _ in Data("untyped".utf8) }),
+            ("unknown kind", { try self.replacing("\"once\"", with: "\"thrice\"", in: snap($0, $1)) }),
+            ("for a group", { try snap($0, $1, group: UUID()) })
+        ]
+        for (name, content) in cases {
+            let delivery = UUID(), attachment = UUID()
+            try await post(content(delivery, attachment), from: alice, to: b, delivery: delivery, attachment: attachment,
+                           media: image.ciphertext, issuedAt: now)
+            try await assertSettled(delivery, from: a, name)
+        }
+        _ = try await send(alice, to: b)
+        try await sync(alice)
+        try await sync(bob)
+        let after = try await Vault(namespace: bob).inspect { state, _ in state }
+        XCTAssertEqual(after.inbox.count, 1)
+    }
+
+    // They are good. They stay on the relay until this phone's clock is right.
+    func testATextAndAPhotoAreTriedAgainWhileTheClockIsSlow() async throws {
+        let b = try await ready()
+        _ = try await Exchange(vault: Vault(namespace: alice), relay: relay).sendText("Hello", to: b, expectedPolicy: .initial)
+        _ = try await send(alice, to: b)
+        try await sync(alice)
+        for attempt in 1...2 {
+            do {
+                try await sync(bob, now: Date() - 360)
+                XCTFail("Expected another try later")
+            } catch ChatPacket.Failure.wrongClock {}
+            let fetched = await mail.fetched.suffix(attempt * 2)
+            XCTAssertEqual(Set(fetched).count, 2)
+            XCTAssertEqual(fetched.count, attempt * 2)
+        }
+        try await sync(bob)
+        let state = try await Vault(namespace: bob).inspect { state, _ in state }
+        XCTAssertEqual(state.history.count, 2)
+        XCTAssertEqual(state.inbox.count, 1)
+    }
+
+    // MARK: Sending again
+
+    /// Alice's other friend, who never syncs here.
+    private func thirdFriend() async throws -> UUID {
+        let card = try await Pairing(vault: Vault(namespace: carol), relay: relay).enroll()
+        let pairing = Pairing(vault: try Vault(namespace: alice), relay: try relay)
+        try await pairing.verify(card, proof: .number(pairing.fingerprint(for: card).number))
+        try await Vault(namespace: alice).transaction { $0.contacts[card.id]?.remoteVerified = true }
+        try await sync(alice)
+        return card.id
+    }
+
+    func testAFriendWithoutRoomIsTriedLessAndLessWhileOthersAreNot() async throws {
+        let b = try await ready(), c = try await thirdFriend()
+        let sender = try Exchange(vault: Vault(namespace: alice), relay: relay)
+        var tried = [try await mail.attempts(for: b), try await mail.attempts(for: c)]
+        /// How many posts one sync makes for each of the two.
+        func posts(at date: Date) async throws -> [Int] {
+            let result = try await sender.syncAll(now: date)
+            XCTAssertNil(result.failure, "Nothing is wrong with the connection")
+            let now = [try await mail.attempts(for: b), try await mail.attempts(for: c)]
+            defer { tried = now }
+            return zip(now, tried).map(-)
+        }
+        for round in 1...2 {
+            await mail.refuse(b, with: 429)
+            var date = Date() + Double(round) * 2_000
+            let text = try await sender.sendText("Hello", to: b, expectedPolicy: .initial)
+            _ = try await sender.sendText("Hello", to: c, expectedPolicy: .initial)
+            var made = try await posts(at: date)
+            XCTAssertEqual(made, [1, 1])
+            _ = try await sender.sendText("One second later", to: c, expectedPolicy: .initial)
+            made = try await posts(at: date + 1)
+            XCTAssertEqual(made, [0, 1])
+            for wait in [2, 4, 8, 16, 32, 64, 128, 256, 300, 300] as [Double] {
+                made = try await posts(at: date + wait - 1)
+                XCTAssertEqual(made, [0, 0], "\(wait) seconds aren't over")
+                date += wait + 1
+                made = try await posts(at: date)
+                XCTAssertEqual(made, [1, 0], "\(wait) seconds are over")
+            }
+            var status = try await Vault(namespace: alice).inspect { state, _ in state.statuses[text]?.status }
+            XCTAssertEqual(status, .queued)
+            // It goes out, and the next refusal starts over.
+            await mail.refuse(b, with: nil)
+            made = try await posts(at: date + 301)
+            XCTAssertEqual(made, [1, 0])
+            status = try await Vault(namespace: alice).inspect { state, _ in state.statuses[text]?.status }
+            XCTAssertEqual(status, .sent)
+        }
+    }
+
+    func testAServerErrorWaitsTooAndALostConnectionDoesNot() async throws {
+        let b = try await ready(), start = Date()
+        let sender = try Exchange(vault: Vault(namespace: alice), relay: relay)
+        _ = try await sender.sendText("Hello", to: b, expectedPolicy: .initial)
+        let before = try await mail.attempts(for: b)
+        await mail.fail("send")
+        var result = try await sender.syncAll(now: start)
+        XCTAssertNotNil(result.failure, "The connection was lost")
+        await mail.refuse(b, with: 503)
+        result = try await sender.syncAll(now: start)
+        XCTAssertNotNil(result.failure, "It isn't only about this friend")
+        var made = try await mail.attempts(for: b) - before
+        XCTAssertEqual(made, 2)
+        result = try await sender.syncAll(now: start + 1)
+        made = try await mail.attempts(for: b) - before
+        XCTAssertEqual(made, 2)
+        // The clock went back meanwhile. No wait is longer than five minutes.
+        await mail.refuse(b, with: nil)
+        try await sync(alice, now: start - 3_600)
+        made = try await mail.attempts(for: b) - before
+        XCTAssertEqual(made, 3)
+    }
+
+    func testOnlyALostConnectionShowsAsOffline() async throws {
+        let b = try await ready(), lost = Mutex(false)
+        let relay = try Relay(base: URL(string: "https://test.invalid")!) { [mail] request in
+            if lost.withLock({ $0 }) { throw URLError(.notConnectedToInternet) }
+            return try await mail.respond(request)
+        }
+        let session = Session(vault: try Vault(namespace: alice), relay: relay, camera: Camera())
+        session.active = true
+        await session.refresh()
+        _ = try await session.exchange.sendText("Hello", to: b, expectedPolicy: .initial)
+        await mail.refuse(b, with: 429)
+        session.sync()
+        await session.syncing?.value
+        XCTAssertFalse(session.offline)
+        lost.withLock { $0 = true }
+        session.sync()
+        await session.syncing?.value
+        XCTAssertTrue(session.offline)
+    }
+
+    /// The live connection is up, so nothing else would sync for up to a minute.
+    func testARefusedMessageIsDueOnceItsWaitIsOver() async throws {
+        let b = try await ready(), start = Date(), clock = Mutex(start)
+        let relay = try Relay(base: URL(string: "https://test.invalid")!, transport: { [mail] in try await mail.respond($0) },
+                              listener: { _ in AsyncThrowingStream { $0.yield(.alive) } })
+        let session = Session(vault: try Vault(namespace: alice), relay: relay, camera: Camera(),
+                              wall: { clock.withLock { $0 } })
+        session.setActive(true)
+        defer { session.setActive(false) }
+        for _ in 0..<500 where !session.live || session.syncing != nil { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(session.live)
+        /// Sets the clock and syncs. Returns how often B was tried so far.
+        func sync(at seconds: Double) async throws -> Int {
+            clock.withLock { $0 = start + seconds }
+            session.sync()
+            await session.syncing?.value
+            XCTAssertFalse(session.offline)
+            return try await mail.attempts(for: b)
+        }
+        let before = try await sync(at: 0)
+        XCTAssertFalse(session.syncsSoon(at: start + 600), "Nothing waits")
+
+        // Refused until it waits five minutes, which leaves room for a slow Mac.
+        await mail.refuse(b, with: 429)
+        _ = try await session.exchange.sendText("Hello", to: b, expectedPolicy: .initial)
+        for round in 1...9 {
+            let tries = try await sync(at: Double(round) * 400)
+            XCTAssertEqual(tries, before + round)
+        }
+        XCTAssertFalse(session.syncsSoon(at: start + 3_600 + 299))
+        XCTAssertTrue(session.syncsSoon(at: start + 3_600 + 360))
+        // A new message, or news from the relay, doesn't move the moment.
+        _ = try await session.exchange.sendText("Hello?", to: b, expectedPolicy: .initial)
+        var tries = try await sync(at: 3_600 + 200)
+        XCTAssertEqual(tries, before + 9)
+        XCTAssertFalse(session.syncsSoon(at: start + 3_600 + 299))
+        XCTAssertTrue(session.syncsSoon(at: start + 3_600 + 360))
+
+        await mail.refuse(b, with: nil)
+        tries = try await sync(at: 3_600 + 360)
+        XCTAssertEqual(tries, before + 11)
+        XCTAssertFalse(session.syncsSoon(at: start + 7_200), "Everything went out")
+    }
+
+    func testAWrongClockIsNamedOnceWhenASendIsRefused() async throws {
+        let b = try await ready(), advice = "Check this iPhone’s date and time."
+        // How far the relay's clock is from this phone's, in seconds.
+        for (offset, expected) in [(360, advice), (-360, advice), (240, nil), (0, nil)] as [(Double, String?)] {
+            let local = try LocalRelay(date: { Date() + offset }) { [mail] in try await mail.respond($0) }
+            defer { local.stop() }
+            let session = Session(vault: try Vault(namespace: alice), relay: try await local.start(), camera: Camera())
+            session.active = true
+            await session.refresh()
+            // A clock that is only seen to be wrong is no reason to interrupt anyone.
+            session.sync()
+            await session.syncing?.value
+            XCTAssertFalse(session.offline, "\(offset)")
+            XCTAssertNil(session.alert, "\(offset)")
+
+            await mail.refuse(b, with: 409)
+            for alert in [expected, nil] {
+                let text = try await session.exchange.sendText("Hello", to: b, expectedPolicy: .initial)
+                session.sync()
+                await session.syncing?.value
+                XCTAssertEqual(session.alert, alert, "\(offset)")
+                let status = try await Vault(namespace: alice).inspect { state, _ in state.statuses[text]?.status }
+                XCTAssertEqual(status, .failed, "\(offset)")
+                session.alert = nil
+            }
+            await mail.refuse(b, with: nil)
+        }
     }
 
     func testDeletedAndLegacyPhotosNeverSendAnOpenReceipt() async throws {
@@ -313,7 +678,7 @@ final class ExchangeTests: XCTestCase {
             do {
                 try await sync(alice, now: Date() - 360)
                 XCTFail("Expected another try later")
-            } catch ChatPacket.Failure.invalidDescriptor {}
+            } catch ChatPacket.Failure.wrongClock {}
         }
         let kept = await mail.acks
         XCTAssertEqual(kept, acks)
@@ -632,9 +997,7 @@ final class ExchangeTests: XCTestCase {
     func testExhaustedRevisionCannotQueueInvalidPolicy() async throws {
         let b = try await ready()
         let vault = try Vault(namespace: alice)
-        try await vault.transaction { state in
-            state.merge(ChatPolicy(duration: .oneDay, revision: .max - 1, author: b), for: b)
-        }
+        try await vault.transaction { $0.contacts[b]?.policy = ChatPolicy(duration: .oneDay, revision: .max - 1, author: b) }
         do {
             _ = try await Exchange(vault: vault, relay: relay).setDuration(.never, for: b)
             XCTFail("Timer revision is exhausted")
@@ -644,6 +1007,40 @@ final class ExchangeTests: XCTestCase {
         XCTAssertEqual(state.policy(for: b).revision, .max - 1)
     }
 
+    /// Bob's phone sends whatever revision it likes. The timer on Alice's stays one that both can change.
+    func testTheTimerCanBeChangedWhateverRevisionAFriendSends() async throws {
+        let b = try await ready()
+        let left = try Vault(namespace: alice), right = try Vault(namespace: bob)
+        let a = try await left.inspect { state, _ in try state.enrolled().card.id }
+        func change(_ duration: ChatDuration, on phone: UUID, for peer: UUID) async throws -> ChatPolicy {
+            _ = try await Exchange(vault: Vault(namespace: phone), relay: relay).setDuration(duration, for: peer)
+            for next in [phone, phone == alice ? bob : alice] { try await sync(next) }
+            return try await left.inspect { state, _ in state.policy(for: b) }
+        }
+
+        try await right.transaction { $0.contacts[a]?.policy = ChatPolicy(duration: .never, revision: .max - 3, author: b) }
+        _ = try await send(bob, to: a, retention: .saved)
+        _ = try await Exchange(vault: right, relay: relay).sendText("Hi", to: a, expectedPolicy: right.inspect { state, _ in state.policy(for: a) })
+        let refused = try await change(.fiveMinutes, on: bob, for: a)
+        XCTAssertEqual(refused, .initial)
+        let received = try await left.inspect { state, _ in state.history.values.map(\.content) }
+        XCTAssertEqual(received.count, 2)
+        XCTAssertTrue(received.contains(.text("Hi")) && received.contains(.photo(retention: .saved, seconds: nil)))
+        let own = try await change(.oneHour, on: alice, for: b)
+        XCTAssertEqual(own, ChatPolicy(duration: .oneHour, revision: 1, author: a))
+
+        // The furthest step that counts, and then one from each side.
+        try await right.transaction { $0.contacts[a]?.policy = ChatPolicy(duration: .never, revision: 1 << 32, author: b) }
+        for (index, phone) in [bob, alice, bob].enumerated() {
+            let peer = phone == alice ? b : a, author = phone == alice ? a : b
+            let expected = ChatPolicy(duration: .sevenDays, revision: (1 << 32) + 1 + UInt64(index), author: author)
+            let changed = try await change(.sevenDays, on: phone, for: peer)
+            XCTAssertEqual(changed, expected)
+            let theirs = try await right.inspect { state, _ in state.policy(for: a) }
+            XCTAssertEqual(theirs, expected, "Both phones agree")
+        }
+    }
+
     func testTextRejectsChangedDeliveryAndPrematureExpiry() async throws {
         let b = try await ready()
         let vault = try Vault(namespace: alice)
@@ -651,19 +1048,24 @@ final class ExchangeTests: XCTestCase {
         let expiry = try await vault.transaction { try XCTUnwrap($0.contacts[b]?.outbox.first?.expiresAt) }
         try await sync(alice)
         let before = await mail.acks
+        var now = Date()
         for (delivery, deadline) in [(UUID(), expiry), (id, expiry - 300_001), (id, expiry + 1)] {
             await mail.changeNewest(id: delivery, expiry: deadline)
-            do {
-                try await sync(bob)
-                XCTFail("Invalid delivery metadata should be rejected")
-            } catch ChatPacket.Failure.invalidDescriptor {}
+            for attempt in 1...2 {
+                let fetched = await mail.fetched.count
+                try await sync(bob, now: now)
+                let after = await mail.fetched.count
+                XCTAssertEqual(after, fetched + (attempt == 1 ? 1 : 0), "It waits before it's downloaded again")
+            }
+            now += 301
         }
         let acks = await mail.acks
         XCTAssertEqual(acks, before)
         let invalid = try await Vault(namespace: bob).transaction { $0 }
         XCTAssertTrue(invalid.history.isEmpty)
+        // The session hadn't moved, so the message still opens once the relay has it right.
         await mail.changeNewest(id: id, expiry: expiry - 300_000)
-        try await sync(bob)
+        try await sync(bob, now: now)
         let received = try await Vault(namespace: bob).transaction { $0 }
         XCTAssertEqual(received.history.values.map(\.content), [.text("bound")])
     }
@@ -784,7 +1186,7 @@ final class ExchangeTests: XCTestCase {
         let swappedPhotoCount = try await Vault(namespace: bob).transaction { $0.inbox.count }
         XCTAssertEqual(swappedPhotoCount, 0)
         await mail.swap(nil)
-        try await sync(bob)
+        try await sync(bob, now: Date() + 61)
         let count = try await Vault(namespace: bob).transaction { $0.inbox.count }
         XCTAssertEqual(count, 1)
     }

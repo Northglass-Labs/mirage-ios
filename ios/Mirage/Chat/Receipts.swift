@@ -185,6 +185,8 @@ struct Quote: View {
             } else if let picture {
                 Image(decorative: picture, scale: 1).resizable().scaledToFill()
                     .frame(width: 42, height: 42).clipShape(RoundedRectangle(cornerRadius: 7))
+                    // Not where it hangs over, unseen.
+                    .contentShape(Rectangle())
                     .padding(.vertical, 5)
             }
             Spacer(minLength: 0)
@@ -194,14 +196,14 @@ struct Quote: View {
         .background(bright ? Color.black.opacity(0.13) : .primary.opacity(0.1), in: RoundedRectangle(cornerRadius: 10))
         .clipShape(RoundedRectangle(cornerRadius: 10))
         .accessibilityElement(children: .combine)
-        .task(id: PictureID(item: original?.id, generation: session.viewer.generation, seen: original?.isUnread == false)) {
+        .task(id: PictureID(item: original?.id, visit: session.viewer.visit, seen: original?.isUnread == false)) {
             await load()
         }
     }
 
     private struct PictureID: Hashable {
         let item: UUID?
-        let generation: UUID
+        let visit: UUID
         let seen: Bool
     }
 

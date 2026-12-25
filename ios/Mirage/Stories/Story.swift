@@ -99,7 +99,8 @@ struct Story: Codable, Equatable, Identifiable, Sendable {
 
 /// These stay on this iPhone.
 struct StorySettings: Codable, Equatable, Sendable {
-    /// Friends who don't get your stories. Everybody else does, new friends too.
+    /// Friends who don't get your stories, and people who didn't when they were friends. Everybody else does,
+    /// new friends too.
     var excluded: Set<UUID> = []
     /// You don't tell when you view stories, and don't see who viewed yours.
     var hidesViews = false
@@ -140,7 +141,8 @@ extension LocalState {
         return stories.values.map(\.expiresAt).min()
     }
 
-    /// Everything between these two people goes, on this phone only.
+    /// Everything between these two people goes, on this phone only. Someone who was left out stays left out,
+    /// in case they are added again.
     mutating func removeStories(with peer: UUID, now: Int64) {
         for (asset, story) in stories {
             if story.author == peer { removeStory(asset, now: now) }
@@ -150,6 +152,5 @@ extension LocalState {
                 dropFromStory(asset, peer)
             }
         }
-        storySettings.excluded.remove(peer)
     }
 }

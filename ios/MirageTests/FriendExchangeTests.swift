@@ -11,6 +11,7 @@ private actor FriendInbox {
     private var legacy: Set<String> = []
     private var failures: Set<String> = []
     private var capacity = 100
+    private var bundles = RelayBundles()
     private(set) var fetched: [String] = []
     private(set) var acknowledged: [String] = []
     private(set) var uploads: [Data] = []
@@ -37,7 +38,10 @@ private actor FriendInbox {
         let id = body["deliveryID"] as? String
         switch request.url?.lastPathComponent {
         case "count": return (200, Data(#"{"count":12}"#.utf8))
-        case "group-list": return (200, Data(#"{"entries":[],"capacity":16}"#.utf8))
+        case "publish": return (try bundles.publish(data, by: device), Data())
+        case "group-list":
+            if failures.remove("groups") != nil { return (503, Data()) }
+            return (200, Data(#"{"entries":[],"capacity":16}"#.utf8))
         case "send":
             uploads.append(data)
             if failures.remove("beforeStore") != nil { throw URLError(.timedOut) }
@@ -95,13 +99,17 @@ final class FriendExchangeTests: XCTestCase {
 
     private func pairing(_ phone: GroupPhone) -> Pairing { Pairing(vault: phone.vault, relay: phone.relay) }
 
+    /// Returns when the first wait ends.
+    @discardableResult
     private func sync(_ phone: GroupPhone, vault: Vault? = nil, date: Date = Date(),
-                      fetching: @escaping @Sendable () async throws -> Void = {}) async throws {
+                      fetching: @escaping @Sendable () async throws -> Void = {}) async throws -> Date? {
         let relay = try Relay(base: phone.relay.base) { [inbox] request in
             if request.url?.lastPathComponent == "fetch" { try await fetching() }
             return try await inbox.respond(request)
         }
-        try await Exchange(vault: vault ?? phone.vault, relay: relay).sync(now: date)
+        let result = try await Exchange(vault: vault ?? phone.vault, relay: relay).syncAll(now: date)
+        if let failure = result.failure { throw failure }
+        return result.resend
     }
 
     private func request(_ issuer: GroupPhone, _ requester: GroupPhone) async throws -> FriendDelivery {
@@ -130,7 +138,8 @@ final class FriendExchangeTests: XCTestCase {
         await inbox.add(legacy, legacy: true)
         let noise = (0..<8).map { _ in junk() }
         for item in noise { await inbox.add(item) }
-        try await sync(issuer)
+        await inbox.fail("groups")
+        do { try await sync(issuer); XCTFail("The groups are unknown") } catch Relay.Failure.status(503) {}
         let withoutInvite = await inbox.fetched
         XCTAssertTrue(withoutInvite.isEmpty)
 
@@ -157,8 +166,10 @@ final class FriendExchangeTests: XCTestCase {
         let next = try await issuer.state()
         XCTAssertEqual(next.pendingFriendRequests?[add.requestID]?.name, "Avery")
         XCTAssertEqual(next.contacts[requester.id]?.canSend, false)
-        let acks = await inbox.acknowledged
-        XCTAssertEqual(acks, [chat.relayID, add.deliveryID.relayID])
+        // What turned out not to be a request is gone. Anyone may still use the link, so nobody is muted.
+        let acks = await inbox.acknowledged, mutes = await inbox.mutes
+        XCTAssertEqual(acks, [chat.relayID] + noise.map(\.deliveryID) + [add.deliveryID.relayID])
+        XCTAssertTrue(mutes.isEmpty)
     }
 
     func testUnknownVideosAreExcludedFromPacketOnlyFriendScan() async throws {
@@ -243,7 +254,204 @@ final class FriendExchangeTests: XCTestCase {
         let accepted = try await issuer.state()
         XCTAssertEqual(accepted.pendingFriendRequests?[add.requestID]?.requester, requester.card)
         let acks = await inbox.acknowledged
-        XCTAssertEqual(acks, [add.deliveryID.relayID])
+        XCTAssertEqual(acks, [id.relayID, add.deliveryID.relayID])
+    }
+
+    func testARequestWaitsForSomeoneWithoutRoomWhileAnotherGoesOut() async throws {
+        let (_, full, other, requester) = try await GroupMailbox().phones(namespaces)
+        for issuer in [full, other] {
+            let url = try await pairing(issuer).issueLink(now: now)
+            try await pairing(requester).request(pairing(requester).previewLink(url, now: now), name: "Avery")
+        }
+        await inbox.add(fromStranger(to: full))
+        await inbox.limit(1)
+        let start = Date()
+        /// How often each of the two was tried, and who still waits.
+        func requests(at seconds: Double, next: Int?) async throws -> ([Int], [UUID]) {
+            // Throws if this looks like a lost connection.
+            let resend = try await sync(requester, date: start + seconds)
+            assertClose(resend.map { Int($0.timeIntervalSince(start + seconds)) }, next, "\(seconds)")
+            let sent = try await inbox.uploads.map { try JSONDecoder().decode(Envelope.self, from: $0).recipient }
+            return ([full, other].map { phone in sent.count { $0 == phone.id.relayID } },
+                    try await requester.state().friendOutbox.values.map(\.peer.id))
+        }
+        for (seconds, tries, next) in [(0.0, 1, 2), (1, 1, 1), (20, 2, 4), (21, 2, 3)] {
+            let (made, waiting) = try await requests(at: seconds, next: next)
+            XCTAssertEqual(made, [tries, 1], "\(seconds)")
+            XCTAssertEqual(waiting, [full.id], "\(seconds)")
+        }
+        await inbox.limit(2)
+        let (made, waiting) = try await requests(at: 40, next: nil)
+        XCTAssertEqual(made, [3, 1])
+        XCTAssertTrue(waiting.isEmpty)
+    }
+
+    // MARK: Strangers
+
+    private func fromStranger(_ sender: UUID = UUID(), to phone: GroupPhone, media: Bool = false) -> Envelope {
+        Envelope(deliveryID: UUID().relayID, recipient: phone.id.relayID, expiresAt: now + 86_400_000, kind: 3, packet: Data([1]),
+                 attachmentID: media ? UUID().relayID : nil, ciphertext: media ? Data(repeating: 0, count: 30) : nil,
+                 sender: sender.relayID)
+    }
+
+    func testWhatAStrangerSentIsThrownAwayAndTheyAreMutedForADay() async throws {
+        let (_, phone, _, _) = try await GroupMailbox().phones(namespaces)
+        let stranger = UUID(), start = Date()
+        let text = fromStranger(stranger, to: phone), photo = fromStranger(stranger, to: phone, media: true)
+        let legacy = fromStranger(to: phone)
+        for item in [text, photo] { await inbox.add(item) }
+        await inbox.add(legacy, legacy: true)
+        for _ in 1...2 { try await sync(phone, date: start) }
+        var acks = await inbox.acknowledged, mutes = await inbox.mutes
+        let fetched = await inbox.fetched
+        XCTAssertEqual(Set(acks), [text.deliveryID, photo.deliveryID], "An older relay doesn't say enough about the third")
+        XCTAssertEqual(fetched, [text.deliveryID], "Nobody downloads a stranger's photo")
+        XCTAssertEqual(mutes, [[]])
+
+        try await sync(phone, date: start + 86_300)
+        mutes = await inbox.mutes
+        XCTAssertEqual(mutes, [[]])
+        try await sync(phone, date: start + 86_410)
+        mutes = await inbox.mutes
+        XCTAssertEqual(mutes, [[], nil])
+        acks = await inbox.acknowledged
+        XCTAssertEqual(acks.count, 2)
+    }
+
+    func testNothingIsThrownAwayUnlessTheGroupsAreKnown() async throws {
+        let (_, phone, _, _) = try await GroupMailbox().phones(namespaces)
+        let items = [fromStranger(to: phone), fromStranger(to: phone, media: true)]
+        for item in items { await inbox.add(item) }
+        for _ in 1...2 {
+            await inbox.fail("groups")
+            do { try await sync(phone); XCTFail("The groups are unknown") } catch Relay.Failure.status(503) {}
+        }
+        var acks = await inbox.acknowledged
+        let fetched = await inbox.fetched, mutes = await inbox.mutes
+        XCTAssertTrue(acks.isEmpty && fetched.isEmpty && mutes.isEmpty)
+        try await sync(phone)
+        acks = await inbox.acknowledged
+        XCTAssertEqual(Set(acks), Set(items.map(\.deliveryID)))
+    }
+
+    func testALostAcknowledgementOfWhatAStrangerSentIsRepeatedWithoutAnotherFetch() async throws {
+        let (_, phone, _, _) = try await GroupMailbox().phones(namespaces)
+        let item = fromStranger(to: phone)
+        await inbox.add(item)
+        await inbox.fail("ack")
+        do { try await sync(phone); XCTFail("Lost acknowledgement") } catch URLError.timedOut {}
+        try await sync(phone)
+        let acks = await inbox.acknowledged, fetched = await inbox.fetched, mutes = await inbox.mutes
+        XCTAssertEqual(acks, [item.deliveryID, item.deliveryID])
+        XCTAssertEqual(fetched, [item.deliveryID])
+        XCTAssertEqual(mutes, [[]])
+    }
+
+    // The link was made before this phone's clock went back, so for now it looks unused and unusable.
+    func testARequestIsKeptWhileTheClockIsWrong() async throws {
+        let (_, issuer, requester, _) = try await GroupMailbox().phones(namespaces)
+        let add = try await request(issuer, requester)
+        try await sync(requester)
+        try await sync(issuer, date: Date() - 360)
+        let acks = await inbox.acknowledged, mutes = await inbox.mutes
+        XCTAssertTrue(acks.isEmpty && mutes.isEmpty)
+        try await sync(issuer)
+        let state = try await issuer.state()
+        XCTAssertEqual(state.pendingFriendRequests?[add.requestID]?.requester, requester.card)
+    }
+
+    // They scanned this phone's card and compared numbers. Its owner is about to do the same.
+    func testAComparisonFromSomeoneNotAddedYetIsKept() async throws {
+        let (_, issuer, requester, _) = try await GroupMailbox().phones(namespaces)
+        func compare(_ phone: GroupPhone, with peer: GroupPhone) async throws {
+            try await pairing(phone).addFriend(peer.card, name: nil)
+            let number = try await pairing(phone).fingerprint(for: peer.card).number
+            try await pairing(phone).verify(peer.card, proof: .number(number))
+        }
+        try await compare(requester, with: issuer)
+        try await sync(requester)
+        for _ in 1...3 { try await sync(issuer) }
+        let acks = await inbox.acknowledged, fetched = await inbox.fetched, mutes = await inbox.mutes
+        XCTAssertTrue(acks.isEmpty && mutes.isEmpty)
+        XCTAssertEqual(fetched.count, 1, "It waits before it's looked at again")
+        try await compare(issuer, with: requester)
+        try await sync(issuer)
+        let state = try await issuer.state()
+        XCTAssertEqual(state.contacts[requester.id]?.canSend, true, "And no longer, once they are added")
+    }
+
+    /// Its clock was ten hours ahead. One of the two compared numbers, the other wrote to a group.
+    func testWhatSomeoneUnknownSentIsLookedAtAgainOnceTheClockIsSetBack() async throws {
+        let (_, issuer, requester, _) = try await GroupMailbox().phones(namespaces)
+        try await pairing(requester).addFriend(issuer.card, name: nil)
+        let number = try await pairing(requester).fingerprint(for: issuer.card).number
+        try await pairing(requester).verify(issuer.card, proof: .number(number))
+        try await sync(requester)
+        var text = fromStranger(to: issuer)
+        let sender = GroupMember(card: requester.card, period: UUID()), recipient = GroupMember(card: issuer.card, period: UUID())
+        text.group = GroupReceipt(groupID: UUID(), revision: 1, sender: GroupParticipant(sender), messageID: UUID(),
+                                  expiresAt: text.expiresAt, expectedPolicy: nil, verificationPeer: nil,
+                                  recipient: GroupParticipant(recipient), deliveryID: UUID(), digest: Data(count: 32))
+        await inbox.add(text)
+        let start = Date()
+        for (date, expected) in [(start + 36_000, 2), (start + 36_001, 2), (start, 4), (start + 1, 4)] {
+            try await sync(issuer, date: date)
+            let fetched = await inbox.fetched, acks = await inbox.acknowledged
+            XCTAssertEqual(fetched.count, expected, "\(date.timeIntervalSince(start)) s")
+            XCTAssertEqual(Set(fetched).count, 2)
+            XCTAssertTrue(acks.isEmpty)
+        }
+    }
+
+    // Added in person, but the numbers aren't compared yet. They already count this phone as a friend.
+    func testAFriendWhoIsNotComparedYetIsNoStranger() async throws {
+        let (friend, phone, _, _) = try await GroupMailbox().phones(namespaces)
+        let known = try await phone.vault.transaction { state in
+            defer { state.contacts[friend.id] = Contact(card: friend.card, isFriend: true) }
+            return state.contacts[friend.id]
+        }
+        _ = try await pairing(phone).issueLink(now: now)
+        let photo = try PhotoCodec.prepare(SyntheticScenario.jpeg(), framing: CGSize(width: 1, height: 1))
+        _ = try await friend.exchange.sendText("Hello", to: phone.id, expectedPolicy: .initial)
+        _ = try await friend.exchange.send(photo, to: phone.id, seconds: nil, retention: .once)
+        try await sync(friend)
+        for _ in 1...2 { try await sync(phone) }
+        let acks = await inbox.acknowledged, mutes = await inbox.mutes
+        XCTAssertTrue(acks.isEmpty && mutes.isEmpty)
+        try await phone.vault.transaction { $0.contacts[friend.id] = known }
+        try await sync(phone)
+        let state = try await phone.state()
+        XCTAssertEqual(state.history.count, 2)
+    }
+
+    func testANewLinkLetsStrangersRingAgain() async throws {
+        let (_, issuer, requester, _) = try await GroupMailbox().phones(namespaces)
+        // Their request came through a link that was cancelled meanwhile.
+        _ = try await request(issuer, requester)
+        let cancelled = try await issuer.state()
+        try await pairing(issuer).cancelLink(id: XCTUnwrap(cancelled.friendInvites?.keys.first), now: now)
+        try await sync(requester)
+        try await sync(issuer)
+        var mutes = await inbox.mutes
+        XCTAssertEqual(mutes, [[]])
+        let muted = try await issuer.state()
+        XCTAssertNil(muted.contacts[requester.id])
+        _ = try await pairing(issuer).issueLink(now: now)
+        try await sync(issuer)
+        mutes = await inbox.mutes
+        XCTAssertEqual(mutes, [[], nil])
+    }
+
+    func testRemovedFriendsComeBeforeStrangersInTheRelaysLimit() async throws {
+        let (friend, phone, _, _) = try await GroupMailbox().phones(namespaces)
+        try await pairing(phone).removeFriend(friend.card)
+        var state = try await phone.state()
+        let strangers = (0..<1_100).map { _ in UUID() }
+        for (offset, stranger) in strangers.enumerated() { state.muteStranger(stranger, now: now + Int64(offset)) }
+        let silenced = state.silencedPeople
+        XCTAssertEqual(silenced.count, 1_000)
+        XCTAssertEqual(silenced[friend.id], [])
+        XCTAssertEqual(Set(silenced.keys).subtracting([friend.id]), Set(strangers.suffix(999)))
     }
 
     func testCancelledRequestFromVerifiedFriendLeavesChatUsable() async throws {
@@ -344,9 +552,7 @@ final class FriendExchangeTests: XCTestCase {
             XCTAssertEqual(interrupted.statuses[id]?.status, .queued)
         }
 
-        do {
-            try await sync(requester, vault: Vault(namespace: requester.namespace))
-        } catch Relay.Failure.status(429) {}
+        try await sync(requester, vault: Vault(namespace: requester.namespace))
         let waiting = try await requester.state()
         XCTAssertTrue(waiting.friendOutbox.isEmpty)
         XCTAssertEqual(waiting.statuses[id]?.status, .queued)
@@ -355,7 +561,7 @@ final class FriendExchangeTests: XCTestCase {
         XCTAssertEqual(linked.contacts[requester.id]?.connectedByLink, true)
         XCTAssertTrue(linked.history.isEmpty)
 
-        try await sync(requester)
+        try await sync(requester, date: Date() + 3)
         try await sync(issuer)
         let delivered = try await issuer.state()
         XCTAssertEqual(delivered.history.values.map(\.content), [.text("After approval")])
@@ -379,7 +585,7 @@ final class FriendExchangeTests: XCTestCase {
         do { try await sync(requester); XCTFail("Expected lost upload") } catch URLError.timedOut {}
         let number = try await pairing(requester).fingerprint(for: issuer.card).number
         try await pairing(requester).verify(issuer.card, proof: .number(number))
-        do { try await sync(requester) } catch Relay.Failure.status(429) {}
+        try await sync(requester)
         let waiting = try await requester.state()
         XCTAssertTrue(waiting.friendOutbox.isEmpty)
         XCTAssertEqual(waiting.contacts[issuer.id]?.outbox.first?.isConfirmation, true)
@@ -417,7 +623,7 @@ final class FriendExchangeTests: XCTestCase {
         try await issuer.sync()
         let connected = try await issuer.state()
         XCTAssertEqual(connected.contacts[requester.id]?.connectedByLink, true)
-        do { try await requester.sync() } catch Relay.Failure.status(429) {}
+        try await requester.sync()
         try await issuer.sync()
         try await requester.sync(now: Date().addingTimeInterval(61))
         try await issuer.sync()
@@ -562,7 +768,7 @@ final class FriendExchangeTests: XCTestCase {
         XCTAssertFalse(state.records.hasSession(with: requester.id))
     }
 
-    func testCancellationDuringFetchCannotClaimOrAcknowledge() async throws {
+    func testARequestIsUnwantedOnceItsLinkIsCancelledDuringTheFetch() async throws {
         let (_, issuer, requester, _) = try await GroupMailbox().phones(namespaces)
         let add = try await request(issuer, requester)
         await inbox.add(envelope(add))
@@ -574,8 +780,9 @@ final class FriendExchangeTests: XCTestCase {
         XCTAssertTrue(state.friendInvites?.isEmpty == true)
         XCTAssertNil(state.contacts[requester.id])
         XCTAssertFalse(state.records.hasSession(with: requester.id))
+        XCTAssertNil(state.pendingFriendRequests?[add.requestID])
         let acks = await inbox.acknowledged
-        XCTAssertTrue(acks.isEmpty)
+        XCTAssertEqual(acks, [add.deliveryID.relayID])
     }
 
     func testChangedPrekeySuspendsAPendingRequestWithoutReplacingItsPin() async throws {
@@ -784,6 +991,186 @@ final class FriendExchangeTests: XCTestCase {
         for phone in [issuer, requester] { try await sync(phone) }
         let confirmed = try await issuer.state()
         XCTAssertEqual(confirmed.friendWaits?.isEmpty, true)
+    }
+
+    /// They asked by a link, got no answer, and have a new link now.
+    func testAFriendRequestClaimsANewBundleAfter30DaysWithoutAnAnswer() async throws {
+        let mail = GroupMailbox(), (_, issuer, requester, other) = try await mail.phones(namespaces)
+        for (phone, age, answered, claims) in [(requester, tooLongUnanswered, false, [false]),
+                                               (other, 400 * 86_400, true, [])] as [(GroupPhone, TimeInterval, Bool, [Bool])] {
+            _ = try await request(issuer, phone)
+            // Nothing is left of that request but the contact and the session.
+            _ = try await phone.vault.transaction { $0.sweepPhotos(at: Date() + 35 * 86_400) }
+            let left = try await phone.state()
+            XCTAssertTrue(left.friendOutbox.isEmpty && left.records.hasSession(with: issuer.id))
+            try await phone.vault.startSession(with: issuer.vault, age, answered: answered)
+
+            let before = await mail.bundles.claims.count
+            _ = try await request(issuer, phone)
+            let asked = try await mail.bundles.asked(since: before)
+            XCTAssertEqual(asked, claims)
+            try await sync(phone)
+            try await sync(issuer)
+            let requests = try await issuer.state().pendingFriendRequests?.values.map(\.requester.id) ?? []
+            XCTAssertTrue(requests.contains(phone.id))
+        }
+    }
+
+    /// The issuer asked them by a link over 30 days ago and heard nothing. Now they ask.
+    func testAnAnswerClaimsANewBundleWhenTheOldSessionCanNoLongerSeal() async throws {
+        let mail = GroupMailbox(), (_, issuer, first, second) = try await mail.phones(namespaces)
+        for (requester, approve) in [(first, true), (second, false)] {
+            try await issuer.vault.transaction { $0.observe(requester.card) }
+            let add = try await request(issuer, requester)
+            try await issuer.vault.receive(add, from: requester.vault)
+            let before = try await issuer.state(), review = try XCTUnwrap(before.pendingFriendRequests?[add.requestID]?.reviewID)
+            await mail.useUpKeys(of: requester.id)
+            do {
+                try await pairing(issuer).decide(review, approve: approve)
+                XCTFail("They had no bundle")
+            } catch Relay.Failure.status(409) {}
+            let after = try await issuer.state()
+            XCTAssertEqual(after.pendingFriendRequests, before.pendingFriendRequests, "It can still be decided")
+            XCTAssertEqual(after.records, before.records)
+
+            let bundle = try await requester.vault.transaction { state in
+                let engine = SignalEngine(id: requester.id, records: state.records, pins: [:]), bundle = try engine.bootstrap()
+                state.records = try engine.records()
+                return bundle
+            }
+            await mail.replaceKeys(of: requester.id, with: [bundle])
+            let claims = await mail.bundles.claims.count
+            try await pairing(issuer).decide(review, approve: approve)
+            let asked = try await mail.bundles.asked(since: claims)
+            XCTAssertEqual(asked, [false])
+            for phone in [issuer, requester, issuer] { try await sync(phone) }
+            let (one, other) = (try await issuer.state(), try await requester.state())
+            XCTAssertEqual(other.pendingFriendRequests?.isEmpty, true, "The answer arrived")
+            XCTAssertEqual(other.contacts[issuer.id]?.canSend, approve)
+            XCTAssertEqual(one.contacts[requester.id]?.canSend, approve)
+            XCTAssertEqual(one.friendWaits?.isEmpty ?? true, true)
+        }
+    }
+
+    /// Nothing comes of either, whatever bundle this phone gets.
+    func testADecisionThatCannotBeMadeClaimsNoBundle() async throws {
+        let mail = GroupMailbox(), (_, issuer, first, second) = try await mail.phones(namespaces)
+        for (requester, isExpired) in [(first, true), (second, false)] {
+            try await issuer.vault.transaction { $0.observe(requester.card) }
+            let add = try await request(issuer, requester)
+            try await issuer.vault.receive(add, from: requester.vault)
+            let review = try await issuer.vault.transaction { state in
+                let request = try XCTUnwrap(state.pendingFriendRequests?[add.requestID]), review = try XCTUnwrap(request.reviewID)
+                if isExpired {
+                    let invite = try XCTUnwrap(state.friendInvites?[review]), day: Int64 = 86_400_000
+                    state.friendInvites?[review] = FriendInvite(
+                        id: review, issuer: invite.issuer, challengeDigest: invite.challengeDigest,
+                        issuedAt: invite.issuedAt - day, expiresAt: invite.expiresAt - day, label: nil)
+                    state.pendingFriendRequests?[request.id] = PendingFriendRequest(
+                        id: request.id, inviteID: review, issuer: request.issuer, requester: request.requester,
+                        peerGeneration: request.peerGeneration, challengeDigest: request.challengeDigest,
+                        issuedAt: request.issuedAt - day, expiresAt: request.expiresAt - day, name: request.name)
+                } else {
+                    state.contacts[requester.id] = Contact(card: requester.card)
+                }
+                return review
+            }
+            let before = await mail.bundles.claims.count, state = try await issuer.state()
+            do {
+                try await pairing(issuer).decide(review, approve: true)
+                XCTFail("Decided")
+            } catch Pairing.Failure.invalidInvite { XCTAssertTrue(isExpired) }
+            catch Pairing.Failure.identityChanged { XCTAssertFalse(isExpired) }
+            let asked = try await mail.bundles.asked(since: before), after = try await issuer.state()
+            XCTAssertEqual(asked, [])
+            XCTAssertEqual(after.pendingFriendRequests, state.pendingFriendRequests)
+        }
+    }
+
+    /// While this phone can't read a session, no new one may take its place. A claim would only use up their bundle.
+    func testNobodyIsAskedForABundleThatADamagedSessionWouldWaste() async throws {
+        let mail = GroupMailbox(), (friend, issuer, requester, other) = try await mail.phones(namespaces)
+        let number = try await pairing(friend).fingerprint(for: issuer.card).number
+        try await friend.vault.startSession(with: issuer.vault, 3600)
+
+        try await other.vault.transaction { $0.observe(issuer.card) }
+        try await other.vault.startSession(with: issuer.vault, 3600)
+        let url = try await pairing(issuer).issueLink(now: now), link = try await pairing(other).previewLink(url, now: now)
+
+        try await issuer.vault.transaction { $0.observe(requester.card) }
+        let add = try await request(issuer, requester)
+        try await issuer.vault.receive(add, from: requester.vault)
+        let waiting = try await issuer.state(), review = try XCTUnwrap(waiting.pendingFriendRequests?[add.requestID]?.reviewID)
+
+        let actions: [(String, GroupPhone, (Pairing) async throws -> Void)] = [
+            ("compare", friend, { try await $0.verify(issuer.card, proof: .number(number)) }),
+            ("send the comparison again", friend, { try await $0.resend(issuer.card) }),
+            ("ask", other, { try await $0.request(link, name: "Avery") }),
+            ("approve", issuer, { try await $0.decide(review, approve: true) }),
+            ("decline", issuer, { try await $0.decide(review, approve: false) }),
+        ]
+        for (name, phone, action) in actions {
+            let intact = try await phone.state().records
+            try await phone.vault.transaction { $0.records = try intact.damaged() }
+            let before = await mail.bundles.claims.count, state = try await phone.state()
+            do {
+                try await action(pairing(phone))
+                XCTFail(name)
+            } catch let error { XCTAssertFalse(error is Pairing.Failure || error is Relay.Failure, "\(name): \(error)") }
+            let asked = try await mail.bundles.asked(since: before), after = try await phone.state()
+            XCTAssertEqual(asked, [], name)
+            XCTAssertEqual(after.records, state.records, name)
+            XCTAssertEqual(after.pendingFriendRequests, state.pendingFriendRequests, name)
+            try await phone.vault.transaction { $0.records = intact }
+        }
+        // The number is still what counts first.
+        let intact = try await friend.state().records
+        try await friend.vault.transaction { $0.records = try intact.damaged() }
+        do { try await pairing(friend).verify(issuer.card, proof: .number("1")); XCTFail("Wrong number") }
+        catch Pairing.Failure.invalidProof {}
+    }
+
+    /// The request arrives through the bundle that others were given as well.
+    func testAFriendRequestFallsBackToTheirLastResortBundle() async throws {
+        let mail = GroupMailbox(), (_, issuer, first, second) = try await mail.phones(namespaces)
+        func ask(_ requester: GroupPhone) async throws -> [Bool] {
+            let before = await mail.bundles.claims.count
+            var failure: Error?
+            do { _ = try await request(issuer, requester) } catch { failure = error }
+            let asked = try await mail.bundles.asked(since: before)
+            if let failure {
+                guard case Relay.Failure.status(409) = failure else { throw failure }
+                let state = try await requester.state()
+                XCTAssertTrue(state.friendOutbox.isEmpty && !state.records.hasSession(with: issuer.id))
+            }
+            return asked
+        }
+        await mail.useUpKeys(of: issuer.id)
+        var asked = try await ask(first)
+        XCTAssertEqual(asked, [false, true], "They have published none")
+        try await pairing(issuer).publishKeys(clock: SyncTime(Date()))
+        await mail.setOlder(true)
+        asked = try await ask(first)
+        XCTAssertEqual(asked, [false, true], "This relay knows none")
+        await mail.setOlder(false)
+        for (count, requester) in [first, second].enumerated() {
+            asked = try await ask(requester)
+            XCTAssertEqual(asked, [false, true])
+            try await sync(requester)
+            try await sync(issuer)
+            let requests = try await issuer.state().pendingFriendRequests?.values.map(\.requester.id) ?? []
+            XCTAssertEqual(Set(requests), Set([first, second].prefix(count + 1).map(\.id)))
+        }
+    }
+
+    func testAFriendRequestTakesAnOrdinaryBundleWhileThereIsOne() async throws {
+        let mail = GroupMailbox(), (_, issuer, first, second) = try await mail.phones(namespaces)
+        try await pairing(issuer).publishKeys(clock: SyncTime(Date()))
+        _ = try await request(issuer, first)
+        await mail.setOlder(true)
+        _ = try await request(issuer, second)
+        let asked = try await mail.bundles.asked()
+        XCTAssertEqual(asked, [false, false])
     }
 
     func testMessagesSentWhileANewRequestIsDecidedArriveOnceItIsApproved() async throws {

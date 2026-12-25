@@ -212,7 +212,8 @@ extension Session {
         stories.close()
         page = .chats
         // A friend request waits at the top of Chats.
-        if !known { path = [] }
-        else if path != [.conversation(thread)] { path = [.conversation(thread)] }
+        guard known else { return path = [] }
+        if path != [.conversation(thread)] { path = [.conversation(thread)] }
+        awaitNews(in: thread)
     }
 }

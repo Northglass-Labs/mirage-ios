@@ -29,6 +29,25 @@ actor Vault {
         }
     }
     private var access: [ConversationID: ViewingAccess] = [:]
+    /// The state that the file holds, as the key opened or wrote it last. Reading it again is slow.
+    private struct Opened: Sendable {
+        let state: LocalState
+        let key: SHA256.Digest
+        let version: SnapshotVersion
+    }
+    /// Outside the actor, so that it's gone at once when the app leaves, whatever the vault is doing.
+    private let memory = Mutex<(active: Bool, opened: Opened?)>((true, nil))
+
+    /// The iPhone can lock at any time once the app is in the background, and nothing may run then to forget
+    /// what the key opened. So nothing is kept there, and every call opens the file for itself.
+    nonisolated func setActive(_ active: Bool) {
+        memory.withLock { $0 = (active, active ? $0.opened : nil) }
+    }
+
+    nonisolated var isOpened: Bool { memory.withLock { $0.opened != nil } }
+
+    /// Grows with everything that is stored here, by any vault in this process.
+    nonisolated var writes: Int { store.written }
 
     func viewingAccess(for peer: UUID) -> ViewingAccess {
         viewingAccess(for: .direct(peer))
@@ -42,12 +61,13 @@ actor Vault {
     }
 
     init(namespace: UUID? = nil,
+         deviceKey: DeviceKey? = nil,
          videoCapacity: @escaping VideoFiles.Capacity = VideoFiles.capacity,
          writeFile: @escaping FileWriter = { try $0.write(to: $1, options: $2) },
          replace: @escaping @Sendable (URL, URL) throws -> Void = Store.replace) throws {
         let name = namespace?.uuidString ?? "Mirage"
         store = Store(directory: URL.applicationSupportDirectory.appending(path: name),
-                      deviceKey: DeviceKey(account: name), videoCapacity: videoCapacity,
+                      deviceKey: deviceKey ?? DeviceKey(account: name), videoCapacity: videoCapacity,
                       writeFile: writeFile, replaceSnapshot: replace)
         try store.recover()
     }
@@ -57,7 +77,32 @@ actor Vault {
     }
 
     func inspect<T: Sendable>(_ body: @Sendable (LocalState, isolated Vault) throws -> T) throws -> T {
-        try body(store.load(store.key()), self)
+        try body(open().1, self)
+    }
+
+    /// The Keychain is asked every time. Without the key, nothing that it opened is left.
+    private func key() throws -> SymmetricKey {
+        do { return try store.key() } catch {
+            memory.withLock { $0.opened = nil }
+            throw error
+        }
+    }
+
+    private func open() throws -> (SymmetricKey, LocalState) {
+        // The version comes before the file is read. If another vault writes it meanwhile, the next call reads it again.
+        let key = try key(), version = store.version
+        if let opened = memory.withLock({ $0.opened }), opened.key == key.digest, opened.version == version {
+            return (key, opened.state)
+        }
+        memory.withLock { $0.opened = nil }
+        let state = try store.load(key)
+        keep(state, key: key, version: version)
+        return (key, state)
+    }
+
+    private func keep(_ state: LocalState, key: SymmetricKey, version: SnapshotVersion?) {
+        let opened = version.map { Opened(state: state, key: key.digest, version: $0) }
+        memory.withLock { $0.opened = $0.active ? opened : nil }
     }
 
     func transaction<T: Sendable>(_ body: @Sendable (inout LocalState, isolated Vault) throws -> T) throws -> T {
@@ -93,9 +138,8 @@ actor Vault {
                 }
             }
         }
-        let key = try store.key()
-        var state = try store.load(key)
-        let previous = state
+        let (key, previous) = try open()
+        var state = previous
         if let id {
             let registered = previous.videoDownloads[id] != nil
             guard registered == fromDownload else {
@@ -130,11 +174,14 @@ actor Vault {
             token.revoke()
             access.removeValue(forKey: thread)
         }
+        // Every refresh looks for what has expired, and mostly finds nothing. A new video always changes the state.
+        guard state != previous else { return result }
         if let video {
             try videoFiles.publish(video)
             published = true
         }
-        try store.commit(state, key: key, checkingSpace: published)
+        let version = try store.commit(state, key: key, checkingSpace: published)
+        keep(state, key: key, version: version)
         rollbackID = nil
         for id in previous.attachmentIDs.subtracting(state.attachmentIDs) {
             try? FileManager.default.removeItem(at: store.asset(id))
@@ -166,14 +213,14 @@ actor Vault {
     }
 
     func stage(_ ciphertext: Data, id: UUID) throws {
-        _ = try store.key()
+        _ = try key()
         try store.write(ciphertext) { temporary in
             try FileManager.default.moveItem(at: temporary, to: store.asset(id))
         }
     }
 
     func read(_ id: UUID) throws -> Data {
-        _ = try store.key()
+        _ = try key()
         return try Data(contentsOf: store.asset(id))
     }
 }
@@ -205,7 +252,28 @@ private extension LocalState {
     }
 }
 
+private extension SymmetricKey {
+    var digest: SHA256.Digest { withUnsafeBytes { SHA256.hash(data: $0) } }
+}
+
+/// Tells one write of the snapshot from the next. A file can keep its size and its time, so this process counts too.
+private struct SnapshotVersion: Equatable, Sendable {
+    private let device: dev_t, file: ino_t, size: off_t, seconds: Int, nanoseconds: Int
+    var writes: Int
+
+    init?(_ url: URL, writes: Int = 0) {
+        var info = stat()
+        guard stat(url.path, &info) == 0 else { return nil }
+        (device, file, size) = (info.st_dev, info.st_ino, info.st_size)
+        (seconds, nanoseconds) = (info.st_mtimespec.tv_sec, info.st_mtimespec.tv_nsec)
+        self.writes = writes
+    }
+}
+
 private struct Store: Sendable {
+    /// By folder, by any vault in this process.
+    private static let writes = Mutex<[String: Int]>([:])
+
     let directory: URL
     let deviceKey: DeviceKey
     let videoCapacity: VideoFiles.Capacity
@@ -224,35 +292,82 @@ private struct Store: Sendable {
         return key
     }
 
-    private func createOrResume() throws {
-        let files = FileManager.default
-        let staging = directory.appendingPathExtension("creating")
-        let initial = Store(directory: staging, deviceKey: deviceKey, videoCapacity: videoCapacity, writeFile: writeFile,
-                            replaceSnapshot: replaceSnapshot)
-        // Publish in order: encrypted snapshot, Keychain item, directory rename.
-        // Once a key exists, require its matching snapshot. Never replace either.
-        if let key = try deviceKey.load() {
-            _ = try initial.load(key)
-        } else {
-            if files.fileExists(atPath: staging.path) { try files.removeItem(at: staging) }
-            try files.createDirectory(at: staging.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try ProtectedFiles.create(staging)
-            let key = SymmetricKey(size: .bits256)
-            try initial.commit(LocalState(), key: key)
-            try deviceKey.create(key)
+    private var staged: Store {
+        Store(directory: directory.appendingPathExtension("creating"), deviceKey: deviceKey, videoCapacity: videoCapacity,
+              writeFile: writeFile, replaceSnapshot: replaceSnapshot)
+    }
+
+    private var exists: Bool {
+        get throws {
+            // A folder that can't be looked at isn't a missing one.
+            do {
+                _ = try FileManager.default.attributesOfItem(atPath: directory.path)
+                return true
+            } catch CocoaError.fileReadNoSuchFile { return false }
         }
-        try files.moveItem(at: staging, to: directory)
+    }
+
+    /// False if this key never opens what is here. Throws if it can't be read now, or if a newer build wrote it.
+    private func opens(with key: SymmetricKey) throws -> Bool {
+        do {
+            _ = try load(key)
+            return true
+        } catch CocoaError.fileReadNoSuchFile {
+            return false
+        } catch is CryptoKitError {
+            return false
+        }
+    }
+
+    /// Seal an empty state, then store its key. The caller publishes the folder last.
+    private func create() throws {
+        let files = FileManager.default
+        if try exists { try files.removeItem(at: directory) }
+        try files.createDirectory(at: directory.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try ProtectedFiles.create(directory)
+        let key = SymmetricKey(size: .bits256)
+        try commit(LocalState(), key: key)
+        try deviceKey.create(key)
+    }
+
+    /// The Keychain outlives the app's files when the app is deleted, and the files outlive their key when the
+    /// passcode is removed. Anything that could still be opened stays:
+    /// - Key and folder: open it. If that fails it stays as it is, except beside a staged folder that this key
+    ///   does open. Then the folder is from a lost key, and its replacement was interrupted.
+    /// - Key, no folder: publish the staged one, which an interrupted launch left. If this key doesn't open one,
+    ///   the app was deleted. A staged folder has only an empty state, so nothing is lost with it.
+    /// - No key: start fresh. A folder that is there can never be opened. It goes only once the Keychain has
+    ///   taken a new key, which it refuses while there is an old one.
+    private func prepare() throws {
+        let files = FileManager.default, staged = staged, found = try exists
+        if let key = try deviceKey.load() {
+            if found {
+                guard try staged.exists else { return }
+                guard try !opens(with: key) else {
+                    // Nothing depends on it, and the next launch tries again.
+                    try? files.removeItem(at: staged.directory)
+                    return
+                }
+                guard try staged.opens(with: key) else { return }
+            } else if try !staged.opens(with: key) {
+                try deviceKey.delete()
+                try staged.create()
+            }
+        } else {
+            try staged.create()
+        }
+        if found { try files.removeItem(at: directory) }
+        try files.moveItem(at: staged.directory, to: directory)
     }
 
     func recover() throws {
+        try prepare()
         let files = FileManager.default
-        if !files.fileExists(atPath: directory.path) { try createOrResume() }
-
         let hasVideos = files.fileExists(atPath: videoFiles.root.path)
         if hasVideos { try videoFiles.prepare(sweepingScratch: true) }
         var state = try load(key())
         // If this can't be stored, the notice goes out when its save has taken too long.
-        if state.releaseSaves() { try? commit(state, key: key()) }
+        if state.releaseSaves() { _ = try? commit(state, key: key()) }
         if hasVideos { try videoFiles.recover(state) }
         let retained = Set(state.attachmentIDs.map(\.uuidString))
             .union([snapshot.lastPathComponent, videoFiles.root.lastPathComponent])
@@ -262,13 +377,19 @@ private struct Store: Sendable {
         }
     }
 
+    var written: Int { Self.writes.withLock { $0[directory.path, default: 0] } }
+
+    var version: SnapshotVersion? { SnapshotVersion(snapshot, writes: written) }
+
     func load(_ key: SymmetricKey) throws -> LocalState {
         let box = try AES.GCM.SealedBox(combined: Data(contentsOf: snapshot))
         let bytes = try AES.GCM.open(box, using: key)
         return try PropertyListDecoder().decode(LocalState.self, from: bytes)
     }
 
-    func commit(_ state: LocalState, key: SymmetricKey, checkingSpace: Bool = false) throws {
+    /// Returns the version of the file that has this state now.
+    @discardableResult
+    func commit(_ state: LocalState, key: SymmetricKey, checkingSpace: Bool = false) throws -> SnapshotVersion? {
         for id in state.attachmentIDs {
             guard FileManager.default.isReadableFile(atPath: asset(id).path) else {
                 throw CocoaError(.fileReadNoSuchFile)
@@ -279,7 +400,19 @@ private struct Store: Sendable {
             throw CocoaError(.fileWriteUnknown)
         }
         if checkingSpace { try videoFiles.requireSpace(combined.count) }
-        try write(combined) { try replaceSnapshot($0, snapshot) }
+        var version: SnapshotVersion?
+        try write(combined) { temporary in
+            // Moving it changes none of this. If another vault replaces it at once, this is not the version of that one.
+            version = SnapshotVersion(temporary)
+            defer {
+                version?.writes = Self.writes.withLock {
+                    $0[directory.path, default: 0] += 1
+                    return $0[directory.path, default: 0]
+                }
+            }
+            try replaceSnapshot(temporary, snapshot)
+        }
+        return version
     }
 
     func write(_ data: Data, publish: (URL) throws -> Void) throws {

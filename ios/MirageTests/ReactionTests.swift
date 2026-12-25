@@ -21,6 +21,16 @@ actor ReactionRelay {
     private var refused = Set<String>()
     private var onSend: (@Sendable () async throws -> Void)?
     private var vaults: [String: Vault] = [:]
+    private var clock: Date?
+
+    /// From now on, refuse what lasts longer than a day by this clock, or has expired, as the real relay does.
+    func setClock(_ date: Date) { clock = date }
+
+    private func refuses(_ expiry: Int64) -> Bool {
+        guard let clock else { return false }
+        let now = Int64(clock.timeIntervalSince1970 * 1000)
+        return expiry <= now || expiry > now + 86_400_000 + 300_000
+    }
 
     /// Leave receipts out of the counts, and spare them the faults meant for something else.
     /// A real relay can't tell them apart, so this asks the phone that sends one.
@@ -66,6 +76,8 @@ actor ReactionRelay {
             try await action?()
             if faults.remove("reject") != nil { return (409, Data()) }
             if let recipient = body["recipient"] as? String, refused.remove(recipient) != nil { return (429, Data()) }
+            // The real relay also looks for room before it looks at the expiry.
+            if let sent = sends.last, refuses(sent.expiresAt) { return (409, Data()) }
             arrivals.append(try XCTUnwrap(id))
             let reply = try await groups.respond(request)
             if faults.remove("reply") != nil { throw URLError(.timedOut) }
@@ -348,6 +360,24 @@ final class ReactionTests: XCTestCase {
         }
     }
 
+    /// C hasn't written for 30 days since B first did, and has no keys on the relay at first.
+    func testAReactionWaitsForTheNewSession() async throws {
+        let all = try await phones(), (b, c) = (all[1], all[2])
+        let hello = try await post("Hello", from: b, to: club(all))
+        for phone in [c, b] { try await phone.sync() }
+        try await b.vault.startSession(with: c.vault, tooLongUnanswered)
+        try await react(b, "👍", to: hello)
+        await mail.groups.fail("noKeys")
+        for waits in [true, false] {
+            let result = try await b.exchange.syncAll(now: Date())
+            XCTAssertNil(result.failure)
+            try await c.sync()
+            let pending = try await b.state().pendingEvents?.values.map(\.peer), shown = try await reactions(c, hello)
+            XCTAssertEqual(pending, waits ? [c.id] : [])
+            XCTAssertEqual(shown, waits ? nil : [b.id: Reaction(emoji: "👍", revision: 1)])
+        }
+    }
+
     func testChoosingTheSameReactionAgainSendsNothing() async throws {
         let (_, b, hello) = try await friends()
         try await react(b, nil, to: hello)
@@ -587,7 +617,7 @@ final class ReactionTests: XCTestCase {
         let start = Date()
         try await react(b, "👍", to: first)
         await mail.refuse(c.id)
-        do { try await b.sync(now: start); XCTFail("Quota") } catch Relay.Failure.status(429) {}
+        try await b.sync(now: start)
         func attempts() async -> [Int] {
             let sends = await mail.sends
             return [a, c].map { phone in sends.count { $0.recipient == phone.id.relayID } }
@@ -608,7 +638,7 @@ final class ReactionTests: XCTestCase {
         tries = await attempts()
         XCTAssertEqual(tries, [3, 2])
         await mail.refuse(c.id)
-        do { try await b.sync(now: start + 65); XCTFail("Quota") } catch Relay.Failure.status(429) {}
+        try await b.sync(now: start + 65)
         try await b.sync(now: start + 180)
         tries = await attempts()
         XCTAssertEqual(tries, [3, 3], "A second refusal waits longer")
@@ -633,7 +663,7 @@ final class ReactionTests: XCTestCase {
         let id = try await item(b, hello).id, now = clock, start = Date()
         await mail.interceptSend { try await b.vault.transaction { try $0.react("😂", to: id, now: now) } }
         await mail.refuse(a.id)
-        do { try await b.sync(now: start); XCTFail("Quota") } catch Relay.Failure.status(429) {}
+        try await b.sync(now: start)
         try await b.sync(now: start + 1)
         var tries = await mail.sends(to: a.id).count
         XCTAssertEqual(tries, 1)
@@ -643,6 +673,29 @@ final class ReactionTests: XCTestCase {
         try await a.sync()
         let shown = try await reactions(a, hello)
         XCTAssertEqual(shown, [b.id: Reaction(emoji: "😂", revision: 2)])
+    }
+
+    /// The reaction's own wait ends first, but it goes out only after the message.
+    func testAReactionBehindARefusedMessageAsksForNoSyncOfItsOwn() async throws {
+        let (a, b, hello) = try await friends()
+        try await react(b, "👍", to: hello)
+        let start = Date()
+        await mail.refuse(a.id)
+        var resend = try await b.resend(now: start)
+        assertClose(resend, 60)
+        _ = try await b.exchange.sendText("Hi", to: a.id, expectedPolicy: .initial)
+        for (seconds, wait) in [(1.0, 2), (10, 4), (20, 8), (30, 16), (50, 32)] {
+            await mail.refuse(a.id)
+            resend = try await b.resend(now: start + seconds)
+            assertClose(resend, wait, "\(seconds)")
+        }
+        resend = try await b.resend(now: start + 65)
+        assertClose(resend, 17)
+        resend = try await b.resend(now: start + 100)
+        XCTAssertNil(resend)
+        try await a.sync()
+        let shown = try await reactions(a, hello)
+        XCTAssertEqual(shown, [b.id: Reaction(emoji: "👍", revision: 1)])
     }
 
     private func talk(_ a: GroupPhone, _ b: GroupPhone, now: Date) async throws {
@@ -667,11 +720,11 @@ final class ReactionTests: XCTestCase {
         }
         let start = Date()
         await mail.refuse(a.id)
-        do { try await b.sync(now: start); XCTFail("Quota") } catch Relay.Failure.status(429) {}
+        try await b.sync(now: start)
         let refused = try await lastSend(to: a)
         try await talk(a, b, now: start)
         await mail.refuse(a.id)
-        do { try await b.sync(now: start + 65); XCTFail("Quota") } catch Relay.Failure.status(429) {}
+        try await b.sync(now: start + 65)
         try await b.sync(now: start + 180)
         var tries = await mail.sends(to: a.id)
         XCTAssertEqual(tries.count, 12, "A second refusal waits longer")
@@ -679,10 +732,136 @@ final class ReactionTests: XCTestCase {
         tries = await mail.sends(to: a.id)
         XCTAssertEqual(tries.count, 13)
         XCTAssertEqual(tries.count { $0.deliveryID == refused.deliveryID || $0.packet == refused.packet }, 1)
+        XCTAssertEqual(tries.last?.expiresAt, refused.expiresAt, "It says when the photo was opened")
         try await a.sync()
         let read = try await a.state(), done = try await b.state()
         XCTAssertEqual(read.history.values.compactMap(\.openedBy), [[b.id]])
         XCTAssertEqual(done.pendingOpens?.isEmpty, true)
+    }
+
+    /// The clock was ten hours ahead when the relay had no room, so the wait ends by that clock. So does
+    /// the day to arrive, and the relay takes nothing that lasts longer than a day.
+    func testAReactionQueuedByAWrongClockGoesOutOnceItIsRight() async throws {
+        let (a, b, hello) = try await friends()
+        let id = try await item(b, hello).id, start = Date(), ahead = start + 36_000
+        await mail.setClock(start)
+        try await b.vault.transaction { try $0.react("👍", to: id, now: Int64(ahead.timeIntervalSince1970 * 1000)) }
+        await mail.refuse(a.id)
+        try await b.sync(now: ahead)
+        let before = await mail.sends(to: a.id).count
+        try await b.sync(now: start)
+        let tries = await mail.sends(to: a.id).count
+        XCTAssertEqual(tries, before + 1, "Tried at once")
+        let left = try await b.state().pendingEvents
+        XCTAssertEqual(left?.isEmpty, true)
+        try await a.sync()
+        let shown = try await reactions(a, hello)
+        XCTAssertEqual(shown, [b.id: Reaction(emoji: "👍", revision: 1)])
+    }
+
+    func testAnOpenReceiptQueuedByAWrongClockGoesOutOnceItIsRight() async throws {
+        let (a, b, _) = try await friends()
+        _ = try await a.exchange.send(photo(), to: b.id, seconds: nil, retention: .saved, expectedPolicy: .initial)
+        for phone in [a, b] { try await phone.sync() }
+        let start = Date(), ahead = start + 36_000
+        await mail.setClock(start)
+        try await b.vault.transaction { state in
+            let id = try XCTUnwrap(state.inbox.first?.id)
+            state.markSeen(id, at: ahead)
+            state.noteSnapDisplayed(id, at: ahead)
+            XCTAssertEqual(state.pendingOpens?.count, 1)
+        }
+        await mail.refuse(a.id)
+        try await b.sync(now: ahead)
+        let before = await mail.sends(to: a.id).count
+        try await b.sync(now: start)
+        let tries = await mail.sends(to: a.id).count
+        XCTAssertEqual(tries, before + 1, "Tried at once")
+        try await a.sync()
+        let opened = try await a.state().history.values.compactMap(\.openedBy)
+        XCTAssertEqual(opened, [[b.id]])
+    }
+
+    /// Under the wrong clock the relay had no room at first, and then its answer was lost. A sealed packet is
+    /// sent again as it is, but the relay can't have taken this one.
+    private func failTwice(_ phone: GroupPhone, to peer: GroupPhone, at date: Date) async throws {
+        await mail.refuse(peer.id)
+        try await phone.sync(now: date)
+        await mail.interceptSend { throw URLError(.timedOut) }
+        do { try await phone.sync(now: date + 90); XCTFail("Lost connection") } catch URLError.timedOut {}
+    }
+
+    func testAReactionSealedByAWrongClockIsSealedAgain() async throws {
+        let (a, b, hello) = try await friends()
+        let id = try await item(b, hello).id, start = Date(), ahead = start + 36_000
+        await mail.setClock(start)
+        try await b.vault.transaction { try $0.react("👍", to: id, now: Int64(ahead.timeIntervalSince1970 * 1000)) }
+        try await failTwice(b, to: a, at: ahead)
+        let packet = try await b.state().pendingEvents?.values.first?.packet
+        XCTAssertNotNil(packet)
+        let before = await mail.sends(to: a.id).count
+        for _ in 1...2 { try await b.sync(now: start) }
+        let tries = await mail.sends(to: a.id).count
+        XCTAssertEqual(tries, before + 1)
+        try await a.sync()
+        let shown = try await reactions(a, hello)
+        XCTAssertEqual(shown, [b.id: Reaction(emoji: "👍", revision: 1)])
+    }
+
+    func testAnOpenReceiptSealedByAWrongClockIsSealedAgain() async throws {
+        let (a, b, _) = try await friends()
+        _ = try await a.exchange.send(photo(), to: b.id, seconds: nil, retention: .saved, expectedPolicy: .initial)
+        for phone in [a, b] { try await phone.sync() }
+        let start = Date(), ahead = start + 36_000
+        await mail.setClock(start)
+        try await b.vault.transaction { state in
+            let id = try XCTUnwrap(state.inbox.first?.id)
+            state.markSeen(id, at: ahead)
+            state.noteSnapDisplayed(id, at: ahead)
+        }
+        try await failTwice(b, to: a, at: ahead)
+        let packet = try await b.state().pendingOpens?.values.first?.packet
+        XCTAssertNotNil(packet)
+        let before = await mail.sends(to: a.id).count
+        for _ in 1...2 { try await b.sync(now: start) }
+        let tries = await mail.sends(to: a.id).count
+        XCTAssertEqual(tries, before + 1)
+        try await a.sync()
+        let opened = try await a.state().history.values.compactMap(\.openedBy)
+        XCTAssertEqual(opened, [[b.id]])
+    }
+
+    func testARefusedOpenReceiptHoldsUpNoOther() async throws {
+        let all = try await phones()
+        let (a, b, c) = (all[0], all[1], all[2])
+        for author in [b, c] { _ = try await a.exchange.sendText("Hello", to: author.id, expectedPolicy: .initial) }
+        try await a.sync()
+        for author in [b, c] {
+            try await author.sync()
+            _ = try await author.exchange.send(photo(), to: a.id, seconds: nil, retention: .saved, expectedPolicy: .initial)
+            try await author.sync()
+        }
+        try await a.sync()
+        try await a.vault.transaction { state in
+            for id in state.inbox.map(\.id) {
+                state.markSeen(id, at: Date())
+                state.noteSnapDisplayed(id, at: Date())
+            }
+            XCTAssertEqual(state.pendingOpens?.count, 2)
+        }
+        let start = Date()
+        await mail.refuse(b.id)
+        for (seconds, waiting, next) in [(0.0, 1, 60), (80, 0, nil)] as [(Double, Int, Int?)] {
+            let resend = try await a.resend(now: start + seconds)
+            assertClose(resend, next, "\(seconds)")
+            let left = try await a.state().pendingOpens?.count
+            XCTAssertEqual(left, waiting)
+            for (author, told) in [(b, waiting == 0), (c, true)] {
+                try await author.sync()
+                let opened = try await author.state().history.values.compactMap(\.openedBy)
+                XCTAssertEqual(opened, told ? [[a.id]] : [])
+            }
+        }
     }
 
     // A packet sealed before the wait would no longer open after this much conversation.
@@ -691,7 +870,7 @@ final class ReactionTests: XCTestCase {
         try await react(b, "👍", to: hello)
         let start = Date()
         await mail.refuse(a.id)
-        do { try await b.sync(now: start); XCTFail("Quota") } catch Relay.Failure.status(429) {}
+        try await b.sync(now: start)
         let refused = try await lastSend(to: a)
         try await talk(a, b, now: start)
         try await b.sync(now: start + 65)
@@ -909,7 +1088,7 @@ final class ReactionTests: XCTestCase {
         let unsent = try await a.state()
         XCTAssertFalse(unsent.canReact(to: waiting))
         await mail.groups.fail("quota-" + c.id.relayID)
-        do { try await a.sync(); XCTFail("Quota") } catch Relay.Failure.status(429) {}
+        try await a.sync()
         let partial = try await item(a, text)
         XCTAssertEqual(partial.status, .partial)
         let before = await mail.sends(to: c.id).count
@@ -1079,11 +1258,11 @@ final class ReactionTests: XCTestCase {
             let sends = await relay.sends
             let delivery = try XCTUnwrap(sends.last { $0.recipient == b.id.relayID }).deliveryID
 
-            try await b.sync()
+            try await b.syncPart()
             try await b.vault.transaction { state in
                 XCTAssertEqual(state.videoInbox.count, 1)
                 for id in state.videoInbox.keys {
-                    state.videoInbox[id]?.retry.after = Int64(Date().timeIntervalSince1970 * 1000) + 80_000_000
+                    state.videoInbox[id]?.retry.after = Int64(Date().timeIntervalSince1970 * 1000) + 290_000
                 }
             }
             for round in 1...10 {
@@ -1339,7 +1518,7 @@ final class ReactionTests: XCTestCase {
             do {
                 try await a.sync(now: Date() - 360)
                 XCTFail("Expected another try later")
-            } catch ChatPacket.Failure.invalidDescriptor {}
+            } catch ChatPacket.Failure.wrongClock {}
         }
         var acks = await mail.acks
         XCTAssertFalse(acks.contains(delivery))

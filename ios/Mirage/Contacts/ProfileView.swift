@@ -6,6 +6,9 @@ struct ProfileView: View {
     let id: UUID
     var group: UUID?
     @State private var comparing = false
+    /// The last known state of the comparison. Mirage forgets a group's details while it isn't active, and an open
+    /// sheet has to outlast that.
+    @State private var known: SafetyNumberTarget?
     @State private var choosingTimer = false
     @State private var naming = false
     @State private var nickname = ""
@@ -17,17 +20,8 @@ struct ProfileView: View {
     private var details: GroupDetails? { group.flatMap { session.destination(for: $0)?.details } }
     private var member: GroupDetails.Person? { details?.members.first { $0.id == id } }
 
-    /// One check counts everywhere. A friend's goes to them directly, anyone else's through the group.
-    private var target: SafetyNumberTarget? {
-        if let friend {
-            return SafetyNumberTarget(card: friend.card, name: friend.name, verified: friend.verified || friend.waiting,
-                                      verifiedByThem: friend.comparedByThem, review: nil, canRepeat: friend.waiting)
-        }
-        guard let member, let review = member.review else { return nil }
-        return SafetyNumberTarget(card: review.proof.recipient.card, name: member.name,
-                                  verified: member.canSend && member.compared, verifiedByThem: member.comparedByThem,
-                                  review: review, canRepeat: member.waiting && !member.comparedByThem)
-    }
+    private var live: SafetyNumberTarget? { .live(friend, member) }
+    private var target: SafetyNumberTarget? { .offered(friend, member) }
 
     var body: some View {
         Group {
@@ -45,11 +39,14 @@ struct ProfileView: View {
         .onAppear {
             session.sync()
             #if DEBUG
-            if SyntheticScenario.opened == "number" { comparing = true }
+            if SyntheticScenario.opened == "number" { compare() }
             #endif
         }
         .sheet(isPresented: $comparing) {
-            if let target { SafetyNumberView(target: target) }
+            if let target = live ?? known { SafetyNumberView(target: target) }
+        }
+        .onChange(of: live, initial: true) { _, now in
+            if let now { known = now }
         }
         .sheet(isPresented: $choosingTimer) { ChatTimer(thread: .direct(id)) }
         .tint(.glow)
@@ -62,7 +59,8 @@ struct ProfileView: View {
     }
 
     @ViewBuilder private func sections(_ name: String) -> some View {
-        let verified = target?.verified == true
+        // Until the group's details are there, it may have another key for them than the one that was compared.
+        let verified = target?.verified == true && (group == nil || details != nil)
         Section {
             VStack(spacing: 12) {
                 Initials(name: name, diameter: 92)
@@ -96,7 +94,7 @@ struct ProfileView: View {
                 ValueRow(title: "Chat Timer", value: friend.policy.duration.label) { choosingTimer = true }
             }
             if target != nil {
-                ValueRow(title: "Verify Safety Number", value: verified ? "Verified" : "") { comparing = true }
+                ValueRow(title: "Verify Safety Number", value: verified ? "Verified" : "", action: compare)
             }
         }
 
@@ -147,11 +145,16 @@ struct ProfileView: View {
 
     /// What keeps the two from writing to each other, with the way out.
     @ViewBuilder private func status(_ name: String) -> some View {
-        if friend?.changed ?? member?.changed ?? false {
+        if let details, let member, member.differentKey {
+            Section {
+                Label("Different key in this group", systemImage: "exclamationmark.shield").foregroundStyle(Color.caution)
+                Text(details.differentKeyNote(for: member, name: name))
+            }
+        } else if friend?.changed ?? member?.changed ?? false {
             Section {
                 Label("Safety number changed", systemImage: "exclamationmark.shield").foregroundStyle(Color.caution)
                 Text("The key of \(name)’s phone isn’t the one you know. Nothing is sent or shown until you compare numbers. If theirs is different, add them again in person.")
-                Button("Verify Safety Number") { comparing = true }
+                if target != nil { Button("Verify Safety Number", action: compare) }
                 Button("Add in Person") { session.path.append(.inPerson) }
             }
         } else if let friend, !friend.canSend {
@@ -164,7 +167,7 @@ struct ProfileView: View {
                 } else {
                     Text(friend.comparedByThem ? "\(name) has scanned your code. Scan theirs to start chatting."
                                                : "Scan each other’s code to start chatting.")
-                    Button("Verify Safety Number") { comparing = true }
+                    Button("Verify Safety Number", action: compare)
                 }
             }
         }
@@ -194,6 +197,10 @@ struct ProfileView: View {
                 .foregroundStyle(Color.muted)
             }
         }
+    }
+
+    private func compare() {
+        if target != nil { comparing = true }
     }
 
     private func offer() {

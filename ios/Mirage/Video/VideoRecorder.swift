@@ -119,11 +119,17 @@ final class VideoRecorder {
     var frames: Int { clock.frames }
     var hasStarted: Bool { first != nil }
     var hasSound: Bool { audioEnd != nil }
-    var videoReady: Bool { writer.status == .writing && video.isReadyForMoreMediaData }
     #if DEBUG
     /// Tests cannot make a real writer busy on demand.
+    var simulatesBusyVideo = false
     var simulatesBusyAudio = false
     #endif
+    var videoReady: Bool {
+        #if DEBUG
+        if simulatesBusyVideo { return false }
+        #endif
+        return writer.status == .writing && video.isReadyForMoreMediaData
+    }
     var audioReady: Bool {
         #if DEBUG
         if simulatesBusyAudio { return false }
@@ -248,7 +254,11 @@ final class VideoRecorder {
             soundLost = true
         }
         // A busy encoder loses this frame the way a busy camera would. The next one fills its slot.
-        guard videoReady else { return }
+        // However long that lasts, the camera hasn't stopped.
+        guard videoReady else {
+            if clock.skip(sample.presentationTimeStamp) { lastFrame = .now }
+            return
+        }
         let started = hasStarted
         switch clock.accept(sample.presentationTimeStamp) {
         case .gap:

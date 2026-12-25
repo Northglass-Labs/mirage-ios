@@ -18,15 +18,16 @@ struct GroupDestination: Identifiable, Sendable {
     var count: String { recipients.count == 1 ? "1 recipient" : "\(recipients.count) recipients" }
     var canSend: Bool { authorized && access.isValid && !changingTimer }
 
-    init?(_ id: UUID, state: LocalState, vault: isolated Vault) {
+    init?(_ id: UUID, state: LocalState, vault: isolated Vault, now: Date) {
+        let now = Int64(now.timeIntervalSince1970 * 1000)
         guard let group = state.groups[id], let details = GroupDetails(id, state: state) else { return nil }
         self.details = details
         title = group.title
         emoji = group.emoji
         access = vault.viewingAccess(for: .group(id))
-        authorized = (try? state.audience(for: id)) == details.roster
+        authorized = (try? state.audience(for: id, now: now)) == details.roster
         changingTimer = group.proposedPolicy != nil
-        timerAudience = changingTimer ? nil : try? state.timerAudience(for: id).audience
+        timerAudience = changingTimer ? nil : try? state.timerAudience(for: id, now: now).audience
     }
 
     var timerLabel: String {

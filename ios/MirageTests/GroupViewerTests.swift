@@ -351,7 +351,7 @@ final class GroupViewerTests: XCTestCase {
         let decoding: Void? = await iterator.next()
         XCTAssertNotNil(decoding)
         let author = casey.id
-        try await vault.transaction { $0.observe(Card(id: author, identityKey: Data([9]))) }
+        try await vault.transaction { $0.suspend(author) }
         XCTAssertNil(suspendedViewer.image)
         XCTAssertTrue(app.thread(for: thread).isEmpty)
         resume.finish()

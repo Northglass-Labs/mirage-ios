@@ -8,6 +8,12 @@ enum LiveEvent: Sendable {
     case changed
 }
 
+private final class NoRedirection: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest) async -> URLRequest? { nil }
+}
+
 enum LiveSocket {
     static let pingInterval = Duration.seconds(25)
 
@@ -17,7 +23,7 @@ enum LiveSocket {
             configuration.urlCache = nil
             configuration.httpCookieStorage = nil
             configuration.urlCredentialStorage = nil
-            let session = URLSession(configuration: configuration, delegate: TaskDelegate(sent: nil), delegateQueue: nil)
+            let session = URLSession(configuration: configuration, delegate: NoRedirection(), delegateQueue: nil)
             let socket = session.webSocketTask(with: request)
             socket.maximumMessageSize = 1024
             let heard = Mutex(true)

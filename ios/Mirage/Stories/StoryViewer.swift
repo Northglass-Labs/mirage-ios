@@ -36,7 +36,8 @@ struct StoryViewer: View {
     @State private var note: Note?
     @State private var held: ContinuousClock.Instant?
     @State private var showsViewers = false
-    @State private var deleting = false
+    /// The story that was on the screen when the bin was tapped. Another one may be there by the answer.
+    @State private var deleting: ItemReference?
     @FocusState private var typing: Bool
 
     private enum Note: String { case sent = "Sent", failed = "Not sent" }
@@ -65,17 +66,16 @@ struct StoryViewer: View {
         .foregroundStyle(.white)
         .accessibilityAction(.escape) { player.close() }
         .onChange(of: typing) { if typing { player.pause(.typing) } else { player.resume(.typing) } }
-        .onChange(of: showsViewers || deleting) { _, covered in
+        .onChange(of: showsViewers || deleting != nil) { _, covered in
             if covered { player.pause(.sheet) } else { player.resume(.sheet) }
         }
         .onChange(of: player.item?.id) { text = "" }
         .sheet(isPresented: $showsViewers) {
             if let item = player.item { StoryViewersView(item: item).preferredColorScheme(.dark) }
         }
-        .confirmationDialog("Delete from My Story?", isPresented: $deleting) {
-            Button("Delete", role: .destructive) {
-                if let id = player.item?.id { Task { await session.deleteStory(id) } }
-            }
+        .confirmationDialog("Delete from My Story?", isPresented: Binding { deleting != nil } set: { if !$0 { deleting = nil } },
+                            presenting: deleting) { story in
+            Button("Delete", role: .destructive) { Task { await session.deleteStory(story) } }
         }
         #if DEBUG
         .task {
@@ -238,7 +238,7 @@ struct StoryViewer: View {
             .buttonStyle(.plain)
             .disabled(item.delivery != .sent)
             Spacer()
-            Button("Delete", systemImage: "trash") { deleting = true }
+            Button("Delete", systemImage: "trash") { deleting = item.id }
                 .labelStyle(.iconOnly).buttonStyle(CircleControl())
         }
     }

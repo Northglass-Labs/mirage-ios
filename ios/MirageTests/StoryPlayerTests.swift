@@ -21,7 +21,8 @@ final class StoryPlayerTests: XCTestCase {
     }
 
     /// `seen` tells how many of the friend's stories were watched before.
-    private func fixture(photos: Int = 3, seen: Int = 0, mine: Bool = false, hours: Double = 24) async throws -> Fixture {
+    private func fixture(photos: Int = 3, seen: Int = 0, mine: Bool = false, hours: Double = 24,
+                         media: StoryMedia = .photo) async throws -> Fixture {
         let vault = try Vault(namespace: namespace), me = UUID()
         let friend = Card(id: UUID(), identityKey: Data(repeating: 1, count: 33))
         let start = Int64(time.timeIntervalSince1970 * 1000)
@@ -35,7 +36,7 @@ final class StoryPlayerTests: XCTestCase {
             let sealed = try VideoParts.seal(jpeg, in: vault.videoFiles.staging, id: UUID())
             var story = Story(asset: sealed.assetID, author: mine ? me : friend.id, message: UUID(), issuedAt: start + Int64(index),
                               expiresAt: start + Int64(hours * 3_600_000), manifest: sealed.manifest, key: sealed.key,
-                              content: StoryContent(media: .photo, preview: jpeg), recipients: mine ? [friend.id: .sent] : nil)
+                              content: StoryContent(media: media, preview: jpeg), recipients: mine ? [friend.id: .sent] : nil)
             if index < seen { story.seenAt = start }
             references.append(story.reference)
             try await vault.transaction(publishingVideo: sealed) { [story] in $0.stories[story.asset] = story }
@@ -142,6 +143,49 @@ final class StoryPlayerTests: XCTestCase {
         try await wait("closed") { !f.player.isOpen }
     }
 
+    /// Nothing else runs on the main actor meanwhile. A sleep of the player's that ends now is over, but what
+    /// follows it has to wait, as when the finger comes down in that very moment.
+    private func block(for seconds: TimeInterval) { Thread.sleep(forTimeInterval: seconds) }
+
+    func testATimeThatRanOutAsTheFingerCameDownDoesNothing() async throws {
+        let f = try await fixture()
+        f.player.photoTime = .milliseconds(500)
+        try await open(f)
+        try await show(f, 0)
+        try await Task.sleep(for: .milliseconds(20))
+        block(for: 0.9)
+        f.player.pause(.finger)
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(f.player.index, 0, "It is held")
+        XCTAssertTrue(f.player.visible)
+    }
+
+    func testATimeThatRanOutAsSomeoneWentOnSkipsNothing() async throws {
+        let f = try await fixture()
+        f.player.photoTime = .milliseconds(500)
+        try await open(f)
+        try await show(f, 0)
+        try await Task.sleep(for: .milliseconds(20))
+        block(for: 0.9)
+        f.player.forward()
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(f.player.index, 1)
+    }
+
+    func testTheEndOfOneStorysDayLeavesTheNextOneOpen() async throws {
+        let f = try await fixture(photos: 2), posted = time
+        time = posted + 86_400 - 0.5
+        let shelf = try await shelf(f)
+        try f.player.open(XCTUnwrap(shelf.friends.first))
+        try await Task.sleep(for: .milliseconds(20))
+        block(for: 0.9)
+        time = posted
+        f.player.forward()
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertTrue(f.player.isOpen)
+        XCTAssertEqual(f.player.index, 1)
+    }
+
     func testRemovalClosesAtOnce() async throws {
         let f = try await fixture()
         try await open(f)
@@ -206,6 +250,17 @@ final class StoryPlayerTests: XCTestCase {
         XCTAssertFalse(f.player.failed)
     }
 
+    /// The time for its first frame can run out while the screen closes.
+    func testAVideoClosedBeforeItsFirstFrameHasNotFailed() async throws {
+        let f = try await fixture(photos: 1, media: .video(quality: .hd30, durationMS: 2_000, hasAudio: true))
+        f.player.frameTimeout = .milliseconds(200)
+        try await open(f)
+        try await wait("loaded") { f.player.video != nil }
+        f.player.close()
+        try await Task.sleep(for: .milliseconds(400))
+        XCTAssertFalse(f.player.failed)
+    }
+
     func testYourOwnStoryPlaysWithoutAView() async throws {
         let f = try await fixture(photos: 2, mine: true)
         f.player.noted = { XCTFail("Nobody viewed it") }
@@ -223,13 +278,12 @@ final class StoryPlayerTests: XCTestCase {
 
     func testNewStoriesComeFirstThenTheLatest() async throws {
         let now = time, base = Int64(now.timeIntervalSince1970 * 1000)
-        let people = (0..<4).map { _ in Card(id: UUID(), identityKey: Data(repeating: 1, count: 33)) }
+        let ids = (0..<4).map { _ in UUID() }
         var state = LocalState()
         let me = Card(id: UUID(), identityKey: Data(repeating: 2, count: 33))
         state.account = Account(card: me, credential: Data([1]), pending: [])
-        for person in people {
-            state.contacts[person.id] = Contact(card: person, isFriend: true, localVerified: true, remoteVerified: true)
-        }
+        try StoryTests.befriend(ids, in: &state)
+        let people = try ids.map { try XCTUnwrap(state.contacts[$0]).card }
         func add(_ author: UUID, minutes: Int64, seen: Bool = false) -> UUID {
             var story = Story(asset: UUID(), author: author, message: UUID(), issuedAt: base - minutes * 60_000,
                               expiresAt: base - minutes * 60_000 + 86_400_000,

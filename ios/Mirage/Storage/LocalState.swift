@@ -1,7 +1,7 @@
 import Foundation
 import SignalKit
 
-struct LocalState: Codable, Sendable {
+struct LocalState: Codable, Equatable, Sendable {
     var records = SignalRecords()
     var account: Account? {
         didSet {
@@ -81,6 +81,8 @@ struct LocalState: Codable, Sendable {
     var removedFriends: Set<UUID>?
     // What the relay was last told about them: the groups in which they still notify.
     var silenced: [UUID: Set<UUID>]?
+    // Strangers who wrote to this phone, each until the relay may notify about them again.
+    var mutedStrangers: [UUID: Int64]?
     // Accounts known to accept capability version 2. A send still asks the relay.
     var build7Peers: Set<UUID>?
     // Friends known to have Stories. Posting still asks the relay.
@@ -181,7 +183,7 @@ struct Outgoing: Codable, Sendable, Equatable {
     var isConfirmation = false
 }
 
-struct Contact: Codable, Sendable {
+struct Contact: Codable, Equatable, Sendable {
     let card: Card
     var isFriend = false
     var changed = false
@@ -203,6 +205,9 @@ struct Contact: Codable, Sendable {
     mutating func countSent(overtaking: Bool) {
         if outbox.isEmpty { overtaken = nil } else if overtaking { overtaken = (overtaken ?? 0) + 1 }
     }
+    /// Set when their inbox was full or the relay had an error. Everything queued for them waits.
+    var retry: VideoRetry?
+    func waitsToSend(at now: Int64) -> Bool { retry?.isOver(at: now) == false }
     var pendingPhotos: [Outgoing] { outbox.filter { $0.attachmentID != nil } }
     // Only the completed exchange sets this request ID. Neither direction of
     // the legacy manual comparison implies approval of an outstanding link.
@@ -230,12 +235,13 @@ extension Contact {
         policy = try values.decode(ChatPolicy.self, forKey: .policy)
         outbox = try values.decode([Outgoing].self, forKey: .outbox)
         overtaken = try values.decodeIfPresent(Int.self, forKey: .overtaken)
+        retry = try values.decodeIfPresent(VideoRetry.self, forKey: .retry)
         // Preserve verified friends and access to blocked copies in DM-only vaults.
         isFriend = try values.decodeIfPresent(Bool.self, forKey: .isFriend) ?? (localVerified || changed)
     }
 }
 
-struct StoredPhoto: Codable, Sendable, Identifiable {
+struct StoredPhoto: Codable, Equatable, Sendable, Identifiable {
     let snap: Snap
     let assetID: UUID
     var id: UUID { assetID }
@@ -243,7 +249,7 @@ struct StoredPhoto: Codable, Sendable, Identifiable {
 
 enum SendStatus: String, Codable, Sendable { case queued, partial = "partially sent", sent, failed }
 
-struct SendRecord: Codable, Sendable {
+struct SendRecord: Codable, Equatable, Sendable {
     let recipient: UUID
     let issuedAt: Int64
     var status: SendStatus
@@ -268,7 +274,8 @@ extension LocalState {
     }
 
     mutating func merge(_ candidate: ChatPolicy, for peer: UUID) {
-        if candidate.supersedes(policy(for: peer)) { contacts[peer]?.policy = candidate }
+        let known = policy(for: peer)
+        if candidate.supersedes(known), !candidate.isTooFarAhead(of: known) { contacts[peer]?.policy = candidate }
     }
 
     // Record only authenticated events after checking the peer and deduplication receipts.
@@ -306,7 +313,8 @@ extension LocalState {
             history[notice.id]?.inferredNotice = control == nil
             return
         }
-        guard control != nil || policy.supersedes(self.policy(for: peer)) else { return }
+        let known = self.policy(for: peer)
+        guard control != nil || policy.supersedes(known), !policy.isTooFarAhead(of: known) else { return }
         let id = control ?? UUID()
         history[id] = ChatItem(id: id, peer: peer, issuedAt: issuedAt, content: .setting, policy: policy,
                                temporaryExpiry: nil, status: nil, inferredNotice: control == nil,

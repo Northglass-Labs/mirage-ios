@@ -17,7 +17,7 @@ private struct VideoAudience: Equatable, Sendable {
     let policy: ChatPolicy
     let group: GroupAudience?
 
-    init(in state: LocalState, thread: ConversationID, expected: GroupAudience?) throws {
+    init(in state: LocalState, thread: ConversationID, expected: GroupAudience?, now: Int64) throws {
         let owner = try state.enrolled().card
         sender = owner
         group = expected
@@ -28,7 +28,7 @@ private struct VideoAudience: Equatable, Sendable {
             peers = [contact.card]
             policy = contact.policy
         case .group(let id):
-            guard let expected, expected == (try state.audience(for: id)) else { throw GroupService.Failure.conflict }
+            guard let expected, expected == (try state.audience(for: id, now: now)) else { throw GroupService.Failure.conflict }
             peers = expected.recipients(excluding: owner.id).map(\.card)
             policy = expected.policy
         }
@@ -64,7 +64,8 @@ extension Exchange {
     func preflightVideo(to thread: ConversationID, audience: GroupAudience?,
                         needs level: Capability) async throws -> VideoPreflight {
         let review = try await vault.inspect { state, vault in
-            let recipients = try VideoAudience(in: state, thread: thread, expected: audience)
+            let recipients = try VideoAudience(in: state, thread: thread, expected: audience,
+                                               now: Int64(Date().timeIntervalSince1970 * 1000))
             return VideoPreflight(account: try state.enrolled(), thread: thread, audience: recipients,
                                   access: vault.viewingAccess(for: thread), vault: vault, level: level)
         }
@@ -105,7 +106,8 @@ extension Exchange {
             try state.requireCurrentAccount(review.account)
             guard review.vault === vault, review.access.isValid else { throw Pairing.Failure.identityChanged }
             guard review.level.rawValue >= draft.capability.rawValue else { throw VideoTransfer.Failure.unsupported }
-            let current = try VideoAudience(in: state, thread: review.thread, expected: review.audience.group)
+            let current = try VideoAudience(in: state, thread: review.thread, expected: review.audience.group,
+                                            now: Int64(Date().timeIntervalSince1970 * 1000))
             if retention == .saved, current.policy != expectedPolicy { throw Failure.policyChanged }
             guard current == review.audience else { throw Pairing.Failure.identityChanged }
             return try state.queueVideo(video, draft: draft, review: current, playback: playback, retention: retention)
@@ -148,7 +150,7 @@ extension LocalState {
             try descriptor.validate(sender: me, recipient: peer, context: context, now: now)
             // Find out now if it can't be sealed. The real packet is sealed after the upload,
             // so this one is dropped and the session stays as it was.
-            _ = try descriptor.sealed(by: engine)
+            _ = try descriptor.sealed(by: engine, now: now)
             if let context {
                 entries.append(GroupEntry(recipient: GroupParticipant(context.owner), deliveryID: descriptor.deliveryID))
             }
@@ -193,13 +195,27 @@ extension LocalState {
     }
 }
 
-struct RejectedVideo: Codable, Sendable {
+struct RejectedVideo: Codable, Equatable, Sendable {
     let deadline: Int64
     var digest: Data?
     var retry = VideoRetry()
+
+    /// Finished with, although the relay lists it until then.
+    var isSettled: Bool { retry.after >= deadline }
+    /// Whether to leave it alone. If this phone's clock is set back, a wait is over, but not what is settled.
+    func holds(at now: Int64) -> Bool { isSettled ? retry.after > now : !retry.isOver(at: now) }
+
+    mutating func settle() { retry.after = deadline }
+
+    /// Wait, and longer each time. Only what is settled lasts until the end. By another clock, there may
+    /// still be time.
+    mutating func putOff(now: Int64) {
+        retry.wait(now: now, minimum: 60_000)
+        retry.after = min(retry.after, deadline - 1)
+    }
 }
 
-struct VideoReceive: Codable, Sendable {
+struct VideoReceive: Codable, Equatable, Sendable {
     let sender: Card
     let generation: UUID
     let owner: Card
@@ -240,20 +256,22 @@ struct VideoReceive: Codable, Sendable {
                                                   contact: state.contacts[sender.id], now: now),
                   descriptor.expiresAt == receipt.expiresAt,
                   descriptor.policy.map(PolicyStamp.init) == receipt.expectedPolicy
-            else { throw Relay.Failure.invalidResponse }
+            else { throw MismatchedPacket() }
+            // It may fit once the group has its next timer.
             if let policy = descriptor.policy, PolicyStamp(policy) == PolicyStamp(group.roster.policy),
-               policy != group.roster.policy { throw ChatPacket.Failure.invalidPolicy }
+               policy != group.roster.policy { throw MismatchedPacket() }
             context = grant
             message = .group(id: receipt.groupID, sender: receipt.sender, message: receipt.messageID)
         } else {
             context = nil
             message = .message(sender: sender.id, id: descriptor.messageID)
         }
+        guard descriptor.context == context, descriptor.deliveryID == deliveryID, descriptor.manifest == manifest
+        else { throw MismatchedPacket() }
         try descriptor.validate(sender: sender, recipient: owner, context: context, now: now)
-        guard descriptor.deliveryID == deliveryID, descriptor.manifest == manifest,
-              ChatPacket.validWindow(issuedAt: descriptor.issuedAt, expiresAt: descriptor.expiresAt,
-                                     relayExpiry: envelope.expiresAt, now: now)
-        else { throw VideoDescriptor.Failure.invalidDescriptor }
+        guard try ChatPacket.checkWindow(issuedAt: descriptor.issuedAt, expiresAt: descriptor.expiresAt,
+                                         relayExpiry: envelope.expiresAt, now: now)
+        else { throw MismatchedPacket() }
         return message
     }
 }
@@ -276,11 +294,11 @@ extension LocalState {
         guard receipts[incoming.receipt] == nil, !videoInbox.values.contains(where: { $0.receipt == incoming.receipt })
         else { return false }
         if var rejection = videoRejections[incoming.receipt] {
-            guard rejection.retry.after <= now, rejection.deadline == envelope.expiresAt else { return false }
+            guard !rejection.holds(at: now), rejection.deadline == envelope.expiresAt else { return false }
             // A corrected envelope may recover, but never fetch every part
             // again for the very same rejected packet and manifest.
             if let digest = rejection.digest, digest == (try envelope.digest(sender: peer)) {
-                rejection.retry.wait(now: now, minimum: 60_000)
+                rejection.putOff(now: now)
                 videoRejections[incoming.receipt] = rejection
                 return false
             }
@@ -296,7 +314,9 @@ extension LocalState {
     /// Drop every download this phone may no longer have. Open each packet that is still sealed
     /// once, before a conversation outruns the keys it needs. Its parts may take hours, so the
     /// session is committed now and the descriptor stays out of sight until then.
-    /// An invalid packet changes no session. It's rejected, and the first error returned.
+    /// A packet that Signal can't open changes no session. It's rejected, and the first error returned. So is
+    /// one that only this phone's clock is against, but nothing about it is remembered. One that is opened and
+    /// of no use is reported to nobody, as nothing is wrong with the connection.
     mutating func prepareDownloads(account: Account, now: Int64, ready: Set<UUID>) throws -> Error? {
         try requireCurrentAccount(account)
         var failure: Error?
@@ -308,18 +328,35 @@ extension LocalState {
                 let engine = SignalEngine(id: account.card.id, records: records,
                                           pins: [item.sender.id: item.sender.identityKey])
                 let bytes = try engine.open(item.packet, from: item.sender.id)
-                if let story = try StoryPacket.decode(bytes) {
-                    guard item.envelope.group == nil else { throw VideoDescriptor.Failure.invalidDescriptor }
+                let story = try engine.reading(bytes) {
+                    guard let story = try StoryPacket.decode(bytes) else { return nil as StoryPacket? }
+                    guard item.envelope.group == nil else { throw MismatchedPacket() }
                     try story.validate(from: item.sender.id, to: account.card.id, delivery: item.deliveryID,
                                        manifest: manifest, relayExpiry: item.envelope.expiresAt, now: now)
+                    return story
+                }
+                if let story {
                     records = try engine.records()
                     acceptStory(story, asset: id, incoming: item)
                     continue
                 }
-                let descriptor = try JSONDecoder().decode(VideoDescriptor.self, from: bytes)
-                _ = try item.validate(descriptor, manifest: manifest, in: self, now: now)
+                let descriptor = try engine.reading(bytes) {
+                    let descriptor = try JSONDecoder().decode(VideoDescriptor.self, from: bytes)
+                    _ = try item.validate(descriptor, manifest: manifest, in: self, now: now)
+                    return descriptor
+                }
                 records = try engine.records()
                 videoInbox[id]?.descriptor = descriptor
+            } catch let packet as UnusablePacket {
+                records = packet.records
+                discardDownload(id)
+                settle(item.receipt, until: item.envelope.expiresAt)
+            } catch is MismatchedPacket {
+                discardDownload(id)
+                putOff(item.receipt, until: item.envelope.expiresAt, now: now)
+            } catch ChatPacket.Failure.wrongClock {
+                discardDownload(id)
+                failure = failure ?? ChatPacket.Failure.wrongClock
             } catch {
                 try rejectDownload(id, now: now, invalidEnvelope: true)
                 failure = failure ?? error
@@ -340,7 +377,7 @@ extension LocalState {
         stories[id] = nil
         if item.isOpened {
             var rejection = videoRejections[item.receipt] ?? RejectedVideo(deadline: item.envelope.expiresAt)
-            rejection.retry.after = rejection.deadline
+            rejection.settle()
             videoRejections[item.receipt] = rejection
         }
         discardDownload(id)
@@ -353,9 +390,9 @@ extension LocalState {
         var rejection = videoRejections[key] ?? RejectedVideo(deadline: item.envelope.expiresAt)
         // A corrected envelope can only help a packet that was never opened.
         if permanent || (opened && invalidEnvelope) {
-            rejection.retry.after = rejection.deadline
+            rejection.settle()
         } else {
-            rejection.retry.wait(now: now, minimum: 60_000)
+            rejection.putOff(now: now)
             rejection.digest = invalidEnvelope ? try item.envelope.digest(sender: item.sender.id) : nil
         }
         videoRejections[key] = rejection

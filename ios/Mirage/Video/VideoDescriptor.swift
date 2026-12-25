@@ -129,7 +129,7 @@ struct VideoDescriptor: Codable, Equatable, Sendable {
               sender.identityKey.count == 33, recipient.identityKey.count == 33,
               sender.identityKey != recipient.identityKey, self.context == context,
               now >= 0, now <= Int64.max - 300_000,
-              ChatPacket.validWindow(issuedAt: issuedAt, expiresAt: expiresAt, relayExpiry: expiresAt, now: now),
+              try ChatPacket.checkWindow(issuedAt: issuedAt, expiresAt: expiresAt, relayExpiry: expiresAt, now: now),
               mediaType == "video/mp4", codec == "hevc", dynamicRange == "sdr",
               width == quality.width, height == quality.height, fps == quality.fps, bitRate == quality.bitRate,
               audioCodec == (hasAudio ? "aac" : nil), audioBitRate == (hasAudio ? VideoQuality.audioBitRate : nil),

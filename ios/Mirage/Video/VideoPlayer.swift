@@ -253,7 +253,11 @@ struct VideoSurface: UIViewRepresentable {
 
         override func layoutSubviews() {
             super.layoutSubviews()
+            // A layer without a view animates its own size, and the video is drawn too large until that ends.
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
             videoLayer?.frame = bounds
+            CATransaction.commit()
         }
     }
 

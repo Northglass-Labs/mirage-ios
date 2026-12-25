@@ -51,22 +51,27 @@ extension Relay {
 
 extension Exchange {
     /// Advertise this version and remember who else has it. Nobody loses a version,
-    /// so ask again only about the others.
-    func syncCapabilities(account: Account) async throws {
+    /// so ask again only about the others, and at once about someone new.
+    func syncCapabilities(account: Account, clock: SyncTime) async throws {
         let (friends, unknown) = try await vault.inspect { state, _ in
             try state.requireCurrentAccount(account)
             return (state.friendsWithoutStories, state.peersWithoutBuild7)
         }
+        let asking = Asked(account, about: Set(friends + unknown), at: clock.milliseconds, published: tally.value)
+        guard asking.isDue(since: capabilitiesAsked) else { return }
         let client = relay.authenticated(account)
         let newest = try await client.supporting(friends, .stories)
         let rest = unknown.filter { !newest.contains($0) }
         let found = rest.isEmpty ? newest : try await client.supporting(rest, .build7).union(newest)
-        guard !found.isEmpty else { return }
-        try await vault.transaction { state in
-            try state.requireCurrentAccount(account)
-            state.build7Peers = (state.build7Peers ?? []).union(found)
-            if !newest.isEmpty { state.storyPeers = (state.storyPeers ?? []).union(newest) }
+        if !found.isEmpty {
+            try await vault.transaction { state in
+                try state.requireCurrentAccount(account)
+                state.build7Peers = (state.build7Peers ?? []).union(found)
+                if !newest.isEmpty { state.storyPeers = (state.storyPeers ?? []).union(newest) }
+            }
         }
+        // An answer that couldn't be stored is lost, so ask again then.
+        capabilitiesAsked = asking
     }
 }
 

@@ -1,5 +1,6 @@
 import Foundation
 import SignalKit
+import Synchronization
 import XCTest
 @testable import Mirage
 
@@ -181,6 +182,39 @@ final class CapabilityTests: XCTestCase {
         try await a.sync()
         asked = await server.lookups
         XCTAssertEqual(asked, [.init(version: 3, ids: [])])
+    }
+
+    func testAnAnswerThatWasNotStoredIsAskedForAgain() async throws {
+        let server = CapabilityRelay(), phones = try await phones(server), a = phones[0]
+        let friends = Set(phones.dropFirst().map(\.id)), full = Mutex(false), answers = Mutex(0)
+        await server.advertise(Array(friends), 3)
+        let vault = try Vault(namespace: a.namespace, replace: { source, target in
+            if full.withLock({ $0 }) { throw CocoaError(.fileWriteOutOfSpace) }
+            guard rename(source.path, target.path) == 0 else { throw CocoaError(.fileWriteUnknown) }
+        })
+        let relay = try Relay(base: a.relay.base) { request in
+            let answer = try await server.respond(request)
+            if request.url?.lastPathComponent == "video-capability", answers.withLock({ $0 += 1; return $0 }) == 1 {
+                full.withLock { $0 = true }
+            }
+            return answer
+        }
+        let exchange = Exchange(vault: vault, relay: relay), start = Date()
+        func known() async throws -> Set<UUID>? { try await vault.inspect { state, _ in state.storyPeers } }
+        try await exchange.sync(now: start)
+        XCTAssertTrue(full.withLock { $0 })
+        full.withLock { $0 = false }
+        var found = try await known()
+        XCTAssertNil(found, "There was no room for the answer")
+
+        await server.forget()
+        try await exchange.sync(now: start + 1)
+        found = try await known()
+        XCTAssertEqual(found, friends)
+        await server.forget()
+        try await exchange.sync(now: start + 2)
+        let asked = await server.lookups
+        XCTAssertEqual(asked, [], "This answer was stored")
     }
 
     func testARelayWithoutStoriesStillLearnsBuild7() async throws {

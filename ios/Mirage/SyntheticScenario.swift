@@ -12,7 +12,7 @@ enum SyntheticScenario: String {
     case friendSelf, friendUnenrolled, friendViewer, friendWhileAdding, friendVideo
     case friendReplacement, friendInvalidReplacement, friendRetry, friendReconnect, username, friendAsked
 
-    case reactions, groupReactions, receipts, groupReceipts, saved
+    case reactions, groupReactions, receipts, groupReceipts, saved, savedVideo
     case libraryEmpty, library, libraryFailed
     case stories, storiesFirst
     case groupLake, groupChanging, groupMedia, groupFail, groupLong
@@ -98,6 +98,8 @@ enum SyntheticScenario: String {
                     }
                 }
             }
+            // Long enough for a picture.
+            if Self.opened == "loading", request.url?.lastPathComponent == "list" { try await Task.sleep(for: .seconds(15)) }
             return switch request.url?.lastPathComponent {
             case "send", "publish": (204, Data())
             case "list": (200, Data(#"{"entries":[]}"#.utf8))
@@ -137,7 +139,7 @@ enum SyntheticScenario: String {
                 let own = SignalEngine(id: me, records: SignalRecords(), pins: pins)
                 let card = try Card(id: me, identityKey: own.bootstrap().identityKey)
                 for (id, bundle) in zip(peers, bundles) {
-                    try own.establish(bundle)
+                    try own.establish(bundle, now: now)
                     state.contacts[id] = Contact(card: Card(id: id, identityKey: bundle.identityKey),
                         isFriend: true, localVerified: self != .denied, remoteVerified: self != .denied)
                 }
@@ -258,6 +260,7 @@ enum SyntheticScenario: String {
                                  outgoing: false, policy: nil)
                 }
             }
+            if self == .savedVideo { try await addVideo(vault, from: peers[0], time: now - 600_000) }
             if self == .replays {
                 for offset: Int64 in [120_000, 60_000] {
                     try await addPhoto(vault, from: peers[0], to: me, time: now - offset,
@@ -316,7 +319,7 @@ enum SyntheticScenario: String {
             session.page = .chats
             session.path = [.conversation(try await vault.inspect { state, _ in state.contacts.keys.first! })]
             fillLibrary(session)
-        case .saved, .receipts:
+        case .saved, .savedVideo, .receipts:
             session.page = .chats
             session.path = [.conversation(try await vault.inspect { state, _ in state.contacts.keys.first! })]
         case .groupReceipts:
@@ -334,6 +337,20 @@ enum SyntheticScenario: String {
         return args.firstIndex(of: "-mirage-open").flatMap { args.dropFirst($0 + 1).first }
     }
 
+    @MainActor private static var hasShownThumbnail = false
+
+    /// `-mirage-open thumbnail` opens the first photo or video in a chat and closes it again, for a recording.
+    @MainActor static func showThumbnail(in session: Session, open: () -> Void) async {
+        guard opened == "thumbnail", !hasShownThumbnail else { return }
+        hasShownThumbnail = true
+        do {
+            try await Task.sleep(for: .seconds(4))
+            open()
+            try await Task.sleep(for: .seconds(3))
+            session.closeSnap()
+        } catch {}
+    }
+
     @MainActor private static func show(in session: Session) async {
         guard let screen = opened else { return }
         await session.refresh()
@@ -341,7 +358,7 @@ enum SyntheticScenario: String {
         let friend = session.inbox.friends.first?.id, group = session.inbox.groups.first?.id
         switch screen {
         case "add": session.path = [.add]
-        case "settings", "username": session.path = [.settings]
+        case "settings", "username", "emoji": session.path = [.settings]
         case "draw", "drawn", "sendto":
             guard let photo = try? await Draft.prepare(jpeg(), framing: UIScreen.main.bounds.size) else { return }
             session.draft = photo
@@ -365,8 +382,14 @@ enum SyntheticScenario: String {
         case "alert": session.alert = "This is what a message from Mirage looks like."
         case "problem": session.alert = "Couldn’t create a link. Check your connection and storage, then try again."
         case "stories": session.page = .stories
-        case "storysettings": session.path = [.storySettings]
-        case "storyaudience": session.path = [.storySettings, .storyAudience]
+        case "storysettings": session.path = [.settings]
+        case "storyaudience": session.path = [.settings, .storyAudience]
+        case "loading":
+            // A notification was tapped, and what it was about hasn't come yet.
+            Task {
+                for _ in 0..<30 where !session.active { try? await Task.sleep(for: .milliseconds(100)) }
+                if let friend { session.open(PushNames.Note(sender: friend, media: false)) }
+            }
         case "storychat":
             session.path = session.inbox.friends.first { $0.name == "Nia Brooks" }.map { [.conversation(.direct($0.id))] } ?? []
         case "story", "mystory", "chatstory", "poststory", "viewers", "answer":
@@ -695,6 +718,23 @@ enum SyntheticScenario: String {
                              issuedAt: time + 1, outgoing: false, policy: .initial)
                 state.suspend(sender)
             }
+        }
+    }
+
+    /// Saved in the chat and watched, so that it shows its first frame.
+    @MainActor private func addVideo(_ vault: Vault, from sender: UUID, time: Int64) async throws {
+        let files = try vault.videoFiles, clip = try await Self.movie(files, quality: .hd30, audio: false)
+        defer { clip.discard() }
+        let video = try VideoParts.seal(file: clip.url, in: files.staging, id: UUID())
+        try await vault.transaction(publishingVideo: video) { state in
+            guard let author = state.contacts[sender]?.card, let me = state.account?.card else { throw Viewer.Failure.unavailable }
+            let descriptor = VideoDescriptor(manifest: video.manifest, key: video.key, sender: author, recipient: me, context: nil,
+                                             messageID: UUID(), deliveryID: UUID(), issuedAt: time, expiresAt: time + 86_400_000,
+                                             quality: clip.quality, hasAudio: clip.hasAudio, durationMS: clip.durationMS,
+                                             retention: .saved, playback: .loop, policy: .initial)
+            state.acceptVideo(descriptor, message: .message(sender: sender, id: descriptor.messageID), id: video.assetID,
+                              deadline: descriptor.expiresAt)
+            state.markSeen(video.assetID, at: Date())
         }
     }
 

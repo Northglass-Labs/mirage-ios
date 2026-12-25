@@ -95,7 +95,7 @@ struct FriendRequestsView: View {
             ForEach(requests.outgoing) { request in
                 let id = request.issuer.id
                 person(session.friend(id)?.name ?? requests.names[id] ?? "Account · \(id.uuidString.prefix(6))") {
-                    Text("Request sent. They have to approve it.")
+                    Text("Request sent – pending approval")
                 }
             }
         } header: {

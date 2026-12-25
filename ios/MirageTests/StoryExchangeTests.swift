@@ -1,5 +1,6 @@
 import Foundation
 import SignalKit
+import Synchronization
 import XCTest
 @testable import Mirage
 
@@ -27,9 +28,11 @@ final class StoryExchangeTests: XCTestCase {
         return try (connected(a), connected(b), connected(c), connected(d))
     }
 
-    private func drain(_ phone: GroupPhone, now: Date = Date()) async throws {
+    /// Pass the exchange that something else is using. Only one sync or load at a time goes through it.
+    private func drain(_ phone: GroupPhone, now: Date = Date(), through exchange: Exchange? = nil) async throws {
+        let exchange = exchange ?? phone.exchange
         for _ in 0..<12 {
-            if try await !phone.exchange.sync(now: now) { return }
+            if try await !exchange.sync(now: now) { return }
         }
         XCTFail("Retry loop failed to yield")
     }
@@ -112,6 +115,147 @@ final class StoryExchangeTests: XCTestCase {
         XCTAssertEqual(again, [0, 1], "It is here already")
     }
 
+    func testStoriesThatWaitAreFetchedInOneSyncAfterTheChat() async throws {
+        let (a, b, _, _) = try await phones()
+        let start = Date()
+        for index in 0..<5 { try await post(a, .photo, Data(repeating: UInt8(index), count: 5_000), now: start + Double(index)) }
+        let clip = try VideoParts.seal(bytes, in: a.vault.videoFiles.staging, id: UUID())
+        _ = try await a.exchange.sendVideo(clip, draft: VideoMetadata(quality: .hd60, durationMS: 2_345, hasAudio: true),
+                                           to: .direct(b.id), playback: .loop, retention: .saved,
+                                           expectedPolicy: .initial, audience: nil)
+        let queued = try await a.state()
+        let delivery = try XCTUnwrap(queued.videoOutbox[clip.assetID]?.copies.first?.deliveryID)
+        try await drain(a, now: start + 5)
+        let before = await mail.count("list")
+        let more = try await b.exchange.sync(now: start + 6)
+        XCTAssertFalse(more)
+        let state = try await b.state()
+        XCTAssertEqual(state.stories.count, 5)
+        for story in state.stories.values { XCTAssertNotNil(state.videoAssets[story.asset]) }
+        XCTAssertEqual(state.videos.count, 1)
+        let (lists, acks) = await (mail.count("list"), mail.acks)
+        XCTAssertEqual(lists - before, 1)
+        XCTAssertEqual(acks.count, 6)
+        XCTAssertEqual(acks.first, delivery.relayID, "Nobody waits for a story as for a message")
+    }
+
+    /// Someone opens a story while a sync moves a long video.
+    func testASyncMakesWayForAStoryAfterItsPart() async throws {
+        let (a, b, _, _) = try await phones()
+        let posted = try await post(a, clip)
+        try await drain(a)
+        try await drain(b)
+        let long = try VideoParts.seal(Data(repeating: 9, count: 2 * VideoManifest.clearPartSize + 10),
+                                       in: a.vault.videoFiles.staging, id: UUID())
+        _ = try await a.exchange.sendVideo(long, draft: VideoMetadata(quality: .hd60, durationMS: 2_345, hasAudio: true),
+                                           to: .direct(b.id), playback: .loop, retention: .saved,
+                                           expectedPolicy: .initial, audience: nil)
+        try await drain(a)
+        let exchange = b.exchange, watching = Mutex<Task<Void, Error>?>(nil)
+        await mail.interceptRead {
+            watching.withLock { $0 = Task { try await exchange.loadStory(posted.reference) } }
+            for _ in 0..<300 where await exchange.waiting.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        }
+        let more = try await exchange.sync(now: Date())
+        XCTAssertTrue(more, "The rest of the video waits")
+        try await XCTUnwrap(watching.withLock { $0 }).value
+        var reads = await mail.reads
+        XCTAssertEqual(reads, [0, 0], "One part of the video, then the story")
+        var state = try await b.state()
+        XCTAssertNotNil(try state.videoAssets[XCTUnwrap(state.story(posted.reference)).asset])
+        XCTAssertTrue(state.videos.isEmpty)
+        try await drain(b, through: exchange)
+        reads = await mail.reads
+        XCTAssertEqual(reads, [0, 0, 1, 2])
+        state = try await b.state()
+        XCTAssertEqual(state.videos.count, 1)
+    }
+
+    /// A story of three parts. The second phone knows it, but nobody has opened it there.
+    private func postLongStory(_ a: GroupPhone, to b: GroupPhone) async throws -> ItemReference {
+        let posted = try await post(a, clip, Data(repeating: 9, count: 2 * VideoManifest.clearPartSize + 10))
+        XCTAssertEqual(posted.manifest.parts.count, 3)
+        try await drain(a)
+        try await drain(b)
+        return posted.reference
+    }
+
+    /// Asks for a sync while the next part is on its way. That part arrives once the sync waits for its turn.
+    private func syncDuringNextPart(_ exchange: Exchange,
+                                    then act: @escaping @Sendable () async -> Void = {}) async -> Task<Bool, Error> {
+        let (asked, ask) = AsyncStream<Void>.makeStream()
+        await mail.interceptRead {
+            ask.finish()
+            for _ in 0..<300 where await exchange.waiting.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+            await act()
+        }
+        return Task {
+            for await _ in asked {}
+            return try await exchange.sync(now: Date())
+        }
+    }
+
+    /// Seeing a story asks for a sync, so one often waits while the next story loads.
+    func testAWatchedStoryKeepsItsTurnFromPartToPart() async throws {
+        let (a, b, _, _) = try await phones()
+        let exchange = b.exchange
+        for ahead in [false, true] {
+            let story = try await postLongStory(a, to: b)
+            let before = await mail.routes.count
+            let sync = await syncDuringNextPart(exchange)
+            try await exchange.loadStory(story, ahead: ahead)
+            _ = try await sync.value
+            let routes = await Array(mail.routes.dropFirst(before))
+            XCTAssertEqual(routes.count { $0 == "video-read" }, 3)
+            XCTAssertEqual(routes.count { $0 == "list" }, 1)
+            let list = try XCTUnwrap(routes.firstIndex(of: "list")), last = try XCTUnwrap(routes.lastIndex(of: "video-read"))
+            if ahead { XCTAssertLessThan(list, last, "Nobody watches this one yet") }
+            else { XCTAssertGreaterThan(list, last, "A sync went between two parts") }
+        }
+    }
+
+    func testAWatchedStoryThatTakesLongLetsASyncGoFirst() async throws {
+        let (a, b, _, _) = try await phones()
+        let story = try await postLongStory(a, to: b)
+        _ = try await a.exchange.sendText("Look at this", to: b.id, expectedPolicy: .initial)
+        try await drain(a)
+        let exchange = Exchange(vault: b.vault, relay: b.relay, videoTime: .zero)
+        let found = Mutex<(texts: Int, complete: Bool)?>(nil)
+        let before = await mail.routes.count
+        let sync = await syncDuringNextPart(exchange) { [mail] in
+            await mail.interceptRead {
+                let state = try await b.state()
+                found.withLock { $0 = (state.history.count, state.videoAssets.count > 0) }
+            }
+        }
+        try await exchange.loadStory(story)
+        _ = try await sync.value
+        let second = try XCTUnwrap(found.withLock { $0 })
+        XCTAssertEqual(second.texts, 1, "The text was here before the second part")
+        XCTAssertFalse(second.complete)
+        let routes = await mail.routes.dropFirst(before).filter { ["list", "video-read"].contains($0) }
+        XCTAssertEqual(routes, ["video-read", "list", "video-read", "video-read"])
+        let state = try await b.state()
+        XCTAssertNotNil(try state.videoAssets[XCTUnwrap(state.story(story)).asset])
+    }
+
+    func testAStoryClosedDuringAPartLeavesItsTurnToTheSync() async throws {
+        let (a, b, _, _) = try await phones()
+        let story = try await postLongStory(a, to: b)
+        let exchange = b.exchange, watching = Mutex<Task<Void, Error>?>(nil)
+        let before = await mail.routes.count
+        let sync = await syncDuringNextPart(exchange) { watching.withLock { $0?.cancel() } }
+        watching.withLock { $0 = Task { try await exchange.loadStory(story) } }
+        let result = try await XCTUnwrap(watching.withLock { $0 }).result
+        XCTAssertThrowsError(try result.get())
+        let more = try await sync.value
+        XCTAssertFalse(more)
+        let routes = await mail.routes.dropFirst(before).filter { ["list", "video-read"].contains($0) }
+        XCTAssertEqual(routes.prefix(3), ["video-read", "list", "video-read"], "Nobody watches any more")
+        let state = try await b.state()
+        XCTAssertNotNil(try state.videoAssets[XCTUnwrap(state.story(story)).asset], "They wanted to watch it")
+    }
+
     func testInterruptedVideoGoesOnWithTheNextSync() async throws {
         let (a, b, _, _) = try await phones()
         try await post(a, clip, Data(repeating: 9, count: VideoManifest.clearPartSize + 10))
@@ -129,6 +273,136 @@ final class StoryExchangeTests: XCTestCase {
         XCTAssertNotNil(state.videoAssets[story.asset])
     }
 
+    private func wait(_ what: String, until condition: () async throws -> Bool) async throws {
+        for _ in 0..<300 {
+            if try await condition() { return }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTFail("Never \(what)")
+    }
+
+    /// The relay takes longer over the next part than anyone waits.
+    private func stallNextPart() async {
+        await mail.interceptRead { try await Task.sleep(for: .seconds(60)) }
+    }
+
+    /// While someone watches a story, the next one loads. That alone is no reason to download it later.
+    func testTheNextStoryLoadsOnlyWhileSomeoneWatches() async throws {
+        let (a, b, _, _) = try await phones()
+        let jpeg = try PhotoCodec.copy(PhotoCodec.seal(StoryTests.picture(90, 160))), start = Date()
+        try await post(a, .photo, jpeg, now: start)
+        let next = try await post(a, clip, Data(repeating: 9, count: VideoManifest.clearPartSize + 10), now: start + 1)
+        try await drain(a, now: start + 1)
+        try await drain(b, now: start + 1)
+        let exchange = b.exchange, player = StoryPlayer(exchange: exchange, vault: b.vault)
+        player.photoTime = .seconds(60)
+        func open() async throws {
+            let shelf = try await b.vault.inspect { state, _ in StoryShelf(state, now: start + 2) }
+            player.open(try XCTUnwrap(shelf.friends.first))
+        }
+        func isHere() async throws -> Bool {
+            let state = try await b.state()
+            return try state.videoAssets[XCTUnwrap(state.story(next.reference)).asset] != nil
+        }
+
+        await stallNextPart()
+        try await open()
+        try await wait("showed the photo") { player.image != nil }
+        player.didDisplay()
+        try await wait("looked ahead") { await self.mail.reads.count == 2 }
+        player.close()
+        for wait in [2.0, 90, 600] { try await drain(b, now: start + wait, through: exchange) }
+        var reads = await mail.reads
+        XCTAssertEqual(reads, [0, 0], "Nobody watched it")
+        var here = try await isHere()
+        XCTAssertFalse(here)
+
+        // The photo was watched, so this starts at the video.
+        player.clear()
+        await stallNextPart()
+        try await open()
+        XCTAssertEqual(player.item?.id, next.reference)
+        try await wait("began to load") { await self.mail.reads.count == 3 }
+        player.close()
+        try await drain(b, now: start + 601, through: exchange)
+        here = try await isHere()
+        XCTAssertTrue(here, "Someone wanted to watch it")
+        reads = await mail.reads
+        XCTAssertEqual(reads, [0, 0, 0, 0, 1])
+    }
+
+    func testACancelledLoadIsNoFailedOne() async throws {
+        let (a, b, _, _) = try await phones()
+        let posted = try await post(a, clip, Data(repeating: 9, count: VideoManifest.clearPartSize + 10))
+        try await drain(a)
+        try await drain(b)
+        let exchange = b.exchange
+        func waits() async throws -> VideoRetry {
+            try await b.vault.transaction { state in
+                let asset = try XCTUnwrap(state.story(posted.reference)?.asset)
+                return try XCTUnwrap(state.videoInbox[asset]?.retry)
+            }
+        }
+        func load(ahead: Bool) -> Task<Void, Error> {
+            Task { try await exchange.loadStory(posted.reference, ahead: ahead) }
+        }
+        for ahead in [true, false] {
+            // A sync is going on.
+            await exchange.enter()
+            var loading = load(ahead: ahead)
+            try await wait("waited for its turn") { await !exchange.waiting.isEmpty }
+            loading.cancel()
+            await exchange.leave()
+            var result = await loading.result
+            XCTAssertThrowsError(try result.get(), "ahead \(ahead)")
+            var retry = try await waits()
+            XCTAssertEqual(retry, VideoRetry(), "ahead \(ahead)")
+            var reads = await mail.reads
+            XCTAssertEqual(reads.count, ahead ? 0 : 1, "Asked for a part that nobody waits for")
+
+            // A part is on its way.
+            await stallNextPart()
+            loading = load(ahead: ahead)
+            try await wait("asked for a part") { await self.mail.reads.count == (ahead ? 1 : 2) }
+            loading.cancel()
+            result = await loading.result
+            XCTAssertThrowsError(try result.get(), "ahead \(ahead)")
+            retry = try await waits()
+            XCTAssertEqual(retry, VideoRetry(), "ahead \(ahead)")
+            reads = await mail.reads
+            XCTAssertEqual(reads.count, ahead ? 1 : 2)
+        }
+        // A part that was lost does count.
+        await mail.fail("delay")
+        do {
+            try await exchange.loadStory(posted.reference)
+            XCTFail("Expected a lost part")
+        } catch URLError.timedOut {}
+        let retry = try await waits()
+        XCTAssertNotEqual(retry, VideoRetry())
+    }
+
+    /// A sync can take longer than someone looks. What they opened then comes with the next one.
+    func testAStoryClosedWhileASyncWasBusyLoadsLater() async throws {
+        let (a, b, _, _) = try await phones()
+        let posted = try await post(a, clip)
+        try await drain(a)
+        try await drain(b)
+        let exchange = b.exchange
+        await exchange.enter()
+        let loading = Task { try await exchange.loadStory(posted.reference) }
+        try await wait("waited for its turn") { await !exchange.waiting.isEmpty }
+        loading.cancel()
+        await exchange.leave()
+        let result = await loading.result
+        XCTAssertThrowsError(try result.get())
+        let reads = await mail.reads
+        XCTAssertTrue(reads.isEmpty, "Asked for a part that nobody waits for")
+        try await drain(b, through: exchange)
+        let state = try await b.state()
+        XCTAssertNotNil(try state.videoAssets[XCTUnwrap(state.story(posted.reference)).asset])
+    }
+
     func testDamagedPartsAreLoadedAgainForTheSameStory() async throws {
         let (a, b, _, _) = try await phones()
         let posted = try await post(a)
@@ -141,6 +415,110 @@ final class StoryExchangeTests: XCTestCase {
         XCTAssertEqual(state.stories.count, 1)
         XCTAssertEqual(state.stories[story.asset], story)
         XCTAssertEqual(try content(story, on: b), bytes)
+    }
+
+    /// The parts of a story, with a key that doesn't open them.
+    private func forged(_ posted: Story, by a: GroupPhone, for b: GroupPhone) async throws -> Envelope {
+        try await a.vault.transaction { state in
+            let story = Story(asset: UUID(), author: a.id, message: UUID(), issuedAt: posted.issuedAt,
+                              expiresAt: posted.expiresAt, manifest: posted.manifest,
+                              key: Data(repeating: 1, count: 32), content: posted.content)
+            let delivery = UUID()
+            let engine = SignalEngine(id: a.id, records: state.records, pins: [b.id: b.card.identityKey])
+            let packet = try engine.seal(StoryPacket(story, to: b.id, delivery: delivery).encode(), to: b.id)
+            state.records = try engine.records()
+            return Envelope(deliveryID: delivery.relayID, recipient: b.id.relayID, expiresAt: story.expiresAt,
+                            kind: packet.kind, packet: packet.bytes, attachmentID: story.manifest.attachmentID.relayID,
+                            ciphertext: nil, sender: a.id.relayID, videoManifest: story.manifest)
+        }
+    }
+
+    // Its parts are what the friend's message lists, so the same parts would only come again.
+    func testAStorySealedWithAnotherKeyDisappears() async throws {
+        let (a, b, _, _) = try await phones()
+        let posted = try await post(a)
+        try await drain(a)
+        try await mail.redeliver(forged(posted, by: a, for: b))
+        let start = Date()
+        for wait in [0.0, 1, 90, 400, 4_000] { try await drain(b, now: start + wait) }
+        let (reads, fetches) = await (mail.reads, mail.fetches)
+        XCTAssertEqual(reads, [0, 0], "One part for each story")
+        XCTAssertEqual(fetches, 2)
+        let state = try await b.state()
+        XCTAssertEqual(state.stories.values.map(\.reference), [posted.reference])
+        XCTAssertTrue(state.videoInbox.isEmpty && state.videoDownloads.isEmpty)
+    }
+
+    func testWatchingAStorySealedWithAnotherKeyEndsAsUnavailable() async throws {
+        let (a, b, _, _) = try await phones()
+        let posted = try await post(a, clip)
+        try await drain(a)
+        await mail.removeAll()
+        try await mail.redeliver(forged(posted, by: a, for: b))
+        try await drain(b)
+        let received = try await b.state()
+        let story = try XCTUnwrap(received.stories.values.first)
+        do {
+            try await b.exchange.loadStory(story.reference)
+            XCTFail("Nothing can open it")
+        } catch Viewer.Failure.unavailable {}
+        let state = try await b.state()
+        XCTAssertTrue(state.stories.isEmpty && state.videoInbox.isEmpty)
+    }
+
+    func testAStoryIsAcceptedOnceTheClockIsRight() async throws {
+        let (a, b, _, _) = try await phones()
+        let posted = try await post(a)
+        try await drain(a)
+        for attempt in 1...2 {
+            do {
+                try await b.sync(now: Date() - 360)
+                XCTFail("Expected another try later")
+            } catch ChatPacket.Failure.wrongClock {}
+            let state = try await b.state(), fetches = await mail.fetches
+            XCTAssertTrue(state.stories.isEmpty && state.videoInbox.isEmpty && state.videoRejections.isEmpty)
+            XCTAssertEqual(fetches, attempt)
+        }
+        try await drain(b)
+        let state = try await b.state()
+        XCTAssertEqual(state.stories.values.map(\.reference), [posted.reference])
+    }
+
+    func testAStoryThatCanNeverBeReadIsSettledOnce() async throws {
+        let (a, b, _, _) = try await phones()
+        let posted = try await post(a)
+        try await drain(a)
+        /// What A's phone would send if it described this story in another way.
+        func forge(_ change: @Sendable (inout [String: Any]) -> Void) async throws -> Envelope {
+            try await a.vault.transaction { state in
+                let delivery = UUID(), prefix = Data("mirage-story-v1\0".utf8)
+                let bytes = try StoryPacket(posted, to: b.id, delivery: delivery).encode()
+                var fields = try XCTUnwrap(JSONSerialization.jsonObject(with: bytes.dropFirst(prefix.count)) as? [String: Any])
+                change(&fields)
+                let engine = SignalEngine(id: a.id, records: state.records, pins: [b.id: b.card.identityKey])
+                let packet = try engine.seal(prefix + JSONSerialization.data(withJSONObject: fields), to: b.id)
+                state.records = try engine.records()
+                return Envelope(deliveryID: delivery.relayID, recipient: b.id.relayID, expiresAt: posted.expiresAt,
+                                kind: packet.kind, packet: packet.bytes, attachmentID: posted.manifest.attachmentID.relayID,
+                                ciphertext: nil, sender: a.id.relayID, videoManifest: posted.manifest)
+            }
+        }
+        await mail.removeAll()
+        try await mail.redeliver(forge { $0["content"] = ["media": "something new"] })
+        try await mail.redeliver(forge { $0["key"] = Data([1]).base64EncodedString() })
+        let start = Date()
+        for wait in [0.0, 1, 90, 400, 4_000, 80_000] {
+            let result = try await b.exchange.syncAll(now: start + wait)
+            XCTAssertNil(result.failure, "Nothing is wrong with the connection")
+        }
+        let fetches = await mail.fetches
+        XCTAssertEqual(fetches, 2, "Once each")
+        var state = try await b.state()
+        XCTAssertTrue(state.stories.isEmpty && state.videoInbox.isEmpty && state.receipts.isEmpty)
+        try await mail.redeliver(forge { _ in })
+        try await drain(b, now: start + 80_001)
+        state = try await b.state()
+        XCTAssertEqual(state.stories.values.map(\.reference), [posted.reference])
     }
 
     func testStoryTheRelayNoLongerHasDisappears() async throws {
@@ -180,6 +558,130 @@ final class StoryExchangeTests: XCTestCase {
         XCTAssertFalse(sent.contains { $0.contains("story") && $0.contains(c.id.relayID) })
     }
 
+    private func audience(_ phone: GroupPhone) async throws -> Int {
+        try await phone.vault.inspect { state, _ in StoryShelf(state, now: Date()).audience }
+    }
+
+    /// The relay takes fifty, in the order of their IDs. Those whose version isn't known are the first of all here.
+    func testFriendsWhoCanGetItComeBeforeThoseWhoMightNot() async throws {
+        let (a, b, c, d) = try await phones()
+        let unknown = (1...3).map { UUID(uuidString: "00000000-0000-4000-8000-00000000000\($0)")! }
+        let known = (4...50).map { _ in UUID() }
+        try await a.vault.transaction { state in
+            try StoryTests.befriend(unknown, withStories: false, in: &state)
+            try StoryTests.befriend(known, in: &state)
+            state.storyPeers?.formUnion([b, c, d].map(\.id))
+        }
+        let shown = try await audience(a)
+        XCTAssertEqual(shown, Story.friendLimit)
+        let posted = try await post(a)
+        XCTAssertEqual(posted.recipients?.count, shown)
+        // They have updated since this phone last asked, but there is no room for them.
+        try await drain(a)
+        let state = try await a.state()
+        XCTAssertEqual(state.stories[posted.asset]?.recipients,
+                       Dictionary(uniqueKeysWithValues: (known + [b, c, d].map(\.id)).map { ($0, .sent) }))
+    }
+
+    /// With room, someone whose version isn't known is asked about just before the upload.
+    func testSomeoneWhoHasUpdatedMeanwhileGetsItToo() async throws {
+        let (a, b, c, d) = try await phones()
+        try await a.vault.transaction { $0.storyPeers = [b.id, c.id] }
+        let shown = try await audience(a)
+        XCTAssertEqual(shown, 2)
+        let posted = try await post(a)
+        try await drain(a)
+        let state = try await a.state()
+        XCTAssertEqual(state.stories[posted.asset]?.recipients, [b.id: .sent, c.id: .sent, d.id: .sent])
+        let now = try await audience(a)
+        XCTAssertEqual(now, 3)
+    }
+
+    /// Until this phone's own answer has gone out, nothing can go to a new friend.
+    func testAFriendWhoCannotBeReachedYetIsNotCounted() async throws {
+        let (a, b, c, _) = try await phones()
+        try await greet(a, b)
+        let owner = Pairing(vault: c.vault, relay: c.relay), guest = Pairing(vault: b.vault, relay: b.relay)
+        let url = try await owner.issueLink(now: now)
+        try await guest.request(guest.previewLink(url, now: now), name: "River")
+        try await b.sync()
+        try await c.sync()
+        let review = try await c.state().pendingFriendRequests?.values.first?.reviewID
+        try await owner.decide(XCTUnwrap(review), approve: true)
+        try await c.sync()
+        await mail.fail("beforeStore")
+        do { try await b.sync(); XCTFail("Expected a lost answer") } catch URLError.timedOut {}
+        try await b.vault.transaction { state in
+            state.storyPeers = [a.id, c.id]
+            XCTAssertTrue(state.awaitsFriendConfirmation(c.id))
+        }
+        var shown = try await audience(b)
+        XCTAssertEqual(shown, 1)
+        let first = try await post(b)
+        XCTAssertEqual(first.recipients?.count, shown)
+        try await drain(b)
+        shown = try await audience(b)
+        XCTAssertEqual(shown, 2)
+        let second = try await post(b)
+        XCTAssertEqual(second.recipients?.count, shown)
+    }
+
+    /// B and C compared numbers at the same moment and wrote nothing for 31 days. One of the two never got an answer.
+    func testAFriendWhoNeverAnsweredGetsANewSessionWithTheNextSync() async throws {
+        let (a, b, c, _) = try await phones()
+        try await greet(a, b, c)
+        for (phone, peer) in [(b, c), (c, b)] {
+            let pairing = Pairing(vault: phone.vault, relay: phone.relay)
+            try await pairing.addFriend(peer.card, name: nil)
+            try await pairing.verify(peer.card, proof: .number(pairing.fingerprint(for: peer.card).number))
+        }
+        for phone in [b, c, b, c] { try await drain(phone) }
+        try await b.vault.crossSessions(with: c.vault, 31 * 86_400)
+        let isWaiting = try await b.vault.inspect { [now] state, _ in !state.records.canSeal(for: c.id, now: now) }
+        let (phone, friend) = isWaiting ? (b, c) : (c, b)
+        let other = try await friend.state()
+        XCTAssertTrue(other.records.canSeal(for: phone.id, now: now), "Only one of them waits")
+        var state = try await phone.state()
+        XCTAssertEqual(state.contacts[friend.id]?.canSend, true)
+        XCTAssertFalse(state.records.canSeal(for: friend.id, now: now))
+        var counted = try await audience(phone)
+        XCTAssertEqual(counted, 1, "Only A")
+
+        let before = await mail.groups.bundles.claims.count
+        for _ in 1...2 { try await phone.sync() }
+        let asked = try await mail.groups.bundles.asked(since: before)
+        XCTAssertEqual(asked, [false])
+        counted = try await audience(phone)
+        XCTAssertEqual(counted, 2)
+        let photo = try PhotoCodec.prepare(SyntheticScenario.jpeg(), framing: CGSize(width: 1, height: 1))
+        _ = try await phone.exchange.sendText("Long time", to: friend.id, expectedPolicy: .initial)
+        _ = try await phone.exchange.send(photo, to: friend.id, seconds: nil, retention: .saved, expectedPolicy: .initial)
+        let story = try await post(phone)
+        let group = try await phone.service.create(title: "Us", peers: [friend.id, a.id])
+        for next in [phone, friend] { try await drain(next) }
+        state = try await friend.state()
+        XCTAssertEqual(state.history.values.filter { $0.content == .text("Long time") }.count, 1)
+        XCTAssertEqual(state.inbox.map(\.snap.senderID), [phone.id])
+        XCTAssertNotNil(state.stories.values.first { $0.message == story.message })
+        XCTAssertNotNil(state.groups[group])
+    }
+
+    func testWhoeverWasLeftOutStaysSoAfterTheyAreRemovedAndAddedAgain() async throws {
+        let (a, b, c, d) = try await phones()
+        try await a.vault.transaction { state in
+            state.storySettings.excluded = [b.id]
+            let contact = try XCTUnwrap(state.contacts[b.id])
+            try state.removeFriend(b.card, now: 0)
+            XCTAssertNil(state.contacts[b.id].flatMap(state.storyAccess))
+            state.contacts[b.id] = Contact(card: contact.card, isFriend: true, localVerified: true, remoteVerified: true)
+            XCTAssertEqual(state.contacts[b.id].flatMap(state.storyAccess), .excluded)
+        }
+        let posted = try await post(a)
+        try await drain(a)
+        let state = try await a.state()
+        XCTAssertEqual(state.stories[posted.asset]?.recipients, [c.id: .sent, d.id: .sent])
+    }
+
     func testNobodyWithStoriesEndsTheUploadButKeepsYourCopy() async throws {
         let (a, b, c, d) = try await phones()
         for phone in [b, c, d] { await mail.withoutStories(phone.id) }
@@ -196,7 +698,7 @@ final class StoryExchangeTests: XCTestCase {
     func testAFriendLostDuringTheUploadIsLeftOutOfTheCommit() async throws {
         let (a, b, c, d) = try await phones()
         let posted = try await post(a, clip, Data(repeating: 9, count: VideoManifest.clearPartSize + 10))
-        _ = try await a.exchange.sync(now: Date())
+        try await a.syncPart()
         var state = try await a.state()
         XCTAssertNotNil(state.videoOutbox[posted.asset]?.uploadID)
         try await a.vault.transaction { state in
@@ -217,7 +719,7 @@ final class StoryExchangeTests: XCTestCase {
     func testLosingEveryFriendCancelsTheUpload() async throws {
         let (a, b, c, d) = try await phones()
         let posted = try await post(a, clip, Data(repeating: 9, count: VideoManifest.clearPartSize + 10))
-        _ = try await a.exchange.sync(now: Date())
+        try await a.syncPart()
         try await a.vault.transaction { state in
             for phone in [b, c, d] { try state.removeFriend(phone.card, now: 0) }
         }
@@ -558,6 +1060,33 @@ extension StoryExchangeTests {
         }
     }
 
+    /// The relay has the others' copies. Sending them again would cost up to fifty packets each time.
+    func testOnceAdmittedOnlyThoseWhoStillWaitAreSentAgain() async throws {
+        let (a, b, c, d) = try await phones()
+        let start = Date()
+        for phone in [b, c] { await mail.refuse(phone.id, with: 429) }
+        let posted = try await post(a, now: start)
+        try await drain(a, now: start)
+        await mail.refuse(c.id, with: nil)
+        try await drain(a, now: start + 400)
+        await mail.refuse(b.id, with: nil)
+        await mail.fail("lostCommit")
+        do {
+            try await drain(a, now: start + 800)
+            XCTFail("Expected to lose the commit")
+        } catch URLError.timedOut {}
+        try await drain(a, now: start + 1_200)
+        let commits = try await mail.commits.map { Set(try recipients($0)) }
+        XCTAssertEqual(commits, [[b, c, d], [b, c], [b], [b]].map { Set($0.map(\.id.relayID)) })
+        let state = try await a.state()
+        XCTAssertEqual(state.stories[posted.asset]?.recipients, [b.id: .sent, c.id: .sent, d.id: .sent])
+        XCTAssertTrue(state.videoOutbox.isEmpty)
+        for phone in [b, c, d] {
+            let waiting = await mail.waiting(for: phone.id)
+            XCTAssertEqual(waiting, 1)
+        }
+    }
+
     func testAFriendRemovedAfterALostCommitGetsNoRepeat() async throws {
         let (a, b, c, d) = try await phones()
         let start = Date()
@@ -593,7 +1122,7 @@ extension StoryExchangeTests {
         // It is uploading already.
         try await a.vault.transaction { $0.storySettings.excluded = [] }
         let second = try await post(a, clip, Data(repeating: 9, count: VideoManifest.clearPartSize + 10))
-        _ = try await a.exchange.sync(now: Date())
+        try await a.syncPart()
         try await a.vault.transaction { $0.storySettings.excluded = [d.id] }
         try await drain(a)
         state = try await a.state()
@@ -612,7 +1141,7 @@ extension StoryExchangeTests {
 
         _ = try await film(b, to: a.id)
         var steps = 0
-        while try await b.exchange.sync(now: Date()) {
+        while try await b.syncPart() {
             steps += 1
             XCTAssertLessThan(steps, 12)
             let state = try await b.state()

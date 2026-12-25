@@ -41,15 +41,17 @@ struct StoryPacket: Codable, Sendable {
 
     func validate(from sender: UUID, to recipient: UUID, delivery: UUID, manifest: VideoManifest,
                   relayExpiry: Int64, now: Int64) throws {
-        guard self.sender == sender, self.recipient == recipient, sender != recipient, deliveryID == delivery,
-              self.manifest == manifest, key.count == 32,
-              ChatPacket.validWindow(issuedAt: issuedAt, expiresAt: expiresAt, relayExpiry: relayExpiry, now: now)
+        guard self.sender == sender, self.recipient == recipient, sender != recipient, key.count == 32,
+              ChatPacket.lastsOneDay(issuedAt: issuedAt, expiresAt: expiresAt)
         else { throw VideoDescriptor.Failure.invalidDescriptor }
+        guard deliveryID == delivery, self.manifest == manifest,
+              try ChatPacket.checkWindow(issuedAt: issuedAt, expiresAt: expiresAt, relayExpiry: relayExpiry, now: now)
+        else { throw MismatchedPacket() }
         try content.validate(clearSize: manifest.validate())
     }
 
-    func sealed(by engine: SignalEngine) throws -> ControlPacket {
-        let packet = try engine.seal(encode(), to: recipient)
+    func sealed(by engine: SignalEngine, now: Int64) throws -> ControlPacket {
+        let packet = try engine.seal(encode(), to: recipient, now: now)
         guard (1...65_536).contains(packet.bytes.count) else { throw Relay.Failure.status(413) }
         return ControlPacket(packet)
     }

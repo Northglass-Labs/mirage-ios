@@ -31,7 +31,8 @@ final class IntegrationTests: XCTestCase {
             } ?? Relay(base: endpoint)
             vault = try Vault(namespace: id)
             pairing = Pairing(vault: vault, relay: relay)
-            exchange = Exchange(vault: vault, relay: relay)
+            // One part each time, so that the relay can be inspected between two.
+            exchange = Exchange(vault: vault, relay: relay, videoTime: .zero)
         }
 
         func sync() async throws {
@@ -913,8 +914,12 @@ final class IntegrationTests: XCTestCase {
         XCTAssertTrue(sent.videoOutbox.isEmpty && sent.history[clip.assetID]?.status == .sent)
         evidence += try await inspect(endpoint, recipients: [b], video: send, parts: parts, marks: [b: 1])
 
+        // As the app loads it, with as many parts in each sync as there is time for.
         let phone = try Client(bobNamespace, endpoint)
-        for _ in parts { try await phone.sync() }
+        let exchange = Exchange(vault: phone.vault, relay: phone.pairing.relay)
+        var syncs = 1
+        while try await exchange.sync(now: Date()) { syncs += 1 }
+        XCTAssertLessThan(syncs, parts.count)
         try await phone.expectVideoDenied(delivery)
         evidence += try await inspect(endpoint, video: send, marks: [a: 1])
         let received = try await phone.state()

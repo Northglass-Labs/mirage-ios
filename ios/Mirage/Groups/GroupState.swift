@@ -30,7 +30,7 @@ struct GroupAudience: Codable, Equatable, Sendable {
     func member(_ id: UUID) -> GroupMember? { members.first { $0.id == id } }
 }
 
-struct GroupState: Codable, Sendable {
+struct GroupState: Codable, Equatable, Sendable {
     var title: String
     let creator: UUID
     var roster: GroupAudience
@@ -48,7 +48,7 @@ struct GroupState: Codable, Sendable {
     var stamp: PolicyStamp { pendingPolicy ?? PolicyStamp(roster.policy) }
 }
 
-struct GroupIntroduction: Codable, Sendable {
+struct GroupIntroduction: Codable, Equatable, Sendable {
     let creator: UUID
     let recipient: UUID
     let title: String
@@ -59,13 +59,13 @@ struct GroupIntroduction: Codable, Sendable {
     var names: [UUID: String]?
 }
 
-struct PreviousRoster: Codable, Sendable {
+struct PreviousRoster: Codable, Equatable, Sendable {
     let roster: GroupAudience
     var proofs: Set<GroupProof>
     let expiresAt: Date
 }
 
-struct PendingGroupChange: Codable, Sendable {
+struct PendingGroupChange: Codable, Equatable, Sendable {
     let owner: Card
     let creator: UUID
     let request: GroupChange

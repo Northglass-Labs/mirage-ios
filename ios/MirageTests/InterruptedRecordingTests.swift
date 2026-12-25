@@ -210,6 +210,123 @@ final class InterruptedRecordingTests: XCTestCase {
         }
     }
 
+    // MARK: Two quick taps
+
+    private func shutterFrame() throws -> CGRect {
+        let shutter = try XCTUnwrap(find(CameraShutter.Control.self))
+        return shutter.convert(shutter.bounds, to: window)
+    }
+
+    private let picture = CGPoint(x: 200, y: 300)
+
+    func testTwoTapsOnThePictureFlipTheCamera() async throws {
+        try await open()
+        let camera = session.camera, window = try XCTUnwrap(window)
+        for front in [true, false] {
+            try await wait("camera") { camera.state == .ready }
+            try await Touches.tap(picture, in: window)
+            try await Task.sleep(for: .milliseconds(600))
+            XCTAssertEqual(camera.front, !front, "One tap does nothing")
+            try await Touches.tap(picture, times: 2, in: window)
+            try await wait("the other camera", seconds: 2) { camera.front == front }
+        }
+        try await wait("camera") { camera.state == .ready }
+        try await Touches.tap(picture, times: 3, in: window)
+        try await Task.sleep(for: .milliseconds(600))
+        XCTAssertTrue(camera.front, "One more tap doesn't flip it back")
+        XCTAssertNil(session.review)
+    }
+
+    func testControlsAndOtherGesturesKeepTheirTouches() async throws {
+        try await open()
+        let camera = session.camera, window = try XCTUnwrap(window)
+        try await wait("camera") { camera.state == .ready }
+        try await Task.sleep(for: .milliseconds(300))
+        let shutter = try shutterFrame()
+
+        // The third of four lenses, above the shutter.
+        try await Touches.tap(CGPoint(x: shutter.midX + 24, y: shutter.minY - 36), times: 2, in: window)
+        try await wait("the lens", seconds: 2) { camera.lens == 2 }
+        try await Touches.tap(CGPoint(x: 56, y: shutter.midY), in: window)
+        try await wait("the flash", seconds: 2) { camera.flashEnabled }
+        try await Touches.tap(CGPoint(x: 56, y: shutter.midY), times: 2, in: window)
+        try await Task.sleep(for: .milliseconds(400))
+        XCTAssertTrue(camera.flashEnabled, "Off and on again")
+
+        try await Touches.drag([(CGPoint(x: 190, y: 320), CGPoint(x: 120, y: 220)),
+                                (CGPoint(x: 210, y: 340), CGPoint(x: 280, y: 440))], in: window)
+        try await wait("the pinch", seconds: 2) { camera.zoom > 2 }
+        try await Task.sleep(for: .milliseconds(400))
+        XCTAssertFalse(camera.front)
+
+        try await Touches.tap(CGPoint(x: shutter.midX, y: shutter.midY), times: 2, in: window)
+        try await wait("the photo") { session.draft != nil }
+        XCTAssertFalse(camera.front)
+        session.discardReview()
+        try await wait("camera") { camera.state == .ready }
+        XCTAssertFalse(camera.front)
+
+        try await Touches.drag([(CGPoint(x: 330, y: 300), CGPoint(x: 40, y: 300))], in: window)
+        try await wait("the next page", seconds: 3) { session.page != .camera }
+        XCTAssertFalse(camera.front)
+    }
+
+    func testNothingFlipsDuringALockedRecording() async throws {
+        try await open()
+        _ = try await record(.locked)
+        let window = try XCTUnwrap(window)
+        try await wait("the zoom") { find(ZoomSurface.Control.self) != nil }
+        // Touches do arrive there.
+        try await Touches.drag([(CGPoint(x: 200, y: 450), picture)], in: window)
+        try await wait("the drag", seconds: 2) { session.camera.zoom > 1 }
+        try await Touches.tap(picture, times: 2, in: window)
+        try await Task.sleep(for: .milliseconds(400))
+        XCTAssertFalse(session.camera.front)
+        XCTAssertTrue(recording)
+        session.camera.cancelVideo()
+    }
+
+    // MARK: Interrupted while nothing is recorded
+
+    func testAnIdleCameraThatIsInterruptedSaysSoAndComesBackByItself() async throws {
+        try await open()
+        let camera = session.camera
+        try await wait("camera") { camera.state == .ready }
+        center.post(name: AVCaptureSession.wasInterruptedNotification, object: camera.captureSession, userInfo: [
+            AVCaptureSessionInterruptionReasonKey: AVCaptureSession.InterruptionReason.audioDeviceInUseByAnotherClient.rawValue])
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(camera.state, .ready, "A call takes only the microphone")
+        depart(.lostCamera)
+        try await wait("the notice", seconds: 3) { camera.state == .unavailable }
+        XCTAssertNil(session.alert)
+        center.post(name: AVCaptureSession.interruptionEndedNotification, object: camera.captureSession)
+        try await wait("the camera again", seconds: 3) { camera.state == .ready }
+    }
+
+    func testAnIdleCameraStartsAgainAfterTheSystemsMediaServicesDid() async throws {
+        try await open()
+        let camera = session.camera
+        try await wait("camera") { camera.state == .ready }
+        let before = camera.generation
+        center.post(name: AVCaptureSession.runtimeErrorNotification, object: camera.captureSession, userInfo: [
+            AVCaptureSessionErrorKey: AVError(.mediaServicesWereReset)])
+        try await wait("a new start", seconds: 3) { camera.generation != before && camera.state == .ready }
+        XCTAssertNil(session.alert)
+    }
+
+    /// What arrives late belongs to the camera from before.
+    func testAnInterruptionFromBeforeLeavingDoesNotCountAfterIt() async throws {
+        try await open()
+        let camera = session.camera
+        try await wait("camera") { camera.state == .ready }
+        depart(.lostCamera)
+        resign()
+        activate()
+        try await wait("the camera again", seconds: 3) { camera.state == .ready }
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(camera.state, .ready)
+    }
+
     // MARK: Inactive and back
 
     func testInactiveEndsTheRecordingOnceAndKeepsItForTheReturn() async throws {

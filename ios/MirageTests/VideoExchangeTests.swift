@@ -26,11 +26,14 @@ actor VideoMailbox {
     private var onRead: (@Sendable () async throws -> Void)?
     private var onFetch: (@Sendable () async throws -> Void)?
     private var onStatus: (@Sendable () async throws -> Void)?
+    private var onPart: (@Sendable () async throws -> Void)?
     private var onCommit: (@Sendable () async throws -> Void)?
     private var accepted: [String: Data] = [:]
     private(set) var reservation: Data?
     /// The body and headers of every request.
     private(set) var requests: [Data] = []
+    private(set) var routes: [String] = []
+    func count(_ route: String) -> Int { routes.count { $0 == route } }
     private(set) var reserves: [Data] = []
     private(set) var uploaded: [Int] = []
     private(set) var commits: [Data] = []
@@ -59,6 +62,8 @@ actor VideoMailbox {
     func interceptRead(_ action: @escaping @Sendable () async throws -> Void) { onRead = action }
     func interceptFetch(_ action: @escaping @Sendable () async throws -> Void) { onFetch = action }
     func interceptStatus(_ action: @escaping @Sendable () async throws -> Void) { onStatus = action }
+    /// Before the relay has it.
+    func interceptPart(_ action: @escaping @Sendable () async throws -> Void) { onPart = action }
     func interceptCommit(_ action: @escaping @Sendable () async throws -> Void) { onCommit = action }
 
     /// Digests left out of a reservation are checked against their packets alone.
@@ -113,6 +118,9 @@ actor VideoMailbox {
         messages[envelope.deliveryID] = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(envelope)) as? Object)
     }
 
+    /// Nothing waits here any more.
+    func removeAll() { messages = [:] }
+
     func closeOnFetch() throws -> String {
         let id = try XCTUnwrap(messages.keys.first)
         faults.insert("closed:" + id)
@@ -137,6 +145,7 @@ actor VideoMailbox {
         if faults.contains("offline") { throw URLError(.notConnectedToInternet) }
         let data = try XCTUnwrap(request.httpBody)
         requests.append(Data("\(request) \(request.allHTTPHeaderFields ?? [:])".utf8) + data)
+        routes.append(request.url?.lastPathComponent ?? "")
         let sender = try XCTUnwrap(request.value(forHTTPHeaderField: "X-Mirage-Device"))
         XCTAssertEqual(request.httpMethod, "POST")
         XCTAssertNil(request.url?.query)
@@ -149,6 +158,9 @@ actor VideoMailbox {
             XCTAssertTrue(open.contains(target))
             let index = try XCTUnwrap(request.value(forHTTPHeaderField: "X-Mirage-Part").flatMap(Int.init))
             uploaded.append(index)
+            let action = onPart
+            onPart = nil
+            try await action?()
             if faults.remove("rejectPart") != nil { return (409, Data()) }
             parts[target, default: [:]][index] = data
             if faults.remove("part") != nil { throw URLError(.timedOut) }
@@ -409,7 +421,7 @@ final class VideoExchangeTests: XCTestCase {
         let (_, issuer, requester) = try await setup()
         let receipt = try await pendingReceipt(issuer: issuer, requester: requester)
         let clip = try await send(requester, to: issuer)
-        try await requester.sync()
+        try await requester.syncPart()
         let started = try await requester.state()
         let upload = try XCTUnwrap(started.videoOutbox[clip.assetID]?.uploadID)
         await mail.interceptStatus {
@@ -511,7 +523,7 @@ final class VideoExchangeTests: XCTestCase {
         XCTAssertEqual(sent.history[original.assetID]?.status, .sent)
         XCTAssertTrue(sent.videoAssets.isEmpty)
         try await assertNoKey(original, on: restart)
-        try await b.sync()
+        try await b.syncPart()
         let partial = try await b.state()
         XCTAssertTrue(partial.history.isEmpty && partial.videos.isEmpty && partial.receipts.isEmpty)
         XCTAssertEqual(partial.videoDownloads.values.first, original.manifest)
@@ -565,6 +577,221 @@ final class VideoExchangeTests: XCTestCase {
         XCTAssertEqual(final.videos.count, 1)
     }
 
+    // MARK: One sync for several parts
+
+    func testAWholeVideoMovesInOneSync() async throws {
+        let (a, b, _) = try await setup()
+        let clip = try seal(a, count: 2 * 4_194_276 + 1)
+        XCTAssertEqual(clip.manifest.parts.count, 3)
+        _ = try await a.exchange.sendVideo(clip, draft: draft, to: .direct(b.id), playback: .loop,
+                                           retention: .saved, expectedPolicy: .initial, audience: nil)
+        var more = try await a.exchange.sync(now: Date())
+        XCTAssertFalse(more)
+        var lists = await mail.count("list")
+        XCTAssertEqual(lists, 1)
+        let (uploaded, commits) = await (mail.uploaded, mail.commits)
+        XCTAssertEqual(uploaded, [0, 1, 2])
+        XCTAssertEqual(commits.count, 1)
+        let sent = try await a.state()
+        XCTAssertEqual(sent.history[clip.assetID]?.status, .sent)
+
+        more = try await b.exchange.sync(now: Date())
+        XCTAssertFalse(more)
+        lists = await mail.count("list")
+        XCTAssertEqual(lists, 2)
+        let (reads, acks) = await (mail.reads, mail.acks)
+        XCTAssertEqual(reads, [0, 1, 2])
+        XCTAssertEqual(acks.count, 1)
+        let received = try await b.state()
+        XCTAssertEqual(received.videos.values.map(\.key), [clip.key])
+    }
+
+    func testASyncStopsBetweenPartsOnceItsTimeIsOver() async throws {
+        let (a, b, _) = try await setup()
+        let clip = try seal(a, count: 2 * 4_194_276 + 1)
+        _ = try await a.exchange.sendVideo(clip, draft: draft, to: .direct(b.id), playback: .loop,
+                                           retention: .saved, expectedPolicy: .initial, audience: nil)
+        let short = Exchange(vault: a.vault, relay: a.relay, videoTime: .zero)
+        for part in 0..<3 {
+            let more = try await short.sync(now: Date())
+            XCTAssertTrue(more)
+            let uploaded = await mail.uploaded
+            XCTAssertEqual(uploaded, Array(0...part))
+        }
+        let more = try await short.sync(now: Date())
+        XCTAssertFalse(more)
+        let commits = await mail.commits
+        XCTAssertEqual(commits.count, 1)
+    }
+
+    /// Someone leaves Mirage in the middle of a part. Nothing failed, so the video goes on as soon as they are back.
+    func testLeavingDuringAnUploadIsNoFailedTry() async throws {
+        let (a, b, _) = try await setup(), start = Date()
+        let clip = try await send(a, to: b, twoParts: true)
+        func upload() async throws -> VideoSend {
+            let state = try await a.state()
+            return try XCTUnwrap(state.videoOutbox[clip.assetID])
+        }
+        try await a.syncPart(now: start)
+        for left in 1...2 {
+            await mail.interceptPart { try await Task.sleep(for: .seconds(60)) }
+            let syncing = Task { try await a.sync(now: start) }
+            let deadline = ContinuousClock.now + .seconds(10)
+            while await mail.uploaded.count == left, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(2)) }
+            syncing.cancel()
+            let result = await syncing.result
+            XCTAssertThrowsError(try result.get())
+            let send = try await upload()
+            XCTAssertFalse(send.submitted)
+            XCTAssertEqual(send.retry, VideoRetry(), "Left \(left) times")
+            XCTAssertEqual(UploadState(send, clip.manifest), .sending(clip.manifest.fraction(of: clip.manifest.parts[0].size)))
+        }
+        // A part that was lost does count.
+        await mail.interceptPart { throw URLError(.timedOut) }
+        do { try await a.sync(now: start); XCTFail("Expected a lost part") } catch URLError.timedOut {}
+        let send = try await upload()
+        XCTAssertNotEqual(send.retry, VideoRetry())
+        XCTAssertEqual(UploadState(send, clip.manifest), .paused)
+        try await drain(a, now: start + 90)
+        let uploaded = await mail.uploaded, state = try await a.state()
+        XCTAssertEqual(uploaded, [0, 1, 1, 1, 1])
+        XCTAssertEqual(state.history[clip.assetID]?.status, .sent)
+    }
+
+    func testAnAnsweredCountIsNotAskedForAgainWhenTheLastResortBundleFails() async throws {
+        let (a, _, _) = try await setup()
+        let exchange = a.exchange, start = Date()
+        await mail.groups.answerLastResort(with: 500)
+        for wait in [0.0, 1, 60] {
+            do { _ = try await exchange.sync(now: start + wait); XCTFail("It failed") } catch Relay.Failure.status(500) {}
+            let counts = await mail.count("count")
+            XCTAssertEqual(counts, 1, "After \(wait) seconds")
+        }
+        await mail.groups.answerLastResort(with: nil)
+        try await exchange.sync(now: start + 61)
+        let bodies = await mail.groups.bundles.publications, offered = await mail.groups.bundles.lastResort(of: a.id)
+        XCTAssertEqual(bodies.count, 4)
+        XCTAssertEqual(Set(bodies).count, 1, "The same bundle each time")
+        XCTAssertNotNil(offered)
+    }
+
+    /// Neither changes by itself, or because of what this phone sends. Someone new, or new keys, are a reason to
+    /// ask again.
+    func testKeysAndCapabilitiesAreAskedAboutNowAndThen() async throws {
+        let (a, b, _) = try await setup()
+        let exchange = a.exchange, start = Date()
+        func asked(_ after: TimeInterval) async throws -> [Int] {
+            let before = await [mail.count("count"), mail.count("video-capability")]
+            _ = try await exchange.sync(now: start + after)
+            let now = await [mail.count("count"), mail.count("video-capability")]
+            return zip(now, before).map { $0 - $1 }
+        }
+        // The phones of these tests know nothing about each other's Mirage yet.
+        try await b.sync(now: start)
+        var first = try await asked(0)
+        XCTAssertEqual(first[0], 1)
+        XCTAssertGreaterThan(first[1], 0)
+        first = try await asked(0.5)
+        XCTAssertEqual(first, [1, 0], "Its first last-resort bundle has gone out, after the count")
+        for wait in [1.0, 60, 290] {
+            first = try await asked(wait)
+            XCTAssertEqual(first, [0, 0], "After \(wait) seconds")
+        }
+        _ = try await exchange.sendText("Hi", to: b.id, expectedPolicy: .initial)
+        var sent = await mail.count("send")
+        first = try await asked(291)
+        XCTAssertEqual(first, [0, 0], "With a text")
+        var sends = await mail.count("send")
+        XCTAssertEqual(sends, sent + 1)
+        try await b.sync(now: start + 291)
+        _ = try await b.exchange.sendText("Hi", to: a.id, expectedPolicy: .initial)
+        try await b.sync(now: start + 292)
+        sent = await mail.count("send")
+        for wait in [293.0, 294] {
+            first = try await asked(wait)
+            XCTAssertEqual(first, [0, 0], "With a receipt, and after it")
+        }
+        sends = await mail.count("send")
+        XCTAssertEqual(sends, sent + 1, "The receipt for their text")
+        first = try await asked(301)
+        XCTAssertEqual(first[0], 1)
+        XCTAssertGreaterThan(first[1], 0)
+        first = try await asked(302)
+        XCTAssertEqual(first, [0, 0], "Nothing was found, which is an answer too")
+
+        // New keys that went out may mean that others are gone.
+        let before = await mail.count("publish")
+        try await a.vault.transaction { state in
+            let engine = SignalEngine(id: a.id, records: state.records, pins: [:])
+            state.account?.pending = [try engine.bootstrap()]
+            state.records = try engine.records()
+        }
+        first = try await asked(303)
+        let published = await mail.count("publish")
+        XCTAssertEqual(published, before + 1)
+        XCTAssertEqual(first[0], 0)
+        XCTAssertGreaterThan(first[1], 0)
+        first = try await asked(304)
+        XCTAssertEqual(first, [1, 0])
+        first = try await asked(305)
+        XCTAssertEqual(first, [0, 0])
+        // This phone's clock went back.
+        first = try await asked(-3_600)
+        XCTAssertEqual(first[0], 1)
+        XCTAssertGreaterThan(first[1], 0)
+
+        // What failed is asked again.
+        await mail.fail("offline")
+        do { _ = try await exchange.sync(now: start + 400); XCTFail("Offline") } catch URLError.notConnectedToInternet {}
+        await mail.restore("offline")
+        first = try await asked(401)
+        XCTAssertEqual(first[0], 1)
+        XCTAssertGreaterThan(first[1], 0)
+
+        try await a.vault.transaction { state in
+            let card = Card(id: UUID(), identityKey: b.card.identityKey)
+            state.contacts[card.id] = Contact(card: card, isFriend: true, localVerified: true, remoteVerified: true)
+        }
+        first = try await asked(402)
+        XCTAssertEqual(first[0], 0)
+        XCTAssertGreaterThan(first[1], 0, "A new friend")
+    }
+
+    /// Each try can take until it times out, and the video would wait for it.
+    func testAReceiptThatFailsIsTriedOnceWhileAVideoMoves() async throws {
+        let (a, b, _) = try await setup()
+        _ = try await a.exchange.sendText("Hi", to: b.id, expectedPolicy: .initial)
+        try await drain(a)
+        try await drain(b)
+        let start = Date()
+        for (index, count) in [29, 2 * 4_194_276 + 1].enumerated() {
+            _ = try await a.exchange.sendVideo(seal(a, count: count), draft: draft, to: .direct(b.id), playback: .loop,
+                                               retention: .saved, expectedPolicy: .initial, audience: nil)
+            try await drain(a, now: start + Double(index))
+        }
+        let tries = Mutex(0), fails = Mutex(true)
+        let relay = try Relay(base: b.relay.base) { [mail] request in
+            guard request.url?.lastPathComponent == "send" else { return try await mail.respond(request) }
+            tries.withLock { $0 += 1 }
+            return fails.withLock { $0 } ? (500, Data()) : try await mail.respond(request)
+        }
+        let exchange = Exchange(vault: b.vault, relay: relay)
+        var more = try await exchange.sync(now: start + 2)
+        XCTAssertFalse(more)
+        let reads = await mail.reads
+        XCTAssertEqual(reads, [0, 0, 1, 2], "The receipt for the first one waits while the second one loads")
+        XCTAssertEqual(tries.withLock { $0 }, 1)
+        var state = try await b.state()
+        XCTAssertEqual(state.videos.count, 2)
+        XCTAssertEqual(state.pendingMarks?.isEmpty, false)
+
+        fails.withLock { $0 = false }
+        more = try await exchange.sync(now: start + 3)
+        XCTAssertFalse(more)
+        state = try await b.state()
+        XCTAssertEqual(state.pendingMarks?.isEmpty, true, "It goes with a later sync")
+    }
+
     // MARK: Long uploads
 
     private struct Upload {
@@ -577,7 +804,8 @@ final class VideoExchangeTests: XCTestCase {
         let start: Date
     }
 
-    private let distant: Int64 = 4_000_000_000_000
+    /// Longer than these tests take. No wait is more than five minutes, unless the clock was wrong.
+    private var later: Int64 { Int64(Date().timeIntervalSince1970 * 1000) + 290_000 }
 
     /// Only the first part of A's temporary two-part clip is up, and the rest is stuck.
     private func uploading(inGroup: Bool = false) async throws -> Upload {
@@ -592,8 +820,8 @@ final class VideoExchangeTests: XCTestCase {
         let clip = try seal(a, twoParts: true), start = Date()
         _ = try await a.exchange.sendVideo(clip, draft: draft, to: roster.map { .group($0.id) } ?? .direct(b.id),
                                            playback: .loop, retention: .replay, expectedPolicy: nil, audience: roster)
-        try await a.sync(now: start)
-        try await stall(a, until: distant)
+        try await a.syncPart(now: start)
+        try await stall(a, until: later)
         let uploaded = await relay.clips.uploaded
         XCTAssertEqual(uploaded, [0])
         return Upload(relay: relay, a: a, b: b, c: c, clip: clip, group: roster?.id, start: start)
@@ -721,7 +949,7 @@ final class VideoExchangeTests: XCTestCase {
         await relay.clips.fail("lostCommit")
         do { try await drain(a, now: start); XCTFail("The commit was lost") } catch URLError.timedOut {}
         await relay.clips.release()
-        try await a.sync(now: start + 5)
+        try await a.syncPart(now: start + 5)
         let commits = await relay.clips.commits, reads = await relay.clips.reads
         XCTAssertEqual(commits.count, 3)
         XCTAssertEqual(commits[1], commits.last)
@@ -738,14 +966,14 @@ final class VideoExchangeTests: XCTestCase {
         let (a, b, c) = try await setup()
         let start = Date()
         let older = try await send(a, to: b, twoParts: true)
-        try await a.sync(now: start)
+        try await a.syncPart(now: start)
         try await stall(a, until: SyncTime(start + 10).milliseconds)
         let newer = try await send(a, to: c)
         await mail.fail("lostCommit")
         do { try await drain(a, now: start); XCTFail("The commit was lost") } catch URLError.timedOut {}
         // Losing the reply again doesn't stop the older one either.
         await mail.fail("lostCommit")
-        let more = try await a.exchange.sync(now: start + 15)
+        let more = try await a.syncPart(now: start + 15)
         XCTAssertTrue(more)
         let repeated = await mail.commits, uploaded = await mail.uploaded
         XCTAssertEqual(repeated.count, 2)
@@ -758,6 +986,24 @@ final class VideoExchangeTests: XCTestCase {
         let sent = try await a.state()
         for clip in [older, newer] { XCTAssertEqual(sent.history[clip.assetID]?.status, .sent) }
         XCTAssertTrue(sent.videoOutbox.isEmpty)
+    }
+
+    /// This phone couldn't place its group at first, and its clock was ten hours ahead.
+    func testAPutOffVideoIsTakenOnceTheClockIsSetBack() async throws {
+        let (a, b, _) = try await setup()
+        let clip = try await send(a, to: b)
+        let queued = try await a.state()
+        let delivery = try XCTUnwrap(queued.videoOutbox[clip.assetID]?.copies.first?.deliveryID)
+        try await drain(a)
+        let envelope = try await b.relay.authenticated(b.state().enrolled())
+            .post(.fetch, ["deliveryID": delivery.relayID], as: Envelope.self)
+        let ahead = Int64(Date().timeIntervalSince1970 * 1000) + 36_000_000
+        try await b.vault.transaction {
+            $0.putOff(.delivery(sender: a.id, id: delivery), until: envelope.expiresAt, now: ahead)
+        }
+        try await drain(b)
+        let state = try await b.state()
+        XCTAssertEqual(state.videos.count, 1)
     }
 
     // One full inbox can last for hours. Every sync asks again, once if it is full, but nothing else waits for it.
@@ -1045,12 +1291,7 @@ final class VideoExchangeTests: XCTestCase {
         let (a, b) = (all[0], all[1])
         try await talk(a, b, rounds: 1)
         let intact = try await b.state().records
-        var fields = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(intact)) as? [String: Any])
-        // Each friend's ID is followed by the session with them.
-        let sessions = try XCTUnwrap(fields["sessions"] as? [String])
-        XCTAssertFalse(sessions.isEmpty)
-        fields["sessions"] = sessions.map { UUID(uuidString: $0) == nil ? Data([255, 255]).base64EncodedString() : $0 }
-        let damaged = try JSONDecoder().decode(SignalRecords.self, from: JSONSerialization.data(withJSONObject: fields))
+        let damaged = try intact.damaged()
         try await b.vault.transaction { $0.records = damaged }
         _ = try await a.exchange.sendText("Next", to: b.id, expectedPolicy: .initial)
         try await a.sync()
@@ -1077,7 +1318,8 @@ final class VideoExchangeTests: XCTestCase {
     }
 
     /// The app on this phone, without its regular sync. The relay refuses everything sent to these routes.
-    private func open(_ phone: GroupPhone, relay: ClipRelay, refusing routes: Set<String>) async throws -> (Session, SyncLog) {
+    private func open(_ phone: GroupPhone, relay: ClipRelay, refusing routes: Set<String>,
+                      videoTime: Duration) async throws -> (Session, SyncLog) {
         let log = SyncLog()
         let link = try Relay(base: phone.relay.base) { request in
             let route = request.url?.lastPathComponent ?? ""
@@ -1088,7 +1330,7 @@ final class VideoExchangeTests: XCTestCase {
             }
             return try await relay.respond(request)
         }
-        let session = Session(vault: phone.vault, relay: link, camera: Camera())
+        let session = Session(vault: phone.vault, relay: link, camera: Camera(), videoTime: videoTime)
         log.session = session
         session.active = true
         await session.refresh()
@@ -1100,8 +1342,17 @@ final class VideoExchangeTests: XCTestCase {
         try await XCTUnwrap(session.syncing).value
     }
 
-    func testVideoMovesWithoutWaitingWhileATextIsRefusedEverySync() async throws {
-        for uploading in [false, true] {
+    func testVideoMovesWithoutWaitingWhileATextIsRefused() async throws {
+        try await moveVideo(refusing: "send")
+    }
+
+    func testVideoMovesWithoutWaitingWhileAnotherStepFailsEverySync() async throws {
+        try await moveVideo(refusing: "count")
+    }
+
+    private func moveVideo(refusing route: String) async throws {
+        for (uploading, short) in [(false, true), (true, true), (false, false), (true, false)] {
+            let name = "uploading \(uploading), one part each time \(short)"
             let relay = ClipRelay()
             let all = try await pair(relay)
             let (a, b) = (all[0], all[1])
@@ -1112,17 +1363,20 @@ final class VideoExchangeTests: XCTestCase {
                                                retention: .saved, expectedPolicy: .initial, audience: nil)
             if !uploading { try await drain(a) }
             let (phone, peer) = uploading ? (a, b) : (b, a)
-            let (session, log) = try await open(phone, relay: relay, refusing: ["send"])
+            let (session, log) = try await open(phone, relay: relay, refusing: [route],
+                                                videoTime: short ? .zero : .seconds(20))
             defer { session.setActive(false) }
-            let text = try await phone.exchange.sendText("Refused", to: peer.id, expectedPolicy: .initial)
+            let text = try await phone.exchange.sendText("Hello", to: peer.id, expectedPolicy: .initial)
             try await syncOnce(session)
 
-            // One part each time, and then the commit. The first finds out that the text is refused.
-            XCTAssertEqual(log.offline, [false] + Array(repeating: true, count: uploading ? 3 : 2), "\(uploading)")
-            XCTAssertEqual(log.refused.count, log.offline.count, "\(uploading)")
-            XCTAssertTrue(session.offline, "\(uploading)")
+            // One part each time, and then the commit, if a sync has no time for more. A text that finds a full
+            // inbox waits, and nothing is wrong with the connection. The first sync finds out about anything else.
+            let fails = route != "send"
+            XCTAssertEqual(log.offline, [false] + Array(repeating: fails, count: !short ? 0 : uploading ? 3 : 2), name)
+            XCTAssertEqual(log.refused.count, fails ? log.offline.count : 1, name)
+            XCTAssertEqual(session.offline, fails, name)
             let state = try await phone.state()
-            XCTAssertEqual(state.statuses[text]?.status, .queued, "\(uploading)")
+            XCTAssertEqual(state.statuses[text]?.status, fails ? .sent : .queued, name)
             if uploading {
                 XCTAssertEqual(state.history[clip.assetID]?.status, .sent)
                 let (parts, commits) = await (relay.clips.uploaded, relay.clips.commits)
@@ -1140,7 +1394,7 @@ final class VideoExchangeTests: XCTestCase {
 
     func testAFailedSyncIsTriedAgainAtOnceOnlyForVideoThatCanMove() async throws {
         enum Case: CaseIterable { case noVideo, partRefused, cancellationsRefused, inactive }
-        for test in Case.allCases {
+        for (test, short) in Case.allCases.flatMap({ [($0, true), ($0, false)] }) {
             let relay = ClipRelay()
             let all = try await pair(relay)
             let (a, b) = (all[0], all[1])
@@ -1151,9 +1405,9 @@ final class VideoExchangeTests: XCTestCase {
                                                    retention: .saved, expectedPolicy: .initial, audience: nil)
                 try await drain(a)
             }
-            var routes: Set = ["send", "video-cancel"]
+            var routes: Set = ["count", "send", "video-cancel"]
             if test == .partRefused { routes.insert("video-read") }
-            let (session, log) = try await open(b, relay: relay, refusing: routes)
+            let (session, log) = try await open(b, relay: relay, refusing: routes, videoTime: short ? .zero : .seconds(20))
             defer { session.setActive(false) }
             _ = try await b.exchange.sendText("Refused", to: a.id, expectedPolicy: .initial)
             if test == .cancellationsRefused {
@@ -1165,7 +1419,7 @@ final class VideoExchangeTests: XCTestCase {
             if test == .inactive { await relay.clips.interceptRead { await session.setActive(false) } }
             try await syncOnce(session)
             // Each cancellation waits a minute after its own failure, so the next one is all that is left to do.
-            XCTAssertEqual(log.offline.count, test == .cancellationsRefused ? 3 : 1, "\(test)")
+            XCTAssertEqual(log.offline.count, short && test == .cancellationsRefused ? 3 : 1, "\(test)")
             XCTAssertEqual(log.refused.count { $0 == "video-cancel" }, test == .cancellationsRefused ? 3 : 0, "\(test)")
             XCTAssertEqual(session.offline, test != .inactive, "\(test)")
             session.setActive(false)
@@ -1213,7 +1467,7 @@ final class VideoExchangeTests: XCTestCase {
             try await b.sync()
         }
         try await drain(a)
-        try await b.sync()
+        try await b.syncPart()
         let partial = try await b.state()
         XCTAssertTrue(partial.history.isEmpty && partial.videos.isEmpty && partial.videoAssets.isEmpty)
         XCTAssertTrue(partial.receipts.isEmpty)
@@ -1270,7 +1524,7 @@ final class VideoExchangeTests: XCTestCase {
             var b = download.b
             let started = try await b.state()
             XCTAssertEqual(started.videoInbox[download.id]?.descriptor?.key, download.clip.key)
-            try await pause(b, until: Int64(Date().timeIntervalSince1970 * 1000) + 80_000_000)
+            try await pause(b, until: later)
             try await talk(a, b, rounds: 5)
             b = GroupPhone(namespace: b.namespace, card: b.card, vault: try Vault(namespace: b.namespace), relay: b.relay)
             try await talk(a, b, rounds: 6)
@@ -1344,14 +1598,14 @@ final class VideoExchangeTests: XCTestCase {
     func testUnreadableDownloadIsNotBlamedOnANewerVideo() async throws {
         let download = try await downloading()
         let (a, b, id) = (download.a, download.b, download.id)
-        try await pause(b, until: distant)
+        try await pause(b, until: later)
         let newer = try await send(a, to: b, twoParts: true)
         try await drain(a)
         // The first packet was already opened, so it can't be opened again.
         await download.relay.clips.interceptFetch {
             try await b.vault.transaction { $0.videoInbox[id]?.descriptor = nil }
         }
-        do { try await b.sync(); XCTFail("The first video is unreadable") } catch is UnreadablePacket {}
+        do { try await b.syncPart(); XCTFail("The first video is unreadable") } catch is UnreadablePacket {}
         let state = try await b.state()
         XCTAssertEqual(Array(state.videoRejections.keys), [.delivery(sender: a.id, id: download.delivery)])
         XCTAssertEqual(state.videoInbox.values.map(\.envelope.videoManifest), [newer.manifest])
@@ -1391,7 +1645,7 @@ final class VideoExchangeTests: XCTestCase {
                 }
             }
             // Nothing outlives the next sync, even while the download waits to retry.
-            try await pause(b, until: Int64(Date().timeIntervalSince1970 * 1000) + 80_000_000)
+            try await pause(b, until: later)
             for wait in [0.0, 90, 400] {
                 try await b.sync(now: Date() + wait)
                 try await assertDiscarded(download, change)
@@ -1499,7 +1753,7 @@ final class VideoExchangeTests: XCTestCase {
             try await drain(a)
             let sealed = try await b.state().records
             let start = Date()
-            try await b.sync(now: start)
+            try await b.syncPart(now: start)
             let (id, item) = try await b.vault.transaction { state in
                 let (id, item) = try XCTUnwrap(state.videoInbox.first)
                 let json = try JSONSerialization.jsonObject(with: JSONEncoder().encode(item))
@@ -1580,7 +1834,7 @@ final class VideoExchangeTests: XCTestCase {
         let closed = try await mail.closeOnFetch()
         let healthy = try await send(c, to: a, twoParts: true)
         try await drain(c)
-        let more = try await a.exchange.sync(now: Date())
+        let more = try await a.syncPart()
         XCTAssertTrue(more)
         try await drain(a)
         let received = try await a.state()
@@ -1697,8 +1951,7 @@ final class VideoExchangeTests: XCTestCase {
         }
         XCTAssertEqual(future.kind, 2)
         try await mail.redeliver(future)
-        do { try await b.sync(); XCTFail("Unsupported encrypted video") }
-        catch VideoDescriptor.Failure.invalidDescriptor {}
+        try await b.sync()
         let rejected = try await b.state()
         XCTAssertEqual(rejected.history.count, before.history.count)
         XCTAssertTrue(rejected.videoAssets.isEmpty)
@@ -1853,7 +2106,7 @@ final class VideoExchangeTests: XCTestCase {
             caption: caption, drawing: drawing)
         let engine = SignalEngine(id: a.id, records: try await a.state().records, pins: [b.id: b.card.identityKey])
         // A group adds less than 1 KB.
-        XCTAssertLessThan(try descriptor.sealed(by: engine).packet.count, 65_536 - 2_048)
+        XCTAssertLessThan(try descriptor.sealed(by: engine, now: descriptor.issuedAt).packet.count, 65_536 - 2_048)
     }
 
     func testInvalidTextRejectsTheVideo() async throws {
@@ -1878,7 +2131,7 @@ final class VideoExchangeTests: XCTestCase {
                             sender: a.id.relayID, videoManifest: clip.manifest)
         }
         try await mail.redeliver(forged)
-        do { try await b.sync(); XCTFail("Too much text") } catch VideoDescriptor.Failure.invalidDescriptor {}
+        try await b.sync()
         let rejected = try await b.state()
         XCTAssertTrue(rejected.videos.isEmpty && rejected.videoInbox.isEmpty && rejected.videoAssets.isEmpty)
         XCTAssertFalse(rejected.history.values.contains { !$0.outgoing })
@@ -1935,7 +2188,7 @@ final class VideoExchangeTests: XCTestCase {
                 let packets = try await useBuild6Format(clip, on: a)
                 try await assertNoKey(clip, on: a, name)
                 await relay.downgrade(b.id)
-                if reserved { try await a.sync() }
+                if reserved { try await a.syncPart() }
                 try await drain(try relaunched(a))
                 let sent = try await a.state()
                 XCTAssertEqual(sent.history[clip.assetID]?.status, .sent, name)
@@ -2001,7 +2254,7 @@ final class VideoExchangeTests: XCTestCase {
         let clip = try seal(a)
         _ = try await a.exchange.sendVideo(clip, draft: draft, to: .group(id), playback: .once,
                                            retention: .once, expectedPolicy: nil, audience: roster)
-        try await a.sync()
+        try await a.syncPart()
         try await a.service.remove(c.id, from: roster)
         try await drain(a)
         let state = try await a.state()
@@ -2143,7 +2396,7 @@ final class VideoExchangeTests: XCTestCase {
     func testCredentialReplacementDuringStatusPreventsCommit() async throws {
         let (a, b, _) = try await setup()
         let clip = try await send(a, to: b)
-        try await a.sync()
+        try await a.syncPart()
         let started = try await a.state()
         let upload = try XCTUnwrap(started.videoOutbox[clip.assetID]?.uploadID)
         await mail.interceptStatus {
@@ -2182,7 +2435,7 @@ final class VideoExchangeTests: XCTestCase {
         let clip = try seal(a)
         _ = try await a.exchange.sendVideo(clip, draft: draft, to: .direct(b.id), playback: .once,
                                            retention: .saved, expectedPolicy: .initial, audience: nil)
-        try await a.sync()
+        try await a.syncPart()
         await mail.interceptStatus {
             try await a.vault.transaction { $0.contacts[b.id]?.remoteVerified = false }
         }
@@ -2201,7 +2454,7 @@ final class VideoExchangeTests: XCTestCase {
         let clip = try seal(a)
         _ = try await a.exchange.sendVideo(clip, draft: draft, to: .direct(b.id), playback: .once,
                                            retention: .saved, expectedPolicy: policy, audience: nil)
-        try await a.sync()
+        try await a.syncPart()
         let expired = try await a.vault.transaction { state in
             _ = state.sweepPhotos(at: Date() + 301)
             return state
@@ -2223,7 +2476,7 @@ final class VideoExchangeTests: XCTestCase {
     func testOriginalReservationCapStopsRetryAndReleasesBytes() async throws {
         let (a, b, _) = try await setup()
         let clip = try await send(a, to: b)
-        try await a.sync()
+        try await a.syncPart()
         try await drain(a, now: Date() + 86_300)
         let expired = try await a.state()
         XCTAssertTrue(expired.videoAssets.isEmpty)
@@ -2267,8 +2520,10 @@ final class VideoExchangeTests: XCTestCase {
         _ = try await send(a, to: b)
         try await drain(a)
         await mail.fail("swap")
-        do { try await b.sync(); XCTFail("Wrong manifest") } catch VideoDescriptor.Failure.invalidDescriptor {}
+        try await b.sync()
         let rejected = try await b.state()
+        XCTAssertFalse(rejected.records.hasSession(with: a.id), "Signal opens a packet once")
+        XCTAssertEqual(rejected.videoRejections.values.map(\.isSettled), [false])
         XCTAssertTrue(rejected.history.isEmpty && rejected.receipts.isEmpty && rejected.videoDownloads.isEmpty)
         let acks = await mail.acks
         XCTAssertTrue(acks.isEmpty)
@@ -2281,7 +2536,7 @@ final class VideoExchangeTests: XCTestCase {
         let (a, b, _) = try await setup()
         _ = try await send(a, to: b, twoParts: true)
         try await drain(a)
-        try await b.sync()
+        try await b.syncPart()
         let staged = try await b.state()
         let id = try XCTUnwrap(staged.videoDownloads.keys.first)
         let part = try b.vault.videoFiles.staging.appending(path: id.uuidString).appending(path: "0.part")
@@ -2292,6 +2547,177 @@ final class VideoExchangeTests: XCTestCase {
         try await drain(b, now: Date() + 90)
         let received = try await b.state()
         XCTAssertEqual(received.videos.count, 1)
+    }
+
+    /// What A's phone would send if it described its saved clip in another way.
+    private func resealed(_ clip: SealedVideo, by a: GroupPhone, for b: GroupPhone, delivery: UUID? = nil, early: Int64 = 0,
+                          change: @Sendable (inout [String: Any]) -> Void) async throws -> Envelope {
+        try await a.vault.transaction { state in
+            let descriptor = try XCTUnwrap(state.videos[clip.assetID])
+            var payload = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(descriptor)) as? [String: Any])
+            let delivery = delivery ?? descriptor.deliveryID
+            payload["deliveryID"] = delivery.relayID
+            change(&payload)
+            let engine = SignalEngine(id: a.id, records: state.records, pins: [b.id: b.card.identityKey])
+            let packet = try engine.seal(JSONSerialization.data(withJSONObject: payload), to: b.id)
+            state.records = try engine.records()
+            return Envelope(deliveryID: delivery.relayID, recipient: b.id.relayID,
+                            expiresAt: descriptor.expiresAt - early, kind: packet.kind, packet: packet.bytes,
+                            attachmentID: clip.manifest.attachmentID.relayID, ciphertext: nil,
+                            sender: a.id.relayID, videoManifest: clip.manifest)
+        }
+    }
+
+    // MARK: A clock that is wrong
+
+    func testAVideoIsAcceptedOnceTheClockIsRight() async throws {
+        let (a, b, _) = try await setup()
+        let clip = try await send(a, to: b)
+        try await drain(a)
+        for attempt in 1...2 {
+            do {
+                try await b.sync(now: Date() - 360)
+                XCTFail("Expected another try later")
+            } catch ChatPacket.Failure.wrongClock {}
+            let state = try await b.state(), fetches = await mail.fetches
+            XCTAssertTrue(state.videoInbox.isEmpty && state.videoDownloads.isEmpty && state.videoRejections.isEmpty)
+            XCTAssertEqual(fetches, attempt)
+        }
+        try await drain(b)
+        let state = try await b.state()
+        XCTAssertEqual(state.videos.values.map(\.key), [clip.key])
+    }
+
+    func testAClockThatGoesWrongDuringADownloadLosesNothing() async throws {
+        let download = try await downloading(), b = download.b
+        do {
+            try await b.sync(now: Date() - 360)
+            XCTFail("Expected another try later")
+        } catch ChatPacket.Failure.wrongClock {}
+        try await drain(b, now: Date() + 3)
+        try await assertPlayable(download.clip, on: b)
+        let reads = await download.relay.clips.reads
+        XCTAssertEqual(reads, [0, 1], "The parts were good")
+    }
+
+    // The clock was ten hours ahead when something failed, and each wait ends by that clock.
+    func testAPartIsTriedAgainOnceTheClockIsRight() async throws {
+        let download = try await downloading(), b = download.b
+        await download.relay.clips.fail("delay")
+        do { try await b.sync(now: Date() + 36_000); XCTFail("No answer") } catch URLError.timedOut {}
+        try await drain(b)
+        try await assertPlayable(download.clip, on: b)
+    }
+
+    func testAnUploadIsTriedAgainOnceTheClockIsRight() async throws {
+        for fault in ["part", "lostCommit"] {
+            let (a, b, _) = try await setup()
+            _ = try await send(a, to: b)
+            await mail.fail(fault)
+            do { try await drain(a, now: Date() + 36_000); XCTFail("No answer") } catch URLError.timedOut {}
+            var state = try await a.state()
+            XCTAssertEqual(state.videoOutbox.values.map(\.submitted), [fault == "lostCommit"], fault)
+            try await drain(a)
+            state = try await a.state()
+            XCTAssertTrue(state.videoOutbox.isEmpty, fault)
+            XCTAssertEqual(state.history.values.map(\.status), [.sent], fault)
+            try await tearDown()
+        }
+    }
+
+    func testACancellationIsTriedAgainOnceTheClockIsRight() async throws {
+        let (a, b, _) = try await setup()
+        _ = try await send(a, to: b)
+        await mail.fail("rejectPart")
+        await mail.fail("cancelReply")
+        try await drain(a, now: Date() + 36_000)
+        var cancelled = await mail.cancellations
+        XCTAssertEqual(cancelled.count, 1)
+        try await drain(a)
+        cancelled = await mail.cancellations
+        XCTAssertEqual(cancelled.count, 2)
+        let state = try await a.state()
+        XCTAssertTrue(state.videoCancellations.isEmpty)
+    }
+
+    /// Only what is settled may last until the end, as that is what a corrected clock leaves alone.
+    func testAWaitNeverPassesForTheEnd() async throws {
+        let (a, b, _) = try await setup()
+        let clip = try seal(a)
+        _ = try await a.exchange.sendVideo(clip, draft: draft, to: .direct(b.id), playback: .once,
+                                           retention: .saved, expectedPolicy: .initial, audience: nil)
+        try await drain(a)
+        // Nobody can open this one.
+        let sent = try await resealed(clip, by: a, for: b) { _ in }
+        let broken = Envelope(deliveryID: sent.deliveryID, recipient: sent.recipient, expiresAt: sent.expiresAt, kind: 2,
+                              packet: Data(repeating: 1, count: 64), attachmentID: sent.attachmentID, ciphertext: nil,
+                              sender: sent.sender, videoManifest: sent.videoManifest)
+        try await mail.redeliver(broken)
+        let end = Date(timeIntervalSince1970: Double(sent.expiresAt) / 1000)
+        // The second time it is known by its digest.
+        for left in [100.0, 30] {
+            do { try await b.sync(now: end - left) } catch is UnreadablePacket {}
+            let rejection = try await b.state().videoRejections.values.first
+            XCTAssertEqual(rejection?.isSettled, false, "\(left)")
+            XCTAssertEqual(rejection?.holds(at: Int64(end.timeIntervalSince1970 * 1000) - 36_000_000), false, "\(left)")
+        }
+        let fetches = await mail.fetches
+        XCTAssertEqual(fetches, 2)
+    }
+
+    // MARK: What can't be read
+
+    func testAVideoThatCanNeverBeReadIsSettledOnce() async throws {
+        let (a, b, _) = try await setup()
+        let clip = try seal(a), start = Date()
+        _ = try await a.exchange.sendVideo(clip, draft: draft, to: .direct(b.id), playback: .once,
+                                           retention: .saved, expectedPolicy: .initial, audience: nil)
+        try await drain(a, now: start)
+        try await mail.redeliver(resealed(clip, by: a, for: b) { $0["version"] = 2 })
+        for wait in [0.0, 1, 90, 400, 4_000, 80_000] {
+            let result = try await b.exchange.syncAll(now: start + wait)
+            XCTAssertNil(result.failure, "Nothing is wrong with the connection")
+        }
+        let (reads, fetches, acks) = await (mail.reads, mail.fetches, mail.acks)
+        XCTAssertEqual(reads, [])
+        XCTAssertEqual(fetches, 1)
+        XCTAssertTrue(acks.isEmpty)
+        var state = try await b.state()
+        XCTAssertTrue(state.videoInbox.isEmpty && state.videoDownloads.isEmpty && state.history.isEmpty && state.receipts.isEmpty)
+        // The same message in a new envelope, as this build knows it.
+        try await mail.redeliver(resealed(clip, by: a, for: b, delivery: UUID()) { _ in })
+        try await drain(b, now: start + 80_001)
+        state = try await b.state()
+        XCTAssertEqual(state.videos.values.map(\.key), [clip.key])
+    }
+
+    // Every part is what the sender's message lists, so the same parts would only come again.
+    func testAVideoSealedWithAnotherKeyIsRejectedForGood() async throws {
+        let (a, b, _) = try await setup()
+        let clip = try seal(a, twoParts: true), start = Date()
+        _ = try await a.exchange.sendVideo(clip, draft: draft, to: .direct(b.id), playback: .once,
+                                           retention: .saved, expectedPolicy: .initial, audience: nil)
+        try await drain(a, now: start)
+        // It ends first, so its turn comes first.
+        try await mail.redeliver(resealed(clip, by: a, for: b, early: 180_000) {
+            $0["key"] = Data(repeating: 1, count: 32).base64EncodedString()
+        })
+        let good = try await send(a, to: b)
+        try await drain(a)
+        // Nobody can mend it, so the first pass says nothing and goes on with the next video.
+        try await drain(b, now: start + 1)
+        var state = try await b.state()
+        XCTAssertEqual(state.videos.values.map(\.manifest), [good.manifest])
+        for wait in [2.0, 3, 90, 400, 4_000] { try await drain(b, now: start + wait) }
+        let (reads, fetches, acks) = await (mail.reads, mail.fetches, mail.acks)
+        XCTAssertEqual(reads, [0, 1, 0], "Its parts were downloaded again")
+        XCTAssertEqual(fetches, 2)
+        XCTAssertEqual(acks.count, 1, "Only the good one")
+        state = try await b.state()
+        XCTAssertTrue(state.videoInbox.isEmpty && state.videoDownloads.isEmpty)
+        XCTAssertEqual(state.videos.values.map(\.manifest), [good.manifest])
+        XCTAssertEqual(state.history.count, 1)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: b.vault.videoFiles.staging.path), [])
     }
 
     func testFreshSignalWrapCannotRestoreSpentLogicalMessage() async throws {
@@ -2355,7 +2781,7 @@ final class VideoExchangeTests: XCTestCase {
         let healthy = try await send(a, to: b)
         try await drain(a)
         let now = Date()
-        do { try await b.sync(now: now) } catch VideoDescriptor.Failure.invalidDescriptor where !missing {}
+        try await b.syncPart(now: now)
         let restarted = GroupPhone(namespace: b.namespace, card: b.card, vault: try Vault(namespace: b.namespace), relay: b.relay)
         try await drain(restarted, now: now + 1)
         try await drain(restarted, now: now + 90)

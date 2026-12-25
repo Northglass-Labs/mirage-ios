@@ -131,7 +131,8 @@ final class Build6VaultTests: XCTestCase {
                 for (path, bytes) in stored.files where path != "snapshot" {
                     XCTAssertEqual(try? Data(contentsOf: folder(phone.namespace).appending(path: path)), bytes, "\(name) \(step)")
                 }
-                try await phone.vault.transaction { _ in }
+                // Build 6 had no such value. Without any change the file would stay as it is.
+                try await phone.vault.transaction { $0.cameraRollExplained = true }
             }
             let rewritten = try Data(contentsOf: folder(phone.namespace).appending(path: "snapshot"))
             XCTAssertNotEqual(rewritten, stored.files["snapshot"], name)

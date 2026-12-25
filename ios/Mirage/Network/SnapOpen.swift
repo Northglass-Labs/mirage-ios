@@ -14,7 +14,8 @@ struct OpenTarget: Codable, Equatable, Sendable {
 
 struct PendingOpen: Codable, Equatable, Sendable {
     private(set) var deliveryID: UUID
-    let expiresAt: Int64
+    /// A day after the photo or video appeared. The other phone takes that moment from it.
+    private(set) var expiresAt: Int64
     var packet: ControlPacket?
     var retry: VideoRetry?
 
@@ -24,6 +25,16 @@ struct PendingOpen: Codable, Equatable, Sendable {
         retry.wait(now: now, minimum: 60_000)
         self.retry = retry
         deliveryID = UUID()
+        packet = nil
+    }
+
+    /// It appeared while this phone's clock was ahead, so this would end more than a day from now. As with an
+    /// event, the relay refuses that for good, and a packet stays as it is unless the relay can't have taken it.
+    mutating func correctExpiry(now: Int64) {
+        let day = now + Snap.lifetimeMilliseconds
+        guard expiresAt > (packet == nil ? day : ChatPacket.latestExpiry(now: now)) else { return }
+        deliveryID = UUID()
+        expiresAt = day
         packet = nil
     }
 }
@@ -96,13 +107,14 @@ extension LocalState {
 
     mutating func prepareOpen(_ id: UUID, account: Account, ready: Set<UUID>, now: Int64) throws -> Envelope? {
         let date = Date(timeIntervalSince1970: Double(now) / 1000)
-        guard isCurrentAccount(account), let pending = pendingOpens?[id], pending.expiresAt > now,
-              pending.retry.map({ $0.after <= now }) != false,
+        guard isCurrentAccount(account), var pending = pendingOpens?[id], pending.expiresAt > now,
+              pending.retry?.isOver(at: now) != false,
               let item = history[id], item.openNotified == true, let token = item.openToken,
               let contact = openPeer(for: item, at: date),
-              reaches(contact.card.id) else { return nil }
+              reaches(contact.card.id, now: now) else { return nil }
         if let group = item.group, !ready.contains(group.groupID) { return nil }
         let peer = contact.card.id
+        pending.correctExpiry(now: now)
         let packet: ControlPacket
         if let frozen = pending.packet {
             packet = frozen
@@ -110,9 +122,10 @@ extension LocalState {
             let notice = SnapOpen(deliveryID: pending.deliveryID, expiresAt: pending.expiresAt,
                                   sender: account.card.id, recipient: peer, groupID: item.group?.groupID, token: token)
             let engine = SignalEngine(id: account.card.id, records: records, pins: [peer: contact.card.identityKey])
-            packet = try ControlPacket(engine.seal(notice.encode(), to: peer))
+            packet = try ControlPacket(engine.seal(notice.encode(), to: peer, now: now))
             records = try engine.records()
-            pendingOpens?[id]?.packet = packet
+            pending.packet = packet
+            pendingOpens?[id] = pending
         }
         return packet.delivery(to: peer, id: pending.deliveryID, expiresAt: pending.expiresAt)
     }
@@ -198,7 +211,7 @@ extension Exchange {
                         guard state.isCurrentAccount(account) else { return }
                         state.pendingOpens?[id]?.backOff(now: clock.milliseconds)
                     }
-                    throw Relay.Failure.status(429)
+                    continue // A full inbox says nothing about the connection.
                 }
                 try await vault.transaction { state in
                     guard state.isCurrentAccount(account),

@@ -78,6 +78,12 @@ struct Snap: Codable, Sendable, Equatable {
         try validate()
     }
 
+    /// The relay carries the picture beside the packet that this was in.
+    func fits(_ envelope: Envelope) -> Bool {
+        guard let bytes = envelope.ciphertext, attachmentID.relayID == envelope.attachmentID else { return false }
+        return (try? PhotoCodec.verifyDigest(bytes, expected: digest)) != nil
+    }
+
     private func validate() throws {
         guard version == (groupID == nil ? 1 : 2), mediaType == "image/jpeg",
               digest.count == 32, key.count == 32,

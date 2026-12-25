@@ -26,6 +26,14 @@ struct ChatPolicy: Codable, Sendable, Equatable {
         if revision != other.revision { return revision > other.revision }
         return (author?.uuidString ?? "") > (other.author?.uuidString ?? "")
     }
+
+    // Every change counts one up. A longer step is made up, and one that ends near the
+    // highest revision would leave no room for anyone to change the timer again.
+    static let furthestStep: UInt64 = 1 << 32
+
+    func isTooFarAhead(of known: ChatPolicy) -> Bool {
+        revision > known.revision && revision - known.revision > Self.furthestStep
+    }
 }
 
 // Keep the grant for this particular copy, including both membership periods.

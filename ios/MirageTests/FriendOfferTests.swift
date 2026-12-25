@@ -33,8 +33,8 @@ final class FriendOfferTests: XCTestCase {
         return (all[0], all[1], all[2], group)
     }
 
-    private func offer(_ from: GroupPhone, _ to: GroupPhone, _ group: UUID) async throws {
-        let time = now
+    private func offer(_ from: GroupPhone, _ to: GroupPhone, _ group: UUID, at date: Date? = nil) async throws {
+        let time = date.map { Int64($0.timeIntervalSince1970 * 1000) } ?? now
         try await from.vault.transaction { try $0.offerFriendship(to: to.id, in: group, now: time) }
     }
 
@@ -94,6 +94,20 @@ final class FriendOfferTests: XCTestCase {
         XCTAssertTrue(one.contacts[c.id]?.canSend == true && other.contacts[b.id]?.canSend == true)
     }
 
+    /// The relay would learn of it, for an answer that nobody gets.
+    func testANoToAnOfferClaimsNoBundle() async throws {
+        let (_, b, c, group) = try await club()
+        try await offer(b, c, group)
+        try await b.sync()
+        try await c.sync()
+        try await c.vault.startSession(with: b.vault, tooLongUnanswered)
+        let before = await mail.groups.bundles.claims.count
+        try await decide(c, false)
+        let after = await mail.groups.bundles.claims.count, state = try await c.state()
+        XCTAssertEqual(after, before)
+        XCTAssertTrue(FriendRequests(state).isEmpty)
+    }
+
     func testTwoOffersThatCrossAreAYes() async throws {
         let (_, b, c, group) = try await club()
         try await offer(b, c, group)
@@ -118,6 +132,26 @@ final class FriendOfferTests: XCTestCase {
             XCTAssertEqual(state.contacts[peer.id]?.canSend, true)
             XCTAssertTrue(FriendRequests(state).isEmpty)
         }
+    }
+
+    /// B asked C in the group. C's link request arrives while B can't write to C. That is a yes from both all the same,
+    /// so the next sync that gets a bundle of C's answers it.
+    func testALinkRequestThatCouldNotBeAnsweredAtOnceIsAnsweredLater() async throws {
+        let (_, b, c, group) = try await club()
+        let url = try await Pairing(vault: b.vault, relay: b.relay).issueLink(now: now, note: "")
+        try await offer(b, c, group)
+        try await c.vault.transaction { $0.records.forgetSession(with: b.id) }
+        try await Pairing(vault: c.vault, relay: c.relay).request(FriendLink.parse(url, origin: b.relay.base, now: now))
+        let request = try await c.vault.inspect { state, _ in try XCTUnwrap(state.friendOutbox.values.first) }
+        try await b.vault.receive(request, from: c.vault)
+        var state = try await b.state()
+        XCTAssertEqual(state.contacts[c.id]?.canSend, false)
+        XCTAssertEqual(FriendRequests(state).incoming.count, 1)
+        for phone in [b, c, b] { try await phone.sync() }
+        state = try await b.state()
+        let other = try await c.state()
+        XCTAssertTrue(state.contacts[c.id]?.canSend == true && other.contacts[b.id]?.canSend == true)
+        XCTAssertTrue(FriendRequests(state).isEmpty && FriendRequests(other).isEmpty)
     }
 
     func testAskingSomeoneWhoAskedFirstIsAYes() async throws {
@@ -183,6 +217,30 @@ final class FriendOfferTests: XCTestCase {
         state.settleEvents(now: now, ready: [group], arriving: [])
         XCTAssertTrue(FriendRequests(state).isEmpty)
         XCTAssertEqual(state.heldEvents?.isEmpty, true)
+    }
+
+    /// The other phone ignores an offer from the future without a word. So the relay has to refuse it, and
+    /// then the owner can ask again.
+    func testAnOfferMadeByAWrongClockCanBeMadeAgain() async throws {
+        let (_, b, c, group) = try await club()
+        let start = Date(), ahead = start + 36_000
+        await mail.setClock(start)
+        for sealed in [false, true] {
+            try await offer(b, c, group, at: ahead)
+            if sealed {
+                await mail.interceptSend { throw URLError(.timedOut) }
+                do { try await b.sync(now: ahead); XCTFail("Lost connection") } catch URLError.timedOut {}
+            }
+            try await b.sync(now: start)
+            try await c.sync(now: start)
+            let asking = try await b.state(), asked = try await c.state()
+            XCTAssertTrue(!FriendRequests(asked).incoming.isEmpty || FriendRequests(asking).asked.isEmpty,
+                          "It waits for an answer to a question that nobody saw. Sealed: \(sealed)")
+        }
+        try await offer(b, c, group)
+        for phone in [b, c] { try await phone.sync() }
+        let asked = try await c.state()
+        XCTAssertEqual(FriendRequests(asked).incoming.map(\.name), ["Blake"])
     }
 
     func testWhatAnOfferMaySay() async throws {

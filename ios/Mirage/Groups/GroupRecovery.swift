@@ -38,7 +38,7 @@ extension LocalState {
         let old = groups[id]
         guard !head.closed, head.revision <= PolicyStamp.maximumRevision, head.policy.valid,
               snapshot.introductionRevision > 0, snapshot.introductionRevision <= head.revision,
-              head.revision >= (old?.roster.revision ?? 0), head.policy >= (old?.stamp ?? PolicyStamp(.initial)),
+              head.revision >= (old?.roster.revision ?? 0), head.policy.canFollow(old?.stamp ?? PolicyStamp(.initial)),
               old == nil || (old?.creator == creator && old?.roster.member(me.id)?.card == me) else {
             throw Relay.Failure.invalidResponse
         }
@@ -80,6 +80,7 @@ extension LocalState {
             let engine = SignalEngine(id: me.id, records: records, pins: [:])
             for member in introduction.roster.members where member.id != me.id && member.id != creator {
                 _ = try engine.fingerprint(for: member.id, key: member.card.identityKey)
+                // Someone known by another key stays as they are, and can't be reached in this group.
                 if audience.member(member.id) != nil { observe(member.card) }
             }
         }

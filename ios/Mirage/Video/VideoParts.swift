@@ -116,6 +116,20 @@ enum VideoParts {
         }
     }
 
+    /// A part is exactly the one that the sender's message lists, and still doesn't open with the key in it.
+    /// Downloading it again would only bring the same bytes. A part that is damaged or can't be read now
+    /// says nothing about that.
+    static func canNeverOpen(_ video: SealedVideo, in root: URL) -> Bool {
+        guard let total = try? video.manifest.validate() else { return false }
+        return video.manifest.parts.indices.contains { index in
+            autoreleasepool {
+                guard let bytes = try? ciphertext(video.manifest.parts[index], assetID: video.assetID, in: root)
+                else { return false }
+                return (try? decrypt(bytes, index: index, of: video, total: total)) == nil
+            }
+        }
+    }
+
     /// Upload retries need only the ciphertext reference.
     static func ciphertext(_ part: VideoManifest.Part, assetID: UUID, in root: URL) throws -> Data {
         guard (0..<VideoManifest.maximumParts).contains(part.index),
@@ -137,11 +151,17 @@ enum VideoParts {
     }
 
     private static func open(_ index: Int, from video: SealedVideo, in root: URL, total: Int) throws -> Data {
+        let bytes = try ciphertext(video.manifest.parts[index], assetID: video.assetID, in: root)
+        return try decrypt(bytes, index: index, of: video, total: total)
+    }
+
+    private static func decrypt(_ bytes: Data, index: Int, of video: SealedVideo, total: Int) throws -> Data {
         let manifest = video.manifest
-        let bytes = try ciphertext(manifest.parts[index], assetID: video.assetID, in: root)
         let aad = header(manifest.attachmentID, index: index, count: manifest.parts.count, total: total)
-        return try AES.GCM.open(AES.GCM.SealedBox(combined: bytes), using: SymmetricKey(data: video.key),
-                                authenticating: aad)
+        do {
+            return try AES.GCM.open(AES.GCM.SealedBox(combined: bytes), using: SymmetricKey(data: video.key),
+                                    authenticating: aad)
+        } catch { throw Failure.invalidPart }
     }
 
     private static func header(_ id: UUID, index: Int, count: Int, total: Int) -> Data {

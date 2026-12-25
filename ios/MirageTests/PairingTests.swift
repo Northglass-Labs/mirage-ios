@@ -4,15 +4,29 @@ import XCTest
 @testable import Mirage
 
 private actor Directory {
-    var batches: [[PublicBundle]] = []
+    var bundles = RelayBundles()
+    /// What was published without a last-resort bundle.
+    var batches: [[PublicBundle]] { get throws { try bundles.published.map(\.keys).filter { !$0.isEmpty } } }
     var enrollments: [Data] = []
+    /// How many the relay says are left.
+    private var count: Int
     var failures: Set<String>
     var rejection: Int?
+    /// The answer to the next publication, which the relay doesn't take.
+    private var refusal: Int?
 
-    init(failures: Set<String> = [], rejection: Int? = nil) {
+    init(failures: Set<String> = [], rejection: Int? = nil, count: Int = 4) {
         self.failures = failures
         self.rejection = rejection
+        self.count = count
     }
+
+    func setCount(_ value: Int) { count = value }
+    func fail(_ path: String) { failures.insert(path) }
+    func refusePublication(with status: Int) { refusal = status }
+    func useUpKeys(of owner: UUID) { bundles.empty(owner) }
+    func setOlder(_ value: Bool) { bundles.isOlder = value }
+    func answerLastResort(with status: Int?) { bundles.lastResortAnswer = status }
 
     func respond(_ request: URLRequest) throws -> (Int, Data) {
         let body = try XCTUnwrap(request.httpBody)
@@ -38,16 +52,18 @@ private actor Directory {
             if failures.remove(path) != nil { throw URLError(.timedOut) }
             return (201, try JSONEncoder().encode(["id": id]))
         case "/v1/publish":
-            let values = try JSONDecoder().decode([String: [PublicBundle]].self, from: body)
-            batches.append(try XCTUnwrap(values["keys"]))
+            let device = try XCTUnwrap(request.value(forHTTPHeaderField: "X-Mirage-Device"))
+            if let refusal {
+                self.refusal = nil
+                return (refusal, Data())
+            }
+            let status = try bundles.publish(body, by: device)
             if failures.remove(path) != nil { throw URLError(.timedOut) }
-            return (204, Data())
+            return (status, Data())
         case "/v1/count":
-            return (200, Data(#"{"count":4}"#.utf8))
+            return (200, try JSONEncoder().encode(Pairing.Count(count: count)))
         case "/v1/claim":
-            let id = try JSONDecoder().decode([String: String].self, from: body)["id"]
-            let key = try XCTUnwrap(batches.compactMap(\.first).first { $0.owner == id })
-            return (200, try JSONEncoder().encode(key))
+            return try bundles.claim(body)
         default: throw URLError(.badURL)
         }
     }
@@ -142,16 +158,51 @@ final class PairingTests: XCTestCase {
         }
         XCTAssertTrue(mutual.canSend)
         XCTAssertFalse(mutual.pendingPhotos.isEmpty)
-        let replacement = try SignalEngine(id: b.id, records: SignalRecords(), pins: [:]).bootstrap()
-        _ = try await alice.fingerprint(for: Card(id: b.id, identityKey: replacement.identityKey))
         let changed = try await alice.vault.transaction { state in
+            let bundle = try SignalEngine(id: a.id, records: state.records, pins: [:]).bootstrap()
+            XCTAssertFalse(try state.checkIdentity(.underAnotherKey(from: b.id, to: bundle), from: b.id))
             XCTAssertFalse(state.records.hasSession(with: b.id))
             return try XCTUnwrap(state.contacts[b.id])
         }
         XCTAssertFalse(changed.canSend)
         XCTAssertTrue(changed.pendingPhotos.isEmpty)
         XCTAssertTrue(changed.changed)
+        XCTAssertEqual(changed.card, b, "Until their numbers are compared, nobody knows whose key the new one is")
         XCTAssertFalse(changed.localVerified || changed.remoteVerified)
+    }
+
+    /// Anyone can make a card with a friend's ID on it.
+    func testACardWithAnotherKeyDoesNotMatchAndChangesNothing() async throws {
+        let directory = Directory()
+        let alice = try phone(directory), bob = try phone(directory)
+        let a = try await alice.enroll()
+        let b = try await bob.enroll()
+        try await alice.addFriend(b, name: "Bob")
+        let number = try await bob.fingerprint(for: a).number
+        try await alice.verify(b, proof: .number(number))
+        let other = try SignalEngine(id: b.id, records: SignalRecords(), pins: [:]).bootstrap()
+        let card = Card(id: b.id, identityKey: other.identityKey)
+        let folder = URL.applicationSupportDirectory.appending(path: try XCTUnwrap(namespaces.first).uuidString)
+        let before = try Data(contentsOf: folder.appending(path: "snapshot"))
+        let attempts: [(String, () async throws -> Void)] = [
+            ("number", { _ = try await alice.fingerprint(for: card) }),
+            ("scan", { try await alice.addFriend(card, name: "Bob") }),
+            ("check", { try await alice.verify(card, proof: .number(number)) }),
+        ]
+        for (name, attempt) in attempts {
+            do {
+                try await attempt()
+                XCTFail("Took another key for a friend: \(name)")
+            } catch Pairing.Failure.identityChanged {}
+            // Every commit seals the vault anew.
+            XCTAssertEqual(try Data(contentsOf: folder.appending(path: "snapshot")), before, name)
+        }
+        let known = try await alice.fingerprint(for: b).number
+        XCTAssertEqual(known, number)
+        let contact = try await alice.vault.transaction { try XCTUnwrap($0.contacts[b.id]) }
+        XCTAssertEqual(contact.card, b)
+        XCTAssertTrue(contact.canConfirm)
+        XCTAssertEqual(contact.outbox.count, 1)
     }
 
     func testResendCannotReverifySuspendedContact() async throws {
@@ -314,7 +365,7 @@ final class PairingTests: XCTestCase {
             let requests = await directory.enrollments
             XCTAssertEqual(requests.count, 2)
             XCTAssertTrue(requests.first == requests.last)
-            let batches = await directory.batches
+            let batches = try await directory.batches
             XCTAssertTrue(batches == [pending.pending])
         }
     }
@@ -360,7 +411,7 @@ final class PairingTests: XCTestCase {
                 XCTAssertEqual(body.identityKey, card.identityKey)
                 XCTAssertEqual(body.id, card.id.uuidString.lowercased())
             }
-            let batches = await directory.batches
+            let batches = try await directory.batches
             XCTAssertTrue(batches == [[key]])
         }
     }
@@ -373,14 +424,298 @@ final class PairingTests: XCTestCase {
             catch URLError.timedOut {}
         }
         _ = try await alice.enroll()
-        try await alice.replenish()
+        try await alice.publishKeys(clock: SyncTime(Date()))
         let requests = await directory.enrollments
         XCTAssertEqual(requests.count, 2)
         XCTAssertEqual(requests.first, requests.last)
-        let batches = await directory.batches
+        let batches = try await directory.batches
         XCTAssertEqual(batches.map(\.count), [20, 20, 16])
         XCTAssertTrue(batches.first == batches.dropFirst().first)
         XCTAssertEqual(batches.last?.first?.oneTimeID, 21)
+    }
+
+    // MARK: The last-resort bundle
+
+    private let start = Date()
+    /// The clock goes on during a test, so the times below are six minutes on either side of a limit.
+    private func at(_ hours: Double) -> SyncTime { SyncTime(start + hours * 3_600) }
+
+    /// The IDs in every publication so far: the ordinary bundles, and the last-resort one.
+    private func published(_ directory: Directory) async throws -> [[UInt32]] {
+        try await directory.bundles.published.map { $0.keys.map(\.oneTimeID) + ($0.lastResort.map { [$0.oneTimeID] } ?? []) }
+    }
+
+    private func lastResorts(_ directory: Directory) async throws -> [PublicBundle] {
+        try await directory.bundles.published.compactMap(\.lastResort)
+    }
+
+    /// Whether the first message of someone new, sealed for this bundle, opens on that phone now. Nothing is saved.
+    private func opens(_ bundle: PublicBundle, on phone: Pairing) async throws -> Bool {
+        let sender = UUID(), me = try XCTUnwrap(UUID(uuidString: bundle.owner))
+        let engine = SignalEngine(id: sender, records: .init(), pins: [me: bundle.identityKey])
+        let key = try engine.bootstrap().identityKey
+        try engine.establish(bundle)
+        let packet = try engine.seal(Data([1]), to: me)
+        let records = try await phone.vault.inspect { state, _ in state.records }
+        do { return try SignalEngine(id: me, records: records, pins: [sender: key]).open(packet, from: sender) == Data([1]) }
+        catch is UnreadablePacket { return false }
+    }
+
+    func testALastResortBundleGoesOutAtTheFirstSyncAndEvery48Hours() async throws {
+        let directory = Directory(count: 20), alice = try phone(directory)
+        let a = try await alice.enroll()
+        var sent = try await lastResorts(directory)
+        XCTAssertTrue(sent.isEmpty, "Setting up has to work with an older relay")
+        try await alice.publishKeys(clock: at(0))
+        let body = await directory.bundles.publications.last
+        let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(body)) as? [String: Any])
+        XCTAssertEqual(Set(fields.keys), ["keys", "lastResort"])
+        XCTAssertEqual((fields["keys"] as? [Any])?.count, 0)
+        for (hours, expected) in [(0.1, [21]), (24, [21]), (47.9, [21]), (48.1, [21, 22]), (96, [21, 22]),
+                                  (96.2, [21, 22, 23]), (50, [21, 22, 23])] as [(Double, [UInt32])] {
+            for counting in [false, true] { try await alice.publishKeys(counting: counting, clock: at(hours)) }
+            sent = try await lastResorts(directory)
+            XCTAssertEqual(sent.map(\.oneTimeID), expected, "\(hours)")
+            let offered = await directory.bundles.lastResort(of: a.id)
+            XCTAssertEqual(offered, sent.last)
+        }
+        // The clock was a month ahead when the one on offer was made.
+        try await alice.publishKeys(clock: at(-700))
+        sent = try await lastResorts(directory)
+        XCTAssertEqual(sent.count, 4)
+    }
+
+    func testALastResortBundleGoesOutOnceNoOtherWaits() async throws {
+        let directory = Directory(), alice = try phone(directory)
+        let a = try await alice.enroll()
+        await directory.fail("/v1/publish")
+        do { try await alice.publishKeys(clock: at(0)); XCTFail("Lost answer") } catch URLError.timedOut {}
+        var sent = try await published(directory)
+        XCTAssertEqual(sent, [Array(1...20), Array(21...36)])
+        try await alice.publishKeys(counting: false, clock: at(0))
+        sent = try await published(directory)
+        XCTAssertEqual(sent, [Array(1...20), Array(21...36), Array(21...36), [37]])
+        try await alice.publishKeys(clock: at(48.1))
+        sent = try await published(directory)
+        XCTAssertEqual(sent.dropFirst(4), [Array(38...53), [54]])
+        let offered = await directory.bundles.lastResort(of: a.id)
+        XCTAssertEqual(offered?.oneTimeID, 54, "The relay took every one")
+    }
+
+    /// Nothing stops another sync from making keys while this one waits for the relay.
+    func testALastResortBundleWaitsForKeysMadeMeanwhile() async throws {
+        let directory = Directory(count: 20), first = try phone(directory), vault = first.vault
+        _ = try await first.enroll()
+        let alice = Pairing(vault: vault, relay: try Relay(base: URL(string: "https://test.invalid")!) { request in
+            let answer = try await directory.respond(request)
+            try await vault.transaction { state in
+                guard var account = state.account, account.generation == 0 else { return }
+                let engine = SignalEngine(id: account.card.id, records: state.records, pins: [:])
+                account.pending = [try engine.bootstrap()]
+                account.generation = 1
+                state.account = account
+                state.records = try engine.records()
+            }
+            return answer
+        })
+        try await alice.publishKeys(clock: at(0))
+        var sent = try await published(directory)
+        XCTAssertEqual(sent, [Array(1...20)], "21 has to go out before any later one")
+        try await alice.publishKeys(clock: at(0))
+        sent = try await published(directory)
+        XCTAssertEqual(sent, [Array(1...20), [21], [22]])
+    }
+
+    func testALastResortBundleIsSentAgainAsItWasUntilTheRelayAnswers() async throws {
+        let directory = Directory(count: 20), alice = try phone(directory)
+        let a = try await alice.enroll()
+        for _ in 0..<2 {
+            await directory.fail("/v1/publish")
+            do { try await alice.publishKeys(clock: at(0)); XCTFail("Lost answer") } catch URLError.timedOut {}
+        }
+        try await alice.publishKeys(counting: false, clock: at(1))
+        try await alice.publishKeys(counting: false, clock: at(1))
+        let bodies = await directory.bundles.publications.dropFirst()
+        XCTAssertEqual(bodies.count, 3)
+        XCTAssertEqual(Set(bodies).count, 1)
+
+        // Others go out before the next one is repeated. The relay would refuse that one for good.
+        await directory.fail("/v1/publish")
+        do { try await alice.publishKeys(clock: at(48.1)); XCTFail("Lost answer") } catch URLError.timedOut {}
+        await directory.setCount(4)
+        try await alice.publishKeys(clock: at(49))
+        let sent = try await published(directory).dropFirst(4)
+        XCTAssertEqual(sent, [[22], Array(23...38), [39]])
+        let offered = await directory.bundles.lastResort(of: a.id)
+        XCTAssertEqual(offered?.oneTimeID, 39)
+        for bundle in try await lastResorts(directory) {
+            let isOpen = try await opens(bundle, on: alice)
+            XCTAssertTrue(isOpen, "The relay may have given anyone \(bundle.oneTimeID)")
+        }
+    }
+
+    func testAReplacedLastResortBundleStillOpensFor32Days() async throws {
+        let directory = Directory(count: 20), alice = try phone(directory)
+        _ = try await alice.enroll()
+        for hours in [0, 48.1] { try await alice.publishKeys(clock: at(hours)) }
+        let sent = try await lastResorts(directory), first = try XCTUnwrap(sent.first)
+        XCTAssertEqual(sent.map(\.oneTimeID), [21, 22])
+        for (days, expected) in [(2 + 30.0, true), (2 + 32, true), (2 + 32.01, false)] {
+            // Before anything is asked of the relay, so also while none of its answers arrive.
+            await directory.fail("/v1/publish")
+            do { try await alice.publishKeys(counting: false, clock: at(days * 24)); XCTFail("Lost answer") }
+            catch URLError.timedOut {}
+            let isOpen = try await opens(first, on: alice)
+            XCTAssertEqual(isOpen, expected, "\(days)")
+        }
+        let later = try await lastResorts(directory).dropFirst()
+        XCTAssertEqual(later.map(\.oneTimeID), [22, 23, 23, 23], "The third one is still unanswered")
+        for bundle in later {
+            let isOpen = try await opens(bundle, on: alice)
+            XCTAssertTrue(isOpen, "Nothing has replaced \(bundle.oneTimeID)")
+        }
+    }
+
+    /// The relay may have taken it at an earlier try, and still give it to people.
+    func testARefusedLastResortBundleKeepsItsKeysUntilLongAfterTheNextOne() async throws {
+        let directory = Directory(count: 20), alice = try phone(directory)
+        _ = try await alice.enroll()
+        await directory.fail("/v1/publish")
+        do { try await alice.publishKeys(clock: at(0)); XCTFail("Lost answer") } catch URLError.timedOut {}
+        let lost = try await lastResorts(directory), refused = try XCTUnwrap(lost.first)
+        await directory.refusePublication(with: 409)
+        try await alice.publishKeys(clock: at(1))
+        await directory.refusePublication(with: 503)
+        do { try await alice.publishKeys(clock: at(40 * 24)); XCTFail("Unavailable") } catch Relay.Failure.status(503) {}
+        var isOpen = try await opens(refused, on: alice)
+        XCTAssertTrue(isOpen, "Nothing has replaced it")
+        try await alice.publishKeys(clock: at(40 * 24))
+        let sent = try await lastResorts(directory).map(\.oneTimeID)
+        XCTAssertEqual(sent, [21, 22])
+        for (days, expected) in [(40 + 31.99, true), (40 + 32.01, false)] {
+            try await alice.publishKeys(clock: at(days * 24))
+            isOpen = try await opens(refused, on: alice)
+            XCTAssertEqual(isOpen, expected, "\(days)")
+        }
+    }
+
+    /// An older relay always answers 400. This phone keeps the keys of whatever it has sent, so it mustn't send one
+    /// at every sync. The others go out as usual meanwhile.
+    func testARelayThatTakesNoLastResortBundleIsAskedOnceADay() async throws {
+        for status in [400, 409] {
+            let directory = Directory(), alice = try phone(directory)
+            _ = try await alice.enroll()
+            if status == 400 { await directory.setOlder(true) } else { await directory.answerLastResort(with: status) }
+            var expected: [[UInt32]] = [Array(1...20)]
+            for (hours, counted, ids) in [(0.0, 4, [Array(21...36), [37]]), (0.1, 20, []), (0.2, 20, []),
+                                          (23.9, 4, [Array(38...53)]), (24.1, 20, [[54]]), (48, 20, []),
+                                          (-30, 20, [[55]])] as [(Double, Int, [[UInt32]])] { // The clock was ahead.
+                await directory.setCount(counted)
+                try await alice.publishKeys(clock: at(hours))
+                expected += ids
+                let sent = try await published(directory)
+                XCTAssertEqual(sent, expected, "\(status) after \(hours) hours")
+            }
+            await directory.setOlder(false)
+            await directory.answerLastResort(with: nil)
+            try await alice.publishKeys(clock: at(48.2))
+            let sent = try await lastResorts(directory)
+            XCTAssertEqual(sent.map(\.oneTimeID), [37, 54, 55, 56], "\(status)")
+            for bundle in sent {
+                let isOpen = try await opens(bundle, on: alice)
+                XCTAssertTrue(isOpen, "\(status)")
+            }
+            try await alice.publishKeys(clock: at(48.3 + 32 * 24))
+            var left: [Bool] = []
+            for bundle in sent { left.append(try await opens(bundle, on: alice)) }
+            XCTAssertEqual(left, [false, false, false, true], "\(status)")
+        }
+    }
+
+    func testAComparisonFallsBackToTheirLastResortBundle() async throws {
+        let directory = Directory(count: 20), bob = try phone(directory)
+        let b = try await bob.enroll()
+        /// Whether each claim asked for the last-resort bundle.
+        func compare() async throws -> (Card, [Bool]) {
+            let other = try phone(directory), card = try await other.enroll()
+            try await bob.addFriend(card, name: nil)
+            try await other.addFriend(b, name: nil)
+            let before = await directory.bundles.claims.count
+            let number = try await bob.fingerprint(for: card).number
+            var failure: Error?
+            do { try await other.verify(b, proof: .number(number)) } catch { failure = error }
+            let asked = try await directory.bundles.asked(since: before)
+            // The relay refuses anything but these. It would look as if they had no bundle left.
+            let bodies = await directory.bundles.claims.dropFirst(before).map { String(decoding: $0, as: UTF8.self) }
+            let id = #""id":"\#(b.id.relayID)""#
+            XCTAssertEqual(bodies, asked.map { $0 ? #"{\#(id),"lastResort":true}"# : "{\(id)}" })
+            if let failure {
+                guard case Relay.Failure.status(409) = failure else { throw failure }
+                return (card, asked)
+            }
+            let item = try await other.vault.inspect { state, _ in try XCTUnwrap(state.contacts[b.id]?.outbox.first) }
+            try await bob.vault.transaction { state in
+                XCTAssertTrue(try state.receiveConfirmation(item.packet, from: card.id, deliveryID: item.deliveryID))
+            }
+            return (card, asked)
+        }
+        func isCompared(_ card: Card) async throws -> Bool {
+            try await bob.vault.inspect { state, _ in state.compared(by: card.id) }
+        }
+        for (stocked, offered, older, asked, works) in [(true, false, false, [false], true), (true, false, true, [false], true),
+                                                        (false, false, false, [false, true], false),
+                                                        (false, true, false, [false, true], true),
+                                                        (false, true, false, [false, true], true),
+                                                        (false, true, true, [false, true], false)] {
+            if !stocked { await directory.useUpKeys(of: b.id) }
+            if offered { try await bob.publishKeys(clock: at(0)) }
+            await directory.setOlder(older)
+            let (card, claims) = try await compare()
+            XCTAssertEqual(claims, asked, "\((stocked, offered, older))")
+            let arrived = try await isCompared(card)
+            XCTAssertEqual(arrived, works, "\((stocked, offered, older))")
+        }
+    }
+
+    func testAComparisonClaimsANewBundleAfter30DaysWithoutAnAnswer() async throws {
+        let directory = Directory(count: 20), bob = try phone(directory), b = try await bob.enroll()
+        for (age, answered, claims) in [(tooLongUnanswered, false, [false]), (400 * 86_400, true, [])] as [(TimeInterval, Bool, [Bool])] {
+            let alice = try phone(directory), a = try await alice.enroll()
+            try await alice.addFriend(b, name: nil)
+            try await bob.addFriend(a, name: nil)
+            try await alice.vault.startSession(with: bob.vault, age, answered: answered)
+            let before = await directory.bundles.claims.count
+            try await alice.verify(b, proof: .number(bob.fingerprint(for: a).number))
+            let asked = try await directory.bundles.asked(since: before)
+            XCTAssertEqual(asked, claims)
+            let item = try await alice.vault.inspect { state, _ in try XCTUnwrap(state.contacts[b.id]?.outbox.first) }
+            try await bob.vault.transaction { state in
+                XCTAssertTrue(try state.receiveConfirmation(item.packet, from: a.id, deliveryID: item.deliveryID))
+            }
+        }
+    }
+
+    func testAComparisonSentAgainClaimsANewBundleAfter30DaysWithoutAnAnswer() async throws {
+        let directory = Directory(count: 20), alice = try phone(directory), bob = try phone(directory)
+        let a = try await alice.enroll(), b = try await bob.enroll()
+        try await alice.addFriend(b, name: nil)
+        try await bob.addFriend(a, name: nil)
+        var before = await directory.bundles.claims.count
+        do { try await alice.resend(b); XCTFail("They were never compared") } catch Pairing.Failure.identityChanged {}
+        var asked = try await directory.bundles.asked(since: before)
+        XCTAssertEqual(asked, [])
+        try await alice.verify(b, proof: .number(bob.fingerprint(for: a).number))
+        for (age, claims) in [(tooLongUnanswered, [false]), (3600, [])] as [(TimeInterval, [Bool])] {
+            try await alice.vault.startSession(with: bob.vault, age)
+            before = await directory.bundles.claims.count
+            try await alice.resend(b)
+            asked = try await directory.bundles.asked(since: before)
+            XCTAssertEqual(asked, claims)
+            let item = try await alice.vault.inspect { state, _ in try XCTUnwrap(state.contacts[b.id]?.outbox.last) }
+            try await bob.vault.transaction { state in
+                XCTAssertTrue(try state.receiveConfirmation(item.packet, from: a.id, deliveryID: item.deliveryID))
+            }
+        }
     }
 
     func testSafetyNumberInTwelveGroups() {

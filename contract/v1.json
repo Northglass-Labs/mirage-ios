@@ -42,14 +42,15 @@
         ]
       },
       "status": 204,
-      "notes": "Send 1 to 100 bundles with strictly increasing IDs. signed.id, oneTimeID and kyber.id must match. Retrying the latest identical ordered batch never restores consumed keys."
+      "notes": "Send 1 to 100 bundles with strictly increasing IDs. signed.id, oneTimeID and kyber.id must match. Retrying the latest identical ordered batch never restores consumed keys. The optional lastResort holds one more bundle of the same shape, with the highest ID of the request. The relay keeps it apart, outside the limit of 100, until a later request brings another. A request without one leaves it in place, and a request with one may have empty keys. Many people can be given it, so the phone that publishes one keeps its private keys through use and for a while after it is replaced, and refuses a first message whose base key it has already seen for that bundle."
     },
     "/v1/count": {
       "request": {},
       "status": 200,
       "response": {
         "count": 1
-      }
+      },
+      "notes": "The bundles that are left, not counting the last-resort one."
     },
     "/v1/claim": {
       "request": {
@@ -73,7 +74,7 @@
           "signature": "CgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCg=="
         }
       },
-      "notes": "Supply the target UUID. A successful claim consumes one bundle. Each caller can claim 60 per rolling hour."
+      "notes": "Supply the target UUID. A successful claim consumes one bundle. When none is left it returns 409. With the optional lastResort: true it returns the last-resort bundle then, if the account has published one, and doesn't consume it. The response has the same shape. Omit lastResort rather than sending false. Each caller can claim 60 per rolling hour, and at most 3 of one other account per rolling 24 hours, last-resort claims included. Beyond either limit it returns 429 and consumes nothing."
     },
     "/v1/send": {
       "request": {
@@ -86,7 +87,7 @@
         "ciphertext": "AQID"
       },
       "status": 204,
-      "notes": "Generate a random deliveryID. expiresAt must be in the future and no more than 24 hours plus five minutes of clock skew from admission. Signal kind is 2 for SignalMessage or 3 for PreKeySignalMessage. Omit attachmentID and ciphertext together for packet-only sends. Open receipts, reactions and save notices are packet-only sends described in encryptedPayloads. No sender field. Retries must reuse all fields unchanged. Maximum 8388608 JSON bytes, 65536 decoded packet bytes, 5242908 decoded ciphertext bytes, 100 pending entries per inbox and 600 distinct send reservations per device per rolling hour. A delivery with alert: true or an attachment may go on to 150 pending entries and 900 reservations, so receipts and reactions leave room for messages. Texts from builds before 8 don't set alert and count as quiet. A full inbox does not consume sender quota. Identical retries of admitted deliveries do not consume additional quota. An optional alert: true asks the relay to notify the recipient. Set it on texts, photos and friend requests, never on opened marks, receipts, reactions, save notices or confirmations. A delivery with an attachment always notifies. alert isn't part of what a retry has to match, and the recipient never sees it. The delivery inside /v1/group-send takes it too."
+      "notes": "Generate a random deliveryID. expiresAt must be in the future and no more than 24 hours plus five minutes of clock skew from admission. Signal kind is 2 for SignalMessage or 3 for PreKeySignalMessage. Omit attachmentID and ciphertext together for packet-only sends. Open receipts, reactions and save notices are packet-only sends described in encryptedPayloads. No sender field. A recipient that never enrolled returns 400, and nothing of the delivery is stored. An empty inbox for that ID stays behind. Retries must reuse all fields unchanged. Maximum 8388608 JSON bytes, 65536 decoded packet bytes, 5242908 decoded ciphertext bytes, 100 pending entries per inbox, at most 50 of them from one sender, and 600 distinct send reservations per device per rolling hour. A delivery with alert: true or an attachment may go on to 150 pending entries, 75 of them from one sender, and 900 reservations, so receipts and reactions leave room for messages. Texts from builds before 8 don't set alert and count as quiet. A full inbox or a sender's full share of it returns 429 and does not consume sender quota. Identical retries of admitted deliveries do not consume additional quota. An optional alert: true asks the relay to notify the recipient. Set it on texts, photos and friend requests, never on opened marks, receipts, reactions, save notices or confirmations. A delivery with an attachment always notifies. alert isn't part of what a retry has to match, and the recipient never sees it. The delivery inside /v1/group-send takes it too."
     },
     "/v1/list": {
       "request": {},
@@ -296,7 +297,7 @@
     }
   },
   "errors": {
-    "400": "Malformed request",
+    "400": "Malformed request, or a send to an account that doesn't exist",
     "401": "Invalid credentials or revoked device",
     "404": "Unknown route, version or unavailable delivery",
     "405": "Expected POST, or GET for /v1/live",

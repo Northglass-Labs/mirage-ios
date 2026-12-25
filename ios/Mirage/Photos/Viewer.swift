@@ -184,8 +184,10 @@ final class Viewer: NSObject {
         case failed
         /// Something else took over the sound.
         case interrupted
-        /// The X, or the app took it away.
+        /// The X.
         case closed
+        /// The app took it away: it was left, or the snap was deleted, expired or may not be seen any more.
+        case removed
     }
     /// A second tap of a double tap must not close a snap that only just appeared.
     @ObservationIgnored var tapDelay = Duration.milliseconds(300)
@@ -198,7 +200,12 @@ final class Viewer: NSObject {
     private let monotonic: () -> ContinuousClock.Instant
     private let readVideo: VideoResourceLoader.Read
     private var active = true
+    /// Changes when the chat is left, and when something in it is deleted: whoever read the vault before that
+    /// must not bring it back.
     private(set) var generation = UUID()
+    /// Changes when the chat is left. A picture in it stays good for as long as it doesn't, also while something
+    /// else is deleted.
+    private(set) var visit = UUID()
     private var conversation: VerifiedThread?
     private var current: (id: UUID, access: ViewingAccess, image: CGImage, deadline: Date?, receipt: DisplayReceipt?)?
     private var seconds: Int?
@@ -230,6 +237,8 @@ final class Viewer: NSObject {
     @ObservationIgnored var refreshSession: (() async -> Void)?
     /// Something appeared whose sender is told.
     @ObservationIgnored var receiptSaved: (() -> Void)?
+    /// Called while what is on screen, if anything, is still there.
+    @ObservationIgnored var closing: ((Ending) -> Void)?
     /// Also tells whether the snap had been visible.
     @ObservationIgnored var ended: ((Ending, Bool) -> Void)?
     /// Differs for every snap that comes on screen.
@@ -251,9 +260,11 @@ final class Viewer: NSObject {
     /// What was added to the video, once there is a picture under it.
     var marks: SnapMarks { isWaitingForFrame ? SnapMarks() : video?.marks ?? SnapMarks() }
     var isPresenting: Bool { image != nil || video != nil }
+    /// The photo or video that is open.
+    var shownID: UUID? { current?.id ?? playing?.grant.item.id }
     /// What is on screen, if its sender chose Save in chat.
     var savedItem: UUID? {
-        guard isPresenting, let id = current?.id ?? playing?.grant.item.id,
+        guard isPresenting, let id = shownID,
               conversation?.items.first(where: { $0.id == id })?.savedKind != nil else { return nil }
         return id
     }
@@ -355,7 +366,10 @@ final class Viewer: NSObject {
         checkTime()
         guard active else { return }
         // Snaps opened from Chats can have left replays for a chat that is only now entered.
-        if conversation?.access !== thread?.access { leaveConversation(keepingReplays: conversation == nil) }
+        if conversation?.access !== thread?.access {
+            // While no chat is open, a read that is under way can't be of another one. It may be a newer refresh.
+            if conversation == nil { dismiss() } else { leaveConversation() }
+        }
         conversation = thread?.access.isValid == true ? thread : nil
         if let playing, conversation?.items.contains(where: { $0.id == playing.grant.item.id }) != true { dismiss() }
         if let conversation {
@@ -417,12 +431,12 @@ final class Viewer: NSObject {
         guard let access = conversation?.access,
               self.thread(for: thread).contains(where: { $0.id == id && $0.content == .photo(retention: .saved, seconds: nil) })
         else { throw Failure.unavailable }
-        let request = generation
+        let request = visit
         let (sealed, deadline) = try await vault.previewSource(id, in: thread, access: access, now: wall())
-        guard request == generation, access.isValid else { throw Failure.unavailable }
+        guard request == visit, access.isValid else { throw Failure.unavailable }
         let image = try await decode(sealed)
         try Task.checkCancellation()
-        guard request == generation, access.isValid, deadline.map({ wall() < $0 }) ?? true,
+        guard request == visit, access.isValid, deadline.map({ wall() < $0 }) ?? true,
               self.thread(for: thread).contains(where: { $0.id == id }) else { throw Failure.unavailable }
         return image
     }
@@ -431,12 +445,18 @@ final class Viewer: NSObject {
     func frame(of id: UUID, in thread: ConversationID) async throws -> CGImage {
         guard let access = conversation?.access,
               self.thread(for: thread).contains(where: { $0.id == id && $0.showsFrame }) else { throw Failure.unavailable }
-        let request = generation
+        let request = visit
+        func current() -> Bool {
+            request == visit && access.isValid && self.thread(for: thread).contains { $0.id == id }
+        }
         let source = try await vault.framedVideo(id, in: thread, access: access, now: wall())
-        func current() -> Bool { request == generation && access.isValid }
         guard current() else { throw Failure.unavailable }
         let loader = try VideoResourceLoader(video: source.video, root: source.root, read: readVideo,
-                                             authorized: { [weak self] in self?.generation == request && access.isValid })
+                                             authorized: { [weak self] in
+                                                 // The parts of a deleted video aren't read any further.
+                                                 guard let self, visit == request, access.isValid else { return false }
+                                                 return self.thread(for: thread).contains { $0.id == id }
+                                             })
         defer { loader.cancel() }
         let asset = loader.makeAsset()
         _ = try await VideoPlayer.validate(asset, metadata: source.metadata, bytes: Int(loader.total))
@@ -445,8 +465,7 @@ final class Viewer: NSObject {
         generator.maximumSize = CGSize(width: 768, height: 768)
         let image = try await generator.image(at: .zero).image
         try Task.checkCancellation()
-        guard current(), source.deadline.map({ wall() < $0 }) ?? true,
-              self.thread(for: thread).contains(where: { $0.id == id }) else { throw Failure.unavailable }
+        guard current(), source.deadline.map({ wall() < $0 }) ?? true else { throw Failure.unavailable }
         return image
     }
 
@@ -568,7 +587,7 @@ final class Viewer: NSObject {
         let ending: Ending = if video != nil { failed || isWaitingForFrame ? .failed : .finished }
             else if playing.grant.audioGeneration != audioGeneration { .interrupted }
             // Without the right to show it, it did not end by itself.
-            else { failed ? .closed : .finished }
+            else { failed ? .removed : .finished }
         dismiss(ending)
     }
 
@@ -619,7 +638,8 @@ final class Viewer: NSObject {
         dismiss(.finished)
     }
 
-    func dismiss(_ ending: Ending = .closed) {
+    func dismiss(_ ending: Ending = .removed) {
+        closing?(ending)
         let shown = current != nil || playing != nil, visible = appeared != nil
         playing?.player.stop()
         audio.withLock { $0.active = nil }
@@ -655,6 +675,7 @@ final class Viewer: NSObject {
     func leaveConversation(keepingReplays: Bool = false) {
         dismiss()
         generation = UUID()
+        visit = UUID()
         conversation = nil
         if !keepingReplays { pending = [:] }
     }
@@ -692,7 +713,7 @@ final class Viewer: NSObject {
         if let deadline = current?.deadline, wall() >= deadline { dismiss(.finished) }
         if let playing, video == nil {
             dismiss(!playing.grant.item.available(at: wall()) ? .finished
-                    : playing.grant.audioGeneration != audioGeneration ? .interrupted : .closed)
+                    : playing.grant.audioGeneration != audioGeneration ? .interrupted : .removed)
         }
         dropExpiredReplays()
     }
