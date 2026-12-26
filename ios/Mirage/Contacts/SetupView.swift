@@ -3,8 +3,11 @@ import SwiftUI
 struct SetupView: View {
     @Environment(Session.self) private var session
     @State private var submitting = false
+    /// What the button was pressed for. The vault has a pending account as soon as setup begins.
+    @State private var resumed = false
     @State private var message: String?
     @State private var name = ""
+    private var resumes: Bool { submitting ? resumed : session.inbox.enrollmentPending }
 
     var body: some View {
         GeometryReader { geometry in
@@ -17,13 +20,13 @@ struct SetupView: View {
                     }
                     .frame(height: max(205, geometry.size.height * 0.51))
                     VStack(alignment: .leading, spacing: 12) {
-                        Text(session.inbox.enrollmentPending ? "Finish Setup" : "Welcome to Mirage")
+                        Text(resumes ? "Finish Setup" : "Welcome to Mirage")
                             .font(.largeTitle.bold()).tracking(-0.9)
-                        Text(session.inbox.enrollmentPending
+                        Text(resumes
                              ? "Pick up where you left off on this iPhone."
                              : "Share private photos, videos and messages with friends.")
                             .foregroundStyle(Color.muted)
-                        if !session.inbox.enrollmentPending {
+                        if !resumes {
                             UsernameField(text: $name)
                                 .padding(.horizontal, 14).frame(minHeight: 54)
                                 .background(.white.opacity(0.07), in: .rect(cornerRadius: 16))
@@ -39,18 +42,14 @@ struct SetupView: View {
                             if submitting { ProgressView().accessibilityLabel("Setting up Mirage") }
                             else {
                                 HStack {
-                                    Text(session.inbox.enrollmentPending ? "Retry Setup" : "Get Started")
+                                    Text(resumes ? "Retry Setup" : "Get Started")
                                     Image(systemName: "arrow.right").accessibilityHidden(true)
                                 }
                             }
                         }
                         .buttonStyle(PrimaryAction()).padding(.top, 14)
-                        .disabled(!session.inbox.enrollmentPending && !UsernameField.isValid(name))
+                        .disabled(!resumes && !UsernameField.isValid(name))
                         .disabled(submitting)
-                        Label("Keep a passcode on this iPhone to protect your photos.", systemImage: "lock")
-                            .font(.footnote).foregroundStyle(Color.muted)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .padding(.top, 14)
                     }
                     .padding(.horizontal, 28).padding(.bottom, 28)
                 }
@@ -61,12 +60,13 @@ struct SetupView: View {
     private func submit() {
         guard !submitting else { return }
         message = nil
+        resumed = session.inbox.enrollmentPending
         submitting = true
-        Task {
+        session.work {
             defer { submitting = false }
             do {
                 // Setup that an earlier build began asks for it afterwards.
-                if !session.inbox.enrollmentPending { try await session.pairing.setUsername(name) }
+                if !resumes { try await session.pairing.setUsername(name) }
                 _ = try await session.pairing.enroll()
             } catch Relay.Failure.status(429) {
                 message = "Mirage has reached its hourly limit for new accounts. Try again in an hour."

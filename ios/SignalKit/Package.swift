@@ -6,11 +6,14 @@ let package = Package(
     platforms: [.iOS(.v18)],
     products: [.library(name: "SignalKit", targets: ["SignalKit"])],
     dependencies: [
-        .package(url: "https://github.com/signalapp/libsignal", exact: "0.110.0")
+        .package(url: "https://github.com/signalapp/libsignal", exact: "0.110.0"),
+        // Signal's fork, which brings its SQLCipher with it.
+        .package(url: "https://github.com/signalapp/GRDB.swift", exact: "5.26.0-signal.3")
     ],
     targets: [
         .target(name: "SignalKit", dependencies: [
             .product(name: "LibSignalClient", package: "libsignal"),
+            .product(name: "GRDB", package: "GRDB.swift"),
             "LibSignalFfi"
         ]),
         .binaryTarget(

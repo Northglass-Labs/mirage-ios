@@ -88,6 +88,14 @@ struct GroupDetailsView: View {
         .navigationTitle("Group Details").navigationBarTitleDisplayMode(.inline)
         .onAppear { session.sync() }
         .sheet(isPresented: $choosingTimer) { ChatTimer(thread: .group(id)) }
+        #if DEBUG
+        .task {
+            guard SyntheticScenario.opened == "grouptimer" else { return }
+            // The sheet keeps the group that it opens with.
+            while session.destination(for: id) == nil { do { try await Task.sleep(for: .milliseconds(100)) } catch { return } }
+            choosingTimer = true
+        }
+        #endif
     }
 
     @ViewBuilder private func sections(_ group: GroupDetails) -> some View {
@@ -182,15 +190,16 @@ struct GroupDetailsView: View {
             return
         }
         submitting = creator ? .close : .leave
-        Task {
+        session.work {
             defer { submitting = nil }
             do {
                 if creator { try await session.groups.close(id, expected: group.roster) }
                 else { try await session.groups.leave(id, expected: group.roster) }
-                await session.refresh()
+                await session.apply(StoreChange(groups: true))
             } catch {
+                let waits = await session.awaitsChange(of: id)
                 await session.refresh()
-                if session.path.last == .groupDetails(id), session.details(for: id)?.pending == nil {
+                if session.path.last == .groupDetails(id), !waits {
                     session.alert = "Couldn’t confirm this change. Review the current members and try again."
                 }
             }

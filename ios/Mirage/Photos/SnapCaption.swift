@@ -2,58 +2,6 @@ import CoreText
 import SwiftUI
 import UIKit
 
-/// The text on a photo or video, and where its band is.
-struct SnapCaption: Codable, Equatable, Sendable {
-    static let maximumCharacters = 200
-    /// 200 of the longest emoji fit. One character can also carry any number of accents.
-    static let maximumBytes = 8_192
-
-    let text: String
-    /// The middle of the band, from 0 at the top of the picture to 1 at the bottom.
-    let y: Double
-
-    init?(text: String, y: Double) {
-        guard Self.fits(text), text.unicodeScalars.contains(where: Self.shows) else { return nil }
-        self.init(bounded: text, y: y)
-    }
-
-    /// Only limits that every version of iOS agrees on. What counts as one character, or as invisible,
-    /// can change, and must not cost someone a video or their saved chats.
-    private init?(bounded text: String, y: Double) {
-        let text = Self.flat(text).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, text.utf8.count <= Self.maximumBytes, y.isFinite, (0...1).contains(y) else { return nil }
-        self.text = text
-        self.y = y
-    }
-
-    init(from decoder: any Decoder) throws {
-        let values = try decoder.container(keyedBy: CodingKeys.self)
-        guard let caption = Self(bounded: try values.decode(String.self, forKey: .text),
-                                 y: try values.decode(Double.self, forKey: .y))
-        else { throw VideoDescriptor.Failure.invalidDescriptor }
-        self = caption
-    }
-
-    private static func shows(_ scalar: Unicode.Scalar) -> Bool {
-        let properties = scalar.properties
-        return !properties.isWhitespace && !properties.isDefaultIgnorableCodePoint &&
-            ![.control, .format].contains(properties.generalCategory) && scalar != "\u{2800}" // An empty Braille cell.
-    }
-
-    private static func flat(_ text: String) -> String { String(text.map { $0.isNewline ? " " : $0 }) }
-
-    private static func fits(_ text: String) -> Bool {
-        text.utf8.count <= maximumBytes && text.count <= maximumCharacters
-    }
-
-    /// As much of `insert` as there is room for, on one line. The rest of the text stays.
-    static func fitting(_ insert: String, into text: String, replacing range: NSRange) -> String {
-        var insert = flat(String(insert.prefix(maximumCharacters)))
-        while !insert.isEmpty, !fits((text as NSString).replacingCharacters(in: range, with: insert)) { insert.removeLast() }
-        return insert
-    }
-}
-
 /// The text of the snap in review, as typed so far.
 struct CaptionDraft: Equatable {
     private(set) var text = ""
@@ -78,6 +26,15 @@ struct CaptionDraft: Equatable {
         let place = CaptionLayout(caption, picture: picture).band.midY + distance
         guard let moved = SnapCaption(text: text, y: min(max(0, place / picture.height), 1)) else { return }
         y = CaptionLayout(moved, picture: picture).band.midY / picture.height
+    }
+}
+
+extension CaptionDraft {
+    init(_ caption: SnapCaption?) {
+        self.init()
+        guard let caption else { return }
+        text = caption.text
+        y = caption.y
     }
 }
 

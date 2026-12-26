@@ -13,7 +13,7 @@ final class VideoDescriptorTests: XCTestCase {
     }
 
     private func descriptor(quality: VideoQuality = .uhd30, audio: Bool = true,
-                            context: GroupMessageContext? = nil, retention: Retention = .once,
+                            context: GroupMessageContext? = nil, retention: Retention = .replay,
                             policy: ChatPolicy? = nil, durationMS: Int = 60_000,
                             caption: SnapCaption? = nil) -> VideoDescriptor {
         VideoDescriptor(manifest: VideoManifest(parts: [part(0, 4_194_304), part(1, 29)]),
@@ -148,7 +148,7 @@ final class VideoDescriptorTests: XCTestCase {
             "mediaType", "codec", "dynamicRange", "quality", "width", "height", "fps", "bitRate", "hasAudio",
             "audioCodec", "audioBitRate", "durationMS", "retention", "playback", "policy", "takesSaveNotices"
         ])
-        XCTAssertNil(try fields(descriptor())["takesSaveNotices"], "Only on Save in chat")
+        XCTAssertNil(try fields(descriptor())["takesSaveNotices"], "Only on what is sent into the chat")
         let caption = try XCTUnwrap(SnapCaption(text: "Hello 🌙", y: 0.25))
         let video = descriptor(retention: .saved, policy: .initial, caption: caption)
         let captioned = try fields(video)

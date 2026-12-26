@@ -255,7 +255,7 @@ struct SafetyNumberView: View {
     private func submit(_ proof: Proof?) {
         guard !busy else { return }
         busy = true
-        Task { [target] in
+        session.work { [target] in
             defer { busy = false }
             do {
                 switch (target.review, proof) {

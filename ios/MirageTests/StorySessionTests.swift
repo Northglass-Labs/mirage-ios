@@ -49,6 +49,7 @@ final class StorySessionTests: XCTestCase {
         XCTAssertEqual(session.page, .stories)
         XCTAssertFalse(session.postsStory, "The next picture is an ordinary one again")
         XCTAssertNil(session.alert)
+        try await wait("showed the story") { session.shelf.mine != nil }
         let item = try XCTUnwrap(session.shelf.mine?.items.first)
         XCTAssertTrue(item.isPhoto)
         XCTAssertNoThrow(try PhotoCodec.preview(from: item.preview))
@@ -66,6 +67,7 @@ final class StorySessionTests: XCTestCase {
         await session.postStory()
         XCTAssertNil(session.review)
         XCTAssertNil(session.alert)
+        try await wait("showed the story") { session.shelf.mine != nil }
         let mine = try XCTUnwrap(session.shelf.mine)
         XCTAssertFalse(mine.latest.isPhoto)
 
@@ -120,7 +122,7 @@ final class StorySessionTests: XCTestCase {
         XCTAssertEqual(session.storyObstacle, "Choose up to 50 friends", "Nobody is left out without a word")
         let one = try XCTUnwrap(session.shelf.readers.first { $0.access == .included }).id
         await session.changeStorySettings { $0.excluded.insert(one) }
-        XCTAssertEqual(session.shelf.audience, 50)
+        try await wait("left one out") { session.shelf.audience == 50 }
         XCTAssertNil(session.storyObstacle, "Those who may not get it take nobody's place")
     }
 
@@ -140,7 +142,7 @@ final class StorySessionTests: XCTestCase {
         session.openStory(of: reel.author, from: .chats)
         let story = try XCTUnwrap(session.stories.item)
         await session.heartStory(true, story.id)
-        XCTAssertEqual(session.stories.item?.hearted, true)
+        try await wait("showed the heart") { session.stories.item?.hearted == true }
         let sent = await session.answerStory(story.id, "Wow")
         XCTAssertTrue(sent)
         XCTAssertTrue(session.stories.isOpen, "Answering doesn't end it")
@@ -164,7 +166,7 @@ final class StorySessionTests: XCTestCase {
         session.openStory(of: mine.author, from: .stories)
         await session.deleteStory(mine.items[0].id)
         XCTAssertFalse(session.stories.isOpen)
-        XCTAssertEqual(session.shelf.mine?.items.map(\.id), [mine.items[1].id])
+        try await wait("left the other one") { session.shelf.mine?.items.map(\.id) == [mine.items[1].id] }
         XCTAssertNil(session.alert)
     }
 }

@@ -15,7 +15,7 @@ struct MessageRow: View {
     private var savedImage: Bool { item.content == .photo(retention: .saved, seconds: nil) }
 
     private var uncovered: Bool {
-        visible && !controls.covered && session.alert == nil && !session.viewer.isOpening
+        session.active && visible && !controls.covered && session.alert == nil && !session.viewer.isOpening
             && !session.viewer.isPresenting && session.isViewing(item.conversation)
     }
 
@@ -46,7 +46,8 @@ struct MessageRow: View {
                     .task(id: readable) {
                         guard readable, !Task.isCancelled else { return }
                         let committed = await session.markSeen(item.id)
-                        if !committed && !Task.isCancelled { readFailed = true }
+                        // Without the focus nothing is read, which is no failure.
+                        if !committed && !Task.isCancelled && session.active { readFailed = true }
                     }
                     if bubbled, let reactions { counts(reactions, solid: true) }
                 }
@@ -200,7 +201,7 @@ struct MessageRow: View {
                 layout {
                     Group {
                         if revealed {
-                            text.accessibilityLabel(Text(verbatim: body)).accessibilityValue(spokenMarks)
+                            speaking { text.accessibilityLabel(Text(verbatim: body)).accessibilityValue($0) }
                         } else {
                             // Lazy stacks can query a prefetched label even when the
                             // bubble is accessibility-hidden. Only use the body for layout.
@@ -223,12 +224,12 @@ struct MessageRow: View {
             .accessibilityActions { spokenActions }
             .accessibilityHidden(!revealed)
         case let .video(_, playback, durationMS) where item.showsFrame:
-            inlineVideo(playback, seconds: Int(ceil(Double(durationMS) / 1000)))
+            speaking { inlineVideo(playback, seconds: Int(ceil(Double(durationMS) / 1000)), marks: $0) }
         case let .video(retention, playback, durationMS):
             mediaRow(retention, seconds: Int(ceil(Double(durationMS) / 1000)), playback: playback)
         case .photo(.saved, nil):
             let revealed = session.canReveal(item)
-            inlinePhoto(revealed: revealed)
+            speaking { inlinePhoto(revealed: revealed, marks: $0) }
                 .trackVisibility($visible)
                 .mediaGestures(open: openSnap, menu: menu, twice: likes)
                 .accessibilityActions { spokenActions }
@@ -270,17 +271,14 @@ struct MessageRow: View {
             } else if let status = item.status {
                 opened(marker(title(status), spoken: delivery(status), video: video))
             } else if item.isUnread {
-                let once = retention == .once
-                marker("Open \(kind.lowercased())", video: video,
-                       accessory: once ? nil : "arrow.counterclockwise", seconds: seconds)
+                marker("Open \(kind.lowercased())", video: video, seconds: seconds)
                 .accessibilityElement(children: .ignore)
                 .accessibilityAddTraits(.isButton)
                 .accessibilityAction { openSnap() }
                 .mediaGestures(open: openSnap, menu: menu)
                 .accessibilityActions { spokenActions }
-                .accessibilityLabel(video ? (once ? "Open video, View once" : "Open video, One replay")
-                                          : (once ? "Open view once" : "Open replayable snap"))
-                .accessibilityValue(video ? value : "Photo, \(value)")
+                .accessibilityLabel("Open \(kind.lowercased())")
+                .accessibilityValue(value)
                 .disabled(session.viewer.isOpening || session.viewer.isPresenting)
             } else if session.viewer.replayIDs.contains(item.id) {
                 marker(video ? "Replay video" : "Replay", video: video, accessory: "arrow.counterclockwise")
@@ -325,13 +323,18 @@ struct MessageRow: View {
         }
     }
 
-    /// What the marks in the bubble mean, for VoiceOver.
-    private var spokenMarks: String {
+    /// With what the marks in the bubble mean, for VoiceOver. The time that is left passes without a change in the store.
+    /// Counted from where its timer began, the steps fall on the whole and half minutes that are left.
+    private func speaking(@ViewBuilder _ content: @escaping (String) -> some View) -> some View {
+        TimelineView(.periodic(from: item.seenAt ?? item.sent, by: 30)) { content(spokenMarks(at: $0.date)) }
+    }
+
+    private func spokenMarks(at now: Date) -> String {
         var parts = [item.sent.formatted(date: .omitted, time: .shortened)]
         if let stage = item.stage, let status = item.status {
             parts.append(stage == .failed || item.group != nil ? delivery(status) : stage.rawValue.capitalized)
         }
-        if let deadline = item.deadline { parts.append("Disappears in \(MessageTime.left(until: deadline, now: .now))") }
+        if let deadline = item.deadline { parts.append("Disappears in \(MessageTime.left(until: deadline, now: now))") }
         return parts.joined(separator: ", ")
     }
 
@@ -416,14 +419,14 @@ struct MessageRow: View {
         }
     }
 
-    private func inlinePhoto(revealed: Bool) -> some View {
+    private func inlinePhoto(revealed: Bool, marks: String) -> some View {
         ZStack {
             Color.lagoon
             if let preview, revealed {
                 let displayed = uncovered && item.seenAt != nil
                 Image(preview, scale: 1, label: Text("Saved photo"))
                     .resizable().scaledToFill().frame(width: 168, height: 218)
-                    .accessibilityValue(spokenMarks)
+                    .accessibilityValue(marks)
                     .accessibilityHint("Opens full screen")
                     .accessibilityAction(named: "Open photo") { openSnap() }
                     .accessibilityRemoveTraits(.isButton)
@@ -442,8 +445,8 @@ struct MessageRow: View {
         .contentShape(bubble)
     }
 
-    private func inlineVideo(_ playback: VideoPlayback, seconds: Int) -> some View {
-        let value = [spokenMarks, playback == .loop ? "Loop" : "Play once", viewingTime(seconds)]
+    private func inlineVideo(_ playback: VideoPlayback, seconds: Int, marks: String) -> some View {
+        let value = [marks, playback == .loop ? "Loop" : "Play once", viewingTime(seconds)]
         return ZStack {
             Color.lagoon
             if let preview {

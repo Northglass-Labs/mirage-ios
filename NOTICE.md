@@ -30,6 +30,10 @@ The [Mirage iOS repository](https://github.com/Northglass-Labs/mirage-ios) conta
 
 **24 December 2026 · 0.1.1 (13).** Adds stories: photos and videos for chosen friends for 24 hours, with views, hearts and answers. Puts adding a friend and making a group behind one button, centers the titles of Chats and Stories, and declares that the app uses only exempt encryption.
 
+**25 December 2026 · 0.1.1 (14).** Opens photos and videos in a chat from their thumbnail, joins the two settings screens into one, switches cameras with a double tap, shows read texts as opened in Chats, and keeps a last-resort key bundle on the relay.
+
+**26 December 2026 · 0.1.1 (15).** Moves local state into an encrypted database that the notification extension shares, so that messages arrive while the app is closed. Adds a count on the app icon and notifications for reactions. Replaces the retention choices with two send buttons, one for a limited view with one replay and one for sending into the chat. Adds dragging down to close a photo, video or story, the logo as a cover in the app switcher, and a camera on a group’s row. Removes the passcode requirement. Adds GRDB.swift and SQLCipher as dependencies.
+
 ## Emoji data
 
 The [emoji list](ios/Mirage/Chat/Emoji.json) is made from Unicode Emoji 17.0 and CLDR 48 data, copyright © 1991–2026 Unicode, Inc., under the [Unicode License v3](ios/Mirage/Settings.bundle/Unicode.plist). The license is also in iOS Settings under **Apps → Mirage → Unicode license**.
@@ -44,3 +48,10 @@ libsignal is copyright © 2020–2026 Signal Messenger, LLC. Mirage uses the unm
 - [Bundled license and dependency acknowledgments](ios/Mirage/Settings.bundle/Libsignal.plist), also available in iOS Settings under **Apps → Mirage → libsignal licenses**
 
 Signal does not support third-party use of libsignal. See the [upstream project](https://github.com/signalapp/libsignal/tree/v0.110.0).
+
+## GRDB.swift and SQLCipher
+
+From 0.1.1 (15) Mirage keeps its local database with Signal’s forks of GRDB.swift and SQLCipher, as unmodified Swift packages. The [SwiftPM revisions](ios/Mirage.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved) are pinned.
+
+- [GRDB.swift 5.26.0-signal.3](https://github.com/signalapp/GRDB.swift/tree/ed8ed92e4b73a8287a4545c457fcb668407baf2c), copyright © 2015–2020 Gwendal Roué, under the MIT License. [Bundled license](ios/Mirage/Settings.bundle/GRDB.plist), also available in iOS Settings under **Apps → Mirage → GRDB.swift license**
+- [SQLCipher 4.22.0-signal.1](https://github.com/signalapp/sqlcipher/tree/491c446013a277ded38dc456c559c035d862f632), copyright © 2025 ZETETIC LLC, under a BSD-style license. [Bundled license](ios/Mirage/Settings.bundle/SQLCipher.plist), also available in iOS Settings under **Apps → Mirage → SQLCipher license**

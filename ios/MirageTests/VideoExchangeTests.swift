@@ -451,7 +451,7 @@ final class VideoExchangeTests: XCTestCase {
         let clip = try seal(requester)
         let roster = try await requester.state().audience(for: group)
         _ = try await requester.exchange.sendVideo(clip, draft: draft, to: .group(group), playback: .once,
-                                                     retention: .once, expectedPolicy: nil, audience: roster)
+                                                     retention: .replay, expectedPolicy: nil, audience: roster)
         let later = Int64(Date().timeIntervalSince1970 * 1000) + 60_000
         try await requester.vault.transaction { state in
             state.videoOutbox[direct.assetID]?.retry.after = later
@@ -1018,7 +1018,7 @@ final class VideoExchangeTests: XCTestCase {
             await relay.clips.refuse(b.id, with: status)
             let direct = try await send(a, to: b), group = try seal(a)
             _ = try await a.exchange.sendVideo(group, draft: draft, to: .group(id), playback: .once,
-                                               retention: .once, expectedPolicy: nil, audience: roster)
+                                               retention: .replay, expectedPolicy: nil, audience: roster)
             try await drain(a, now: start)
             let ours = try await send(a, to: c, twoParts: true), theirs = try await send(c, to: a, twoParts: true)
             try await drain(c)
@@ -1064,7 +1064,7 @@ final class VideoExchangeTests: XCTestCase {
         try await drain(a, now: start + 1)
         let group = try seal(a)
         _ = try await a.exchange.sendVideo(group, draft: draft, to: .group(id), playback: .once,
-                                           retention: .once, expectedPolicy: nil, audience: roster)
+                                           retention: .replay, expectedPolicy: nil, audience: roster)
         try await drain(a, now: start + 2)
         let other = try await send(a, to: c)
         try await drain(a, now: start + 3)
@@ -1175,7 +1175,7 @@ final class VideoExchangeTests: XCTestCase {
         for fault in ["version2", "oldRelay"] {
             let clip = try seal(a)
             _ = try await a.exchange.sendVideo(clip, draft: draft, to: .group(id), playback: .once,
-                                               retention: .once, expectedPolicy: nil, audience: roster)
+                                               retention: .replay, expectedPolicy: nil, audience: roster)
             // The relay accepts this reservation only once it knows that this phone has Build 7.
             await mail.fail(fault)
             do { try await a.sync(now: start); XCTFail(fault) } catch {}
@@ -1221,7 +1221,7 @@ final class VideoExchangeTests: XCTestCase {
         let roster = try await a.state().audience(for: id)
         let clip = try seal(a)
         _ = try await a.exchange.sendVideo(clip, draft: draft, to: .group(id), playback: .once,
-                                           retention: .once, expectedPolicy: nil, audience: roster)
+                                           retention: .replay, expectedPolicy: nil, audience: roster)
         await mail.fail("revoked")
         try await drain(a)
         let state = try await a.state()
@@ -1313,7 +1313,7 @@ final class VideoExchangeTests: XCTestCase {
 
         func list() {
             offline.append(session?.offline == true)
-            if offline.count == 20 { session?.setActive(false) } // It would never end.
+            if offline.count == 20 { session?.syncing?.cancel() } // It would never end.
         }
     }
 
@@ -1393,13 +1393,13 @@ final class VideoExchangeTests: XCTestCase {
     }
 
     func testAFailedSyncIsTriedAgainAtOnceOnlyForVideoThatCanMove() async throws {
-        enum Case: CaseIterable { case noVideo, partRefused, cancellationsRefused, inactive }
+        enum Case: CaseIterable { case noVideo, partRefused, cancellationsRefused, timeUp }
         for (test, short) in Case.allCases.flatMap({ [($0, true), ($0, false)] }) {
             let relay = ClipRelay()
             let all = try await pair(relay)
             let (a, b) = (all[0], all[1])
             try await talk(a, b, rounds: 1)
-            if test == .partRefused || test == .inactive {
+            if test == .partRefused || test == .timeUp {
                 let clip = try seal(a, twoParts: true)
                 _ = try await a.exchange.sendVideo(clip, draft: draft, to: .direct(b.id), playback: .loop,
                                                    retention: .saved, expectedPolicy: .initial, audience: nil)
@@ -1416,12 +1416,22 @@ final class VideoExchangeTests: XCTestCase {
                     for _ in 0..<3 { state.videoCancellations[UUID()] = VideoCancellation(sender: b.card, deadline: deadline) }
                 }
             }
-            if test == .inactive { await relay.clips.interceptRead { await session.setActive(false) } }
+            // The app is left, and iOS gives it no time.
+            session.background = BackgroundTime { expired in
+                expired()
+                return {}
+            }
+            if test == .timeUp {
+                await relay.clips.interceptRead {
+                    await session.leave()
+                    while await session.syncing != nil { try await Task.sleep(for: .milliseconds(5)) }
+                }
+            }
             try await syncOnce(session)
             // Each cancellation waits a minute after its own failure, so the next one is all that is left to do.
             XCTAssertEqual(log.offline.count, short && test == .cancellationsRefused ? 3 : 1, "\(test)")
             XCTAssertEqual(log.refused.count { $0 == "video-cancel" }, test == .cancellationsRefused ? 3 : 0, "\(test)")
-            XCTAssertEqual(session.offline, test != .inactive, "\(test)")
+            XCTAssertEqual(session.offline, test != .timeUp, "\(test)")
             session.setActive(false)
             try await tearDown()
         }
@@ -1857,7 +1867,7 @@ final class VideoExchangeTests: XCTestCase {
         let review = try XCTUnwrap(session.videoReview)
         review.bind(await a.vault.viewingAccess(for: b.id))
         await mail.interceptSupport { [mail] in await mail.fail("offline") }
-        await session.sendVideo(playback: .once, retention: .once, to: .direct(b.id), audience: nil, policy: nil)
+        await session.sendVideo(playback: .once, retention: .replay, to: .direct(b.id), audience: nil, policy: nil)
         XCTAssertNil(session.alert)
         XCTAssertFalse(FileManager.default.fileExists(atPath: movie.url.path))
         let queued = try await a.state()
@@ -1886,7 +1896,7 @@ final class VideoExchangeTests: XCTestCase {
         try await a.vault.transaction { $0.account = Account(card: a.card, credential: Data([2]), pending: []) }
         do {
             _ = try await a.exchange.sendVideo(clip, draft: draft, reviewed: review, playback: .once,
-                                               retention: .once, expectedPolicy: nil)
+                                               retention: .replay, expectedPolicy: nil)
             XCTFail("The previous account reviewed this recording")
         } catch Pairing.Failure.identityChanged {}
         let state = try await a.state()
@@ -1915,7 +1925,7 @@ final class VideoExchangeTests: XCTestCase {
         try await a.vault.transaction { $0.contacts[b.id]?.remoteVerified = true }
         do {
             _ = try await a.exchange.sendVideo(clip, draft: draft, reviewed: review, playback: .once,
-                                               retention: .once, expectedPolicy: nil)
+                                               retention: .replay, expectedPolicy: nil)
             XCTFail("A previous grant cannot authorize this recording")
         } catch Pairing.Failure.identityChanged {}
         let state = try await a.state()
@@ -1993,7 +2003,7 @@ final class VideoExchangeTests: XCTestCase {
         let roster = try await a.state().audience(for: group)
         for (thread, audience) in [(ConversationID.direct(b.id), nil), (.group(group), roster)] {
             let clip = try seal(a)
-            _ = try await a.exchange.sendVideo(clip, draft: long, to: thread, playback: .once, retention: .once,
+            _ = try await a.exchange.sendVideo(clip, draft: long, to: thread, playback: .once, retention: .replay,
                                                expectedPolicy: nil, audience: audience)
             await mail.downgrade(b.id)
             let restarted = GroupPhone(namespace: a.namespace, card: a.card, vault: try Vault(namespace: a.namespace), relay: a.relay)
@@ -2010,7 +2020,7 @@ final class VideoExchangeTests: XCTestCase {
     func testLongVideoResumesAfterItsFailedCheckAndArrives() async throws {
         let (a, b, _) = try await setup()
         let clip = try seal(a)
-        _ = try await a.exchange.sendVideo(clip, draft: long, to: .direct(b.id), playback: .once, retention: .once,
+        _ = try await a.exchange.sendVideo(clip, draft: long, to: .direct(b.id), playback: .once, retention: .replay,
                                            expectedPolicy: nil, audience: nil)
         await mail.fail("offline")
         do { try await a.sync(); XCTFail("Offline") } catch URLError.notConnectedToInternet {}
@@ -2184,7 +2194,7 @@ final class VideoExchangeTests: XCTestCase {
                 }
                 let clip = try seal(a, twoParts: true)
                 _ = try await a.exchange.sendVideo(clip, draft: draft, to: roster.map { .group($0.id) } ?? .direct(b.id),
-                                                   playback: .once, retention: .once, expectedPolicy: nil, audience: roster)
+                                                   playback: .once, retention: .replay, expectedPolicy: nil, audience: roster)
                 let packets = try await useBuild6Format(clip, on: a)
                 try await assertNoKey(clip, on: a, name)
                 await relay.downgrade(b.id)
@@ -2226,7 +2236,7 @@ final class VideoExchangeTests: XCTestCase {
                 }
                 let clip = try seal(a, twoParts: true)
                 _ = try await a.exchange.sendVideo(clip, draft: draft, to: roster.map { .group($0.id) } ?? .direct(b.id),
-                                                   playback: .once, retention: .once, expectedPolicy: nil, audience: roster)
+                                                   playback: .once, retention: .replay, expectedPolicy: nil, audience: roster)
                 _ = try await useBuild6Format(clip, on: a)
                 await relay.fail(fault)
                 do { try await drain(a, now: start); XCTFail(name) } catch URLError.timedOut {}
@@ -2253,7 +2263,7 @@ final class VideoExchangeTests: XCTestCase {
         let roster = try await a.state().audience(for: id)
         let clip = try seal(a)
         _ = try await a.exchange.sendVideo(clip, draft: draft, to: .group(id), playback: .once,
-                                           retention: .once, expectedPolicy: nil, audience: roster)
+                                           retention: .replay, expectedPolicy: nil, audience: roster)
         try await a.syncPart()
         try await a.service.remove(c.id, from: roster)
         try await drain(a)
@@ -2314,7 +2324,7 @@ final class VideoExchangeTests: XCTestCase {
         let sender = try connected(author), issuer = try connected(member)
         let clip = try seal(sender)
         _ = try await sender.exchange.sendVideo(clip, draft: draft, to: .group(group), playback: .once,
-                                               retention: .once, expectedPolicy: nil, audience: roster)
+                                               retention: .replay, expectedPolicy: nil, audience: roster)
         await mail.fail("partial-" + issuer.id.relayID)
         try await drain(sender)
         let partial = try await sender.state()
@@ -2504,7 +2514,7 @@ final class VideoExchangeTests: XCTestCase {
         let roster = try await a.state().audience(for: id)
         let clip = try seal(a)
         _ = try await a.exchange.sendVideo(clip, draft: draft, to: .group(id), playback: .once,
-                                           retention: .once, expectedPolicy: nil, audience: roster)
+                                           retention: .replay, expectedPolicy: nil, audience: roster)
         await mail.fail("quota")
         do { try await drain(a); XCTFail("Quota") } catch Relay.Failure.status(429) {}
         try await a.service.remove(c.id, from: roster)
@@ -2755,7 +2765,7 @@ final class VideoExchangeTests: XCTestCase {
         let id = try await a.service.create(title: "Group", peers: [b.id, c.id])
         let roster = try await a.state().audience(for: id)
         _ = try await a.exchange.sendVideo(seal(a), draft: draft, to: .group(id), playback: .once,
-                                           retention: .once, expectedPolicy: nil, audience: roster)
+                                           retention: .replay, expectedPolicy: nil, audience: roster)
         try await drain(a)
         await mail.fail("period")
         try await b.sync()
@@ -2803,7 +2813,7 @@ final class VideoExchangeTests: XCTestCase {
         for _ in 0..<2 {
             let clip = try seal(a)
             _ = try await a.exchange.sendVideo(clip, draft: draft, to: .group(group), playback: .once,
-                                               retention: .once, expectedPolicy: nil, audience: roster)
+                                               retention: .replay, expectedPolicy: nil, audience: roster)
             await mail.fail("stale")
             try await drain(a)
             let rejected = try await a.state()
@@ -2861,7 +2871,7 @@ final class VideoExchangeTests: XCTestCase {
         let roster = try await a.state().audience(for: group)
         let clip = try seal(a)
         _ = try await a.exchange.sendVideo(clip, draft: draft, to: .group(group), playback: .once,
-                                           retention: .once, expectedPolicy: nil, audience: roster)
+                                           retention: .replay, expectedPolicy: nil, audience: roster)
         await mail.fail("partial")
         try await drain(a)
         let sorted = [b, c].sorted { $0.id.relayID < $1.id.relayID }

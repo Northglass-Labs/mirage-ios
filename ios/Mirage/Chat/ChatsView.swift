@@ -93,6 +93,13 @@ private struct ChatRow: View {
     private var unread: Int { activity?.unread ?? 0 }
     private var news: StoryShelf.Reel? { friend.flatMap { session.shelf.news(from: $0.id) } }
 
+    private var canSend: Bool {
+        switch chat {
+        case .friend(let friend, _): friend.canSend
+        case .group(let group): group.canSend
+        }
+    }
+
     private var opensSnaps: Bool { friend?.canSend != false && (activity?.snaps ?? 0) > 0 }
 
     private func enter() {
@@ -235,15 +242,15 @@ private struct ChatRow: View {
             }
             .accessibilityLabel(chat.name).accessibilityValue(description)
             .accessibilityHint(opensSnaps ? "Opens the new snaps" : "")
-            if let friend, friend.canSend {
-                Button { session.capture(for: .direct(friend.id)) } label: {
+            if canSend {
+                Button { session.capture(for: chat.id) } label: {
                     Image(systemName: "camera")
                         .font(.title3)
                         .foregroundStyle(Color.muted)
                         .frame(width: 44, height: 44)
                         .contentShape(Rectangle())
                 }
-                .accessibilityLabel("Send photo to \(friend.name)")
+                .accessibilityLabel("Send photo to \(chat.name)")
             }
         }
         .buttonStyle(.plain)

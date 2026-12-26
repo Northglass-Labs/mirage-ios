@@ -146,7 +146,7 @@ struct GroupPicker: View {
         submitting = true
         naming = false
         if id == nil { session.creatingGroup = true }
-        Task {
+        session.work {
             defer {
                 submitting = false
                 if id == nil { session.creatingGroup = false }
@@ -161,16 +161,18 @@ struct GroupPicker: View {
                     result = try await session.groups.create(title: label, icon: emoji, peers: selected)
                 }
                 await session.refresh()
-                guard session.active, session.path == destination else { return }
+                // Also after Mirage was left. The form would still be there on the return, ready to make a second group.
+                guard session.path == destination else { return }
                 if id != nil { session.path.removeLast() }
                 else { session.path = [.conversation(.group(result))] }
             } catch {
                 await session.refresh()
-                guard session.active, session.path == destination else { return }
-                if group?.pending != nil || !session.inbox.creatingGroups.isEmpty {
-                    session.path.removeLast()
-                } else {
-                    session.alert = "Couldn’t confirm the group. Check your connection, the group limit and your friends’ verification."
+                // While Mirage is left, the refresh loads nothing, so ask the store.
+                let waits = if let id { await session.awaitsChange(of: id) } else { await session.awaitsNewGroup() }
+                guard session.path == destination else { return }
+                if waits { session.path.removeLast() }
+                else {
+                    session.report("Couldn’t confirm the group. Check your connection, the group limit and your friends’ verification.")
                 }
             }
         }

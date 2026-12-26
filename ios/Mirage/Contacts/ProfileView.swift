@@ -15,10 +15,12 @@ struct ProfileView: View {
     @State private var removing = false
     @State private var leaving = false
     @State private var busy = false
+    /// They leave the group before this page is gone.
+    @State private var removed: GroupDetails.Person?
 
     private var friend: Friend? { session.friend(id) }
     private var details: GroupDetails? { group.flatMap { session.destination(for: $0)?.details } }
-    private var member: GroupDetails.Person? { details?.members.first { $0.id == id } }
+    private var member: GroupDetails.Person? { details?.members.first { $0.id == id } ?? removed }
 
     private var live: SafetyNumberTarget? { .live(friend, member) }
     private var target: SafetyNumberTarget? { .offered(friend, member) }
@@ -40,6 +42,7 @@ struct ProfileView: View {
             session.sync()
             #if DEBUG
             if SyntheticScenario.opened == "number" { compare() }
+            if SyntheticScenario.opened == "timer" { choosingTimer = true }
             #endif
         }
         .sheet(isPresented: $comparing) {
@@ -219,21 +222,23 @@ struct ProfileView: View {
             defer { busy = false }
             do { try await session.pairing.vault.transaction { try $0.setNickname(nickname, for: card) } }
             catch { session.alert = "Couldn’t save this nickname. Use up to 45 characters." }
-            await session.refresh()
         }
     }
 
     private func remove(from details: GroupDetails) {
         guard session.active, !busy else { return }
         busy = true
-        Task {
+        removed = member
+        session.work {
             defer { busy = false }
             var failed = false
-            do { try await session.groups.remove(id, from: details.roster) } catch { failed = true }
+            do { try await session.groups.remove(id, from: details.roster) }
+            // One that waits for the relay shows on the group's page.
+            catch { failed = await !session.awaitsChange(of: details.id) }
             await session.refresh()
             guard session.path.last == .member(group: details.id, peer: id) else { return }
-            // One that waits for the relay shows on the group's page.
-            if failed, session.destination(for: details.id)?.details.pending == nil {
+            if failed {
+                removed = nil
                 session.alert = "Couldn’t confirm this change. Review the current members and try again."
             } else {
                 session.path.removeLast()

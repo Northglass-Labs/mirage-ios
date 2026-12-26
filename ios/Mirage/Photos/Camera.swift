@@ -105,6 +105,8 @@ final class Camera {
     @ObservationIgnored private var interruptions: [NSObjectProtocol] = []
     /// These watch the picture while nothing is recorded.
     @ObservationIgnored private var idleInterruptions: [NSObjectProtocol] = []
+    /// The system gave the camera back since the latest start began, which may have asked for it too early.
+    @ObservationIgnored private var givenBack = false
     @ObservationIgnored private var finishing: ClipEnding?
     // The clip of a recording that the user did not end.
     @ObservationIgnored private var kept: (id: UUID, interruptions: [NSObjectProtocol], lost: @MainActor () -> Void)?
@@ -139,6 +141,8 @@ final class Camera {
 
     #if DEBUG
     var synthetic: SyntheticScenario?
+    /// Whether the generated lens is ready, once it has started as a real one does. Otherwise it is at once.
+    @ObservationIgnored var simulatedStart: (@MainActor () async -> Bool)?
     var captureSession: AVCaptureSession { device.session }
     var isFinishingVideo: Bool { finishing != nil }
     var releaseTime: CMTime? { (videoID ?? kept?.id).flatMap(device.release.time) }
@@ -165,12 +169,18 @@ final class Camera {
         let request = UUID()
         generation = request
         state = .starting
+        givenBack = false
         observeIdleInterruptions(for: request)
         #if DEBUG
         if let synthetic {
             if synthetic == .denied { state = .denied; return }
-            do { try simulateLens(); state = .ready }
-            catch { state = .unavailable }
+            var ready = true
+            if let simulatedStart {
+                ready = await simulatedStart()
+                guard request == generation else { return }
+            }
+            if ready, (try? simulateLens()) == nil { ready = false }
+            started(ready)
             flashAvailable = state == .ready && !front
             pinchRange = front ? 1...6 : 0.5...12
             offer(state == .ready && !front ? [0.5, 1, 2, 4] : [])
@@ -187,7 +197,13 @@ final class Camera {
         flashAvailable = setup.flash
         pinchRange = setup.range
         offer(setup.lenses)
-        state = setup.ready ? .ready : .unavailable
+        started(setup.ready)
+    }
+
+    private func started(_ ready: Bool) {
+        state = ready ? .ready : .unavailable
+        // Nothing else would tell the camera screen to start it again.
+        if !ready, givenBack { stops += 1 }
     }
 
     private func offer(_ factors: [CGFloat]) {
@@ -512,9 +528,14 @@ final class Camera {
         // A recording has its own observers, and checks the camera when it is over.
         guard generation == request, videoID == nil else { return }
         switch interruption {
-        case .lost: photoUnavailable(for: request)
+        case .lost:
+            // The latest news counts. Otherwise a camera that something else keeps could be asked for without end.
+            givenBack = false
+            photoUnavailable(for: request)
         // The camera screen starts it again.
-        case .ended: if state == .unavailable { stops += 1 }
+        case .ended:
+            if state == .unavailable { stops += 1 }
+            else { givenBack = true }
         case .reset: stops += 1
         }
     }
@@ -587,8 +608,12 @@ struct PhotoSessionStatus {
     let interrupted: Bool
     let jpegConnected: Bool
 
-    func recover(restart: () -> Self) -> Camera.State {
-        let result = !running && !interrupted ? restart() : self
+    /// Only a start asks an interrupted session to run, because the stop before it withdrew the last request. For
+    /// an app in the background, Apple's header says that iOS keeps a request until the interruption ends. For
+    /// other interruptions it doesn't say. When a clip ends, the last request still stands, and a new one that iOS
+    /// refused with an error would count as a lost camera and cost the clip.
+    func recover(starting: Bool = false, restart: () -> Self) -> Camera.State {
+        let result = !running && (starting || !interrupted) ? restart() : self
         return result.running && !result.interrupted && result.jpegConnected ? .ready : .unavailable
     }
 }
@@ -635,6 +660,8 @@ private final class CaptureDevice: NSObject, AVCapturePhotoCaptureDelegate, @unc
         }
     }
 
+    /// On the main actor until it is in the queue. Otherwise a stop that comes right after it could get there first.
+    @MainActor
     func start(front: Bool, zoom: CGFloat,
                unavailable: @escaping @MainActor @Sendable () -> Void) async
         -> (ready: Bool, flash: Bool, lenses: [CGFloat], range: ClosedRange<CGFloat>) {
@@ -665,7 +692,7 @@ private final class CaptureDevice: NSObject, AVCapturePhotoCaptureDelegate, @unc
                 returnToLens()
                 rotation = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: nil)
                 self.unavailable = unavailable
-                let ready = checkPhotoSession()
+                let ready = checkPhotoSession(starting: true)
                 let flash = ready && device.isFlashAvailable && output.supportedFlashModes.contains(.on)
                     && device.isTorchAvailable && device.isTorchModeSupported(.on)
                 continuation.resume(returning: (ready, flash, lensZoom.factors, lensZoom.range(
@@ -693,7 +720,9 @@ private final class CaptureDevice: NSObject, AVCapturePhotoCaptureDelegate, @unc
         }
     }
 
-    private func stopSession() { if session.isRunning { session.stopRunning() } }
+    /// Also when it isn't running. An interrupted session would start by itself when the interruption ends, with
+    /// the camera's page long gone.
+    private func stopSession() { session.stopRunning() }
 
     private var photoStatus: PhotoSessionStatus {
         let connection = output.connection(with: .video)
@@ -705,10 +734,10 @@ private final class CaptureDevice: NSObject, AVCapturePhotoCaptureDelegate, @unc
     // startRunning is synchronous. Recheck the actual connection after it
     // returns, including after a runtime error during writer finalization.
     @discardableResult
-    private func checkPhotoSession() -> Bool {
+    private func checkPhotoSession(starting: Bool = false) -> Bool {
         dispatchPrecondition(condition: .onQueue(queue))
         guard let unavailable else { return false }
-        let result = photoStatus.recover {
+        let result = photoStatus.recover(starting: starting) {
             session.startRunning()
             return photoStatus
         }

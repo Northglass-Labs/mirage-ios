@@ -6,6 +6,20 @@ Mirage is a SwiftUI messenger for a small circle of friends. Tap the shutter for
 
 This repository contains the iOS client, tests and relay protocol. You can explore the app offline using the simulator. Live messaging requires a compatible relay, which is operated separately.
 
+**New in Build 15**
+
+- **Messages arrive while Mirage is closed.** With notifications on, texts and photos from friends, and texts in groups, are there when you open it. The sender sees **Delivered** before that.
+- **The app icon** shows how much is new, the same number as on **Chats**.
+- **Reactions notify** the person whose message or snap it is.
+- **Two buttons send a photo or video.** The large one sends a limited view, which can be opened once and replayed once. The speech bubble sends it into the chat. In **Send To**, a tap marks who gets it, and the buttons below send.
+- **Drag down** to close an open photo, video or story.
+- **The logo** shows instead of a blank screen in the app switcher, under Control Center and at launch.
+- **Chats.** What you typed is still in its chat when you come back. A group’s row has a camera. The timer is on your friend’s page and in **Group Details**, no longer at the top of a chat.
+- **Stories.** Who gets your story is under **Visibility**.
+- **No passcode needed.** Mirage works on an iPhone without one.
+
+After opening Build 15, don’t go back to Build 14 on that phone. The first launch moves everything Mirage keeps into an encrypted database that Build 14 doesn’t read. Build 15 needs a relay that knows its [additions](contract/v1.json). With an older one a reaction doesn’t reach the person whose message it is on, and a photo waits until Mirage is opened.
+
 **New in Build 14**
 
 - **Photos and videos in a chat** open from their thumbnail and go back into it.
@@ -97,7 +111,7 @@ The marks inside a text, saved photo or saved video show when it was sent, how m
 | Two outlined checks | Delivered: Mirage on their phone has it |
 | Two filled checks | Read or opened, in a group by at least one person |
 
-Mirage collects messages while it is open, so **Delivered** comes when they next open it. Receipts are encrypted, always on and never notify. Only the sender learns who read a text or an item saved in chat. For a view-once or replay snap in a group, everyone can see who opened it: hold the snap. Text receipts and delivery marks need Build 9 on both phones. Open receipts for photos and videos need Build 6.
+With notifications on, **Delivered** usually comes before they open Mirage. A photo in a group, a video and anything sent to a phone without notifications wait until they open it. Receipts are encrypted, always on and never notify. Only the sender learns who read a text or an item sent into the chat. For a limited view in a group, everyone can see who opened it: hold the snap. Text receipts and delivery marks need Build 9 on both phones. Open receipts for photos and videos need Build 6.
 
 **Details and replies**
 
@@ -117,13 +131,13 @@ With VoiceOver, use the actions **Reply** and **Message details**.
 
 Try `-mirage-ui capture` to record and review a synthetic clip or `-mirage-ui friendRequests` to review requests in **Chats**. The [simulator scenarios](ios/Mirage/SyntheticScenario.swift) use a test transport. Disable the launch argument before connecting to a relay. Use a physical iPhone for camera testing.
 
-Hold the shutter and slide up to zoom in, slide down to zoom out, and release to review. On supported cameras, the lightning bolt toggles photo flash and video light. Videos default to **Loop**. Tap the repeat icon to switch to **Play once**. Saving a photo in chat shows it inline and applies the conversation’s deletion timer.
+Hold the shutter and slide up to zoom in, slide down to zoom out, and release to review. On supported cameras, the lightning bolt toggles photo flash and video light. Videos default to **Loop**. Tap the repeat icon to switch to **Play once**. A photo sent into the chat shows inline and follows the conversation’s deletion timer.
 
 ## Connect a test device
 
 Select your own team for Mirage and MirageNotify in **Signing & Capabilities**, and set the project’s `MIRAGE_APP_ID` build setting to a unique bundle identifier. The notification extension derives its own from it. In the Mirage target’s **Build Settings**, add the user-defined setting `MIRAGE_RELAY_URL` with the HTTPS base URL of your test relay. Every relay URL must omit credentials, queries and fragments. For friend links, also omit the port and path. Use a bare HTTPS origin such as `https://relay.example`. The value is embedded in the app. Keep signing settings local.
 
-Enable a device passcode, install the app from Xcode, choose a username and tap **Get Started**. Mirage creates a new device account without a code. If setup is interrupted, tap **Retry Setup** on the same phone. Updating an existing account preserves its identity. To connect in person, tap **+** in **Chats**, **Add Friend**, then **Add in Person**, exchange cards and compare safety numbers. A group supports up to 16 people, including the creator. Comparing is optional there and counts everywhere.
+Install the app from Xcode, choose a username and tap **Get Started**. Mirage runs without a passcode, but only a passcode keeps what it stores closed until the phone’s first unlock after a restart. Mirage creates a new device account without a code. If setup is interrupted, tap **Retry Setup** on the same phone. Updating an existing account preserves its identity. To connect in person, tap **+** in **Chats**, **Add Friend**, then **Add in Person**, exchange cards and compare safety numbers. A group supports up to 16 people, including the creator. Comparing is optional there and counts everywhere.
 
 To connect remotely, tap **+**, **Add Friend**, add a note for yourself if you like, then tap **Share Link** and send the single-use link privately. Anyone who has the link can read your username. The other person copies it and taps **Paste** to review the link and send a request. You can approve or decline it in **Chats**. Both the request and your approval must happen within 24 hours of link creation. Anyone with the link can request a connection, and names are self-reported. After connecting you can compare safety numbers separately to verify identity.
 
@@ -135,22 +149,22 @@ Without a configured URL, the Debug simulator uses `http://127.0.0.1:8787`. Devi
 
 ## Build and test
 
-The project targets iPhone, iOS 18 and Swift 6. The test script selects an iPhone 17 simulator running iOS 26.2.
+The project targets iPhone, iOS 18 and Swift 6. The test script selects an iPhone 17 simulator running iOS 27.3. Name the unit test classes to run. Without a class it also runs the UI tests, which are out of date: they look for the timer button that Build 15 took from the top of a chat.
 
 ```sh
-./scripts/test-ios
 ./scripts/test-ios SignalTests
+./scripts/test-ios ExchangeTests SavesTests
 ```
 
-For another installed simulator, substitute its name and OS in the following command.
+For another installed simulator, substitute its name and OS in the following command. It runs every unit test.
 
 ```sh
 xcodebuild test -project ios/Mirage.xcodeproj -scheme Mirage \
-  -destination 'platform=iOS Simulator,name=iPhone 17,OS=26.2' \
-  -parallel-testing-enabled NO
+  -destination 'platform=iOS Simulator,name=iPhone 17,OS=27.3' \
+  -parallel-testing-enabled NO -only-testing:MirageTests
 ```
 
-To build Mirage 0.1.1 (14) for a device without signing, run this command.
+To build Mirage 0.1.1 (15) for a device without signing, run this command.
 
 ```sh
 xcodebuild build -project ios/Mirage.xcodeproj -scheme Mirage \
@@ -164,10 +178,11 @@ The offline exchange integration test skips unless a separate local test harness
 
 ## Privacy boundaries
 
-- [SignalKit](ios/SignalKit) connects the client to the Signal protocol library. [PhotoCodec](ios/Mirage/Photos/PhotoCodec.swift) re-encodes photos and encrypts them with a fresh key before upload. [VideoParts](ios/Mirage/Video/VideoParts.swift) encrypts each clip in parts. You can record without sound if microphone access is off.
+- [SignalKit](ios/SignalKit) connects the client to the Signal protocol library. [PhotoCodec](ios/Shared/Photos/PhotoCodec.swift) re-encodes photos and encrypts them with a fresh key before upload. [VideoParts](ios/Shared/Video/VideoParts.swift) encrypts each clip in parts. You can record without sound if microphone access is off.
+- What Mirage keeps on the phone is in an encrypted database. Its key is in the Keychain and never leaves the phone, and backups leave the database out. As in Signal, it can be read after the phone’s first unlock since it restarted, also while the phone is locked again. Before that, and to anyone without the phone’s key, it can’t. Losing or erasing the phone makes local history unrecoverable.
 - The relay handles encrypted payloads and can observe routing information, group membership, sizes and timing. A recipient can capture or copy what they see, even when a message has a timer.
 - A story is encrypted on your phone, and each friend gets its key in a Signal message of their own. Friends can’t see who else gets it. The relay sees which accounts do. It keeps the encrypted story for up to 24 hours.
-- For notifications the relay keeps each phone’s Apple push token, app identifier and a random key. Apple sees when a phone is notified and gets a generic text with a sealed note of fixed length. The phone opens the note and adds names from a small local file that is readable after the first unlock. The relay learns whom you removed as a friend and which groups you still share, so that it notifies you only about those groups. From Build 14 it also learns whom this phone muted as a stranger, for a day.
+- For notifications the relay keeps each phone’s Apple push token, app identifier and a random key. Apple sees when a phone is notified and gets a generic text with a sealed note of fixed length. The note says who sent the delivery, in which group, and whether it has a photo or a video or is a reaction to a snap or to something in the chat. So for a reaction to something you sent, the relay sees that much too, but not the emoji or the item. The phone opens the note and adds names from a small local file that is readable after the first unlock. The relay learns whom you removed as a friend and which groups you still share, so that it notifies you only about those groups. From Build 14 it also learns whom this phone muted as a stranger, for a day.
 - The relay keeps the public key bundles that a phone publishes in advance, and hands out each one once. From Build 14 it can also keep one last-resort bundle per phone, which it hands out again and again when the others are gone. The first messages to that bundle, up to the first reply, can be read by someone who recorded them and later gets the phone’s keys, for about 34 days, or longer if the phone rarely syncs. For 24 hours the relay keeps which account was given a bundle of which other account.
 - This is development software. Use test data. The client has not undergone an independent security audit.
 

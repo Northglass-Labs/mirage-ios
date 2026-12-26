@@ -56,7 +56,6 @@ extension Session {
             _ = try await exchange.postStory(sealed, content: content, now: wall())
             // Even if the app is inactive now, so that a review it keeps can't be posted twice.
             if draft?.photo.digest == photo.digest { leaveReviewForStories() }
-            await refresh()
             sync()
         } catch {
             await refresh()
@@ -69,10 +68,12 @@ extension Session {
         let marks = reviewMarks
         func approved() -> Bool { active && videoReview === video && !Task.isCancelled }
         let task = Task {
+            var queued = false
             defer {
                 video.submission = nil
                 // The app became inactive first. If it is already back, the preview waited for this.
                 if Task.isCancelled, videoReview === video, canReviewPhoto { video.start() }
+                if !queued { report(Self.storyFailure, unsent: video) }
             }
             guard approved() else { return }
             do {
@@ -87,11 +88,11 @@ extension Session {
                 let media = StoryMedia.video(quality: metadata.quality, durationMS: metadata.durationMS, hasAudio: metadata.hasAudio)
                 _ = try await exchange.postStory(sealed, content: StoryContent(
                     media: media, preview: preview, caption: reviewed.caption, drawing: reviewed.drawing), now: wall())
+                queued = true
                 if videoReview === video {
                     video.submission = nil
                     leaveReviewForStories()
                 }
-                await refresh()
                 sync()
             } catch {
                 guard approved() else { return }
@@ -120,7 +121,6 @@ extension Session {
     func heartStory(_ hearted: Bool, _ story: ItemReference) async {
         let now = friendTime
         try? await pairing.vault.transaction { _ = $0.setStoryHeart(hearted, on: story, now: now) }
-        await refresh()
         syncSoon()
     }
 
@@ -131,7 +131,6 @@ extension Session {
             guard active, ChatPacket.isValidText(text), let friend = friend(story.author), friend.canSend else { return false }
             do {
                 _ = try await exchange.sendText(text, to: friend.id, reply: story, story: true, expectedPolicy: friend.policy)
-                await refresh()
                 sync()
                 return true
             } catch is Exchange.Failure { await refresh() } catch { return false }
@@ -144,14 +143,12 @@ extension Session {
         stories.close()
         do { try await pairing.vault.transaction { $0.deleteStory(story, now: now) } }
         catch { alert = "Couldn’t delete this story. Check storage and try again." }
-        await refresh()
         sync()
     }
 
     func changeStorySettings(_ change: @Sendable (inout StorySettings) -> Void) async {
         do { try await pairing.vault.transaction { $0.changeStorySettings(change) } }
         catch { alert = "Couldn’t save this setting. Check storage and try again." }
-        await refresh()
     }
 
     /// The story that a message answers, while it lasts.

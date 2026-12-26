@@ -35,7 +35,7 @@ struct HomeView: View {
                 }
                 .tabViewStyle(.page(indexDisplayMode: .never))
                 .ignoresSafeArea(.container)
-                TabBar(page: $session.page, unread: unread, news: session.shelf.hasNew, camera: cameraState)
+                TabBar(page: $session.page, unread: session.inbox.unread, news: session.shelf.hasNew, camera: cameraState)
                     // Inside the frame, so that the bar itself reaches the bottom of the screen.
                     .ignoresSafeArea(.container, edges: .bottom)
                     .frame(height: TabBar.height)
@@ -62,11 +62,6 @@ struct HomeView: View {
     /// Once, however fast somebody taps.
     private func open(_ screen: Screen) {
         if session.path.isEmpty { session.path = [screen] }
-    }
-
-    private var unread: Int {
-        let direct = session.inbox.activity.values.reduce(0) { $0 + $1.unread }
-        return session.inbox.groupActivity.values.reduce(direct) { $0 + $1.unread }
     }
 
     private var cameraState: String {
@@ -145,7 +140,8 @@ private struct BarPage<Content: View>: UIViewControllerRepresentable {
 }
 
 /// Until the first swipe, the system's pager keeps its pages out of the safe area and tells them that
-/// there is none.
+/// there is none. It also puts the first page in the middle of the safe area instead of the screen, so
+/// beside a column of status items the next page would show.
 private struct FullHeightPager: UIViewRepresentable {
     func makeUIView(context: Context) -> Probe { Probe() }
     func updateUIView(_ view: Probe, context: Context) {}
@@ -157,7 +153,11 @@ private struct FullHeightPager: UIViewRepresentable {
             var view = superview
             while let next = view {
                 if let pager = next as? UIScrollView, pager.isPagingEnabled {
+                    // Once, or a page that appears during a swipe would end it.
+                    guard pager.contentInsetAdjustmentBehavior != .never else { return }
                     pager.contentInsetAdjustmentBehavior = .never
+                    let width = pager.bounds.width
+                    if width > 0 { pager.contentOffset.x = (pager.contentOffset.x / width).rounded() * width }
                     return
                 }
                 view = next.superview

@@ -20,7 +20,8 @@ actor ReactionRelay {
     private var faults = Set<String>()
     private var refused = Set<String>()
     private var onSend: (@Sendable () async throws -> Void)?
-    private var vaults: [String: Vault] = [:]
+    /// Weak, because XCTest keeps every test until the run ends, and with it this relay.
+    private var vaults: [String: () -> Vault?] = [:]
     private var clock: Date?
 
     /// From now on, refuse what lasts longer than a day by this clock, or has expired, as the real relay does.
@@ -35,11 +36,11 @@ actor ReactionRelay {
     /// Leave receipts out of the counts, and spare them the faults meant for something else.
     /// A real relay can't tell them apart, so this asks the phone that sends one.
     func ignoreReceipts(of phones: [GroupPhone]) {
-        for phone in phones { vaults[phone.id.relayID] = phone.vault }
+        for phone in phones { vaults[phone.id.relayID] = { [weak vault = phone.vault] in vault } }
     }
 
     private func isReceipt(_ request: URLRequest, _ id: String?) async throws -> Bool {
-        guard let vault = vaults[request.value(forHTTPHeaderField: "X-Mirage-Device") ?? ""] else { return false }
+        guard let vault = vaults[request.value(forHTTPHeaderField: "X-Mirage-Device") ?? ""]?() else { return false }
         return try await vault.inspect { state, _ in
             state.pendingMarks?.values.contains { $0.sending?.id.relayID == id } == true
         }
@@ -181,6 +182,14 @@ final class ReactionTests: XCTestCase {
         }
     }
 
+    /// An open store takes about five files, and a process in the simulator can have 2,560. A long run came to that.
+    func testTheRelayKeepsNoStoreOpen() async throws {
+        weak var vault: Vault?
+        do { vault = try await phones().first?.vault }
+        for _ in 0..<100 where vault != nil { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertNil(vault)
+    }
+
     /// A and B both hold the text "Hello" from A, and know each other's version.
     private func friends() async throws -> (GroupPhone, GroupPhone, ItemReference) {
         let all = try await phones()
@@ -273,7 +282,7 @@ final class ReactionTests: XCTestCase {
     func testBothPhonesNameTheSameItem() async throws {
         let (a, b, hello) = try await friends()
         let reply = try await b.exchange.sendText("Reply", to: a.id, expectedPolicy: .initial)
-        for retention in [Retention.once, .saved] {
+        for retention in Retention.allCases {
             _ = try await a.exchange.send(photo(), to: b.id, seconds: nil, retention: retention, expectedPolicy: .initial)
         }
         for phone in [a, b, a] { try await phone.sync() }
@@ -568,8 +577,8 @@ final class ReactionTests: XCTestCase {
             // Closing the app now loses nothing.
             let waiting = try await queued()
             XCTAssertEqual(waiting, [.reaction(hello, Reaction(emoji: emoji, revision: UInt64(revision + 1)))])
-            XCTAssertEqual(session.thread(for: .direct(a.id)).first?.reaction(of: b.id), emoji)
             try await Task.sleep(for: .milliseconds(200))
+            XCTAssertEqual(session.thread(for: .direct(a.id)).first?.reaction(of: b.id), emoji)
         }
         var sent = await mail.sends(to: a.id)
         XCTAssertEqual(sent.count, 0, "Each change starts the wait again")
@@ -595,9 +604,11 @@ final class ReactionTests: XCTestCase {
     func testTheDefaultReactionIsAHeartUntilAnotherIsChosen() async throws {
         let (_, b, _) = try await friends()
         let session = Session(vault: b.vault, relay: b.relay, camera: Camera())
+        session.active = true
         await session.refresh()
         XCTAssertEqual(session.inbox.defaultReaction, "❤️")
         await session.setDefaultReaction("🌘")
+        for _ in 0..<500 where session.inbox.defaultReaction != "🌘" { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertEqual(session.inbox.defaultReaction, "🌘")
         await session.setDefaultReaction("hello")
         XCTAssertEqual(session.inbox.defaultReaction, "🌘", "Only an emoji")
@@ -883,7 +894,7 @@ final class ReactionTests: XCTestCase {
         XCTAssertEqual(shown, [b.id: Reaction(emoji: "👍", revision: 1)])
     }
 
-    func testRelayRequestsNeverRevealAReaction() async throws {
+    func testTheRelayLearnsOfAReactionOnlyWhereItNotifies() async throws {
         let all = try await phones()
         let (a, b, c) = (all[0], all[1], all[2])
         let roster = try await club(all)
@@ -903,22 +914,182 @@ final class ReactionTests: XCTestCase {
         for request in requests {
             let text = String(decoding: request, as: UTF8.self).lowercased()
             XCTAssertFalse(text.unicodeScalars.contains { $0.properties.isEmojiPresentation })
-            for word in ["reaction", "emoji", "\\ud83"] { XCTAssertFalse(text.contains(word), word) }
+            for word in ["emoji", "\\ud83"] { XCTAssertFalse(text.contains(word), word) }
         }
         let sends = await mail.sends.dropFirst(before)
         XCTAssertEqual(sends.count, 6)
         XCTAssertTrue(sends.allSatisfy { $0.attachmentID == nil && $0.ciphertext == nil && $0.group == nil })
-        // Each looks like an ordinary text, and names neither the item nor the group.
+        // The author's asks for a notification and says that it is a reaction to something in the chat. The other
+        // member's looks like a receipt. Neither names the item or the group.
         var found = 0
         for request in requests {
             guard let row = try JSONSerialization.jsonObject(with: request) as? [String: Any], row["packet"] != nil,
-                  sends.contains(where: { $0.deliveryID == row["deliveryID"] as? String }) else { continue }
+                  sends.contains(where: { $0.deliveryID == row["deliveryID"] as? String }) else {
+                XCTAssertFalse(String(decoding: request, as: UTF8.self).contains("reaction"))
+                continue
+            }
             found += 1
-            XCTAssertEqual(Set(row.keys), ["deliveryID", "recipient", "expiresAt", "kind", "packet"])
+            let told: Set = row["recipient"] as? String == a.id.relayID ? ["alert", "reaction"] : []
+            XCTAssertEqual(Set(row.keys), told.union(["deliveryID", "recipient", "expiresAt", "kind", "packet"]))
+            if !told.isEmpty { XCTAssertEqual(row["reaction"] as? String, "chat") }
             let text = String(decoding: request, as: UTF8.self).lowercased()
             for id in [group.message, direct.message, roster.id] { XCTAssertFalse(text.contains(id.relayID)) }
         }
         XCTAssertEqual(found, 6)
+    }
+
+    // MARK: Telling the author
+
+    private func drain(_ phone: GroupPhone) async throws {
+        for _ in 0..<12 {
+            if try await !phone.exchange.sync(now: Date()) { return }
+        }
+        XCTFail("Still something to send")
+    }
+
+    /// Sends the events that wait on this phone. Returns what the relay got for each person.
+    private func uploads(from phone: GroupPhone, sends: () async -> [Envelope]) async throws -> [UUID: Envelope] {
+        let waiting = try await phone.state().pendingEvents ?? [:]
+        try await drain(phone)
+        let sent = await sends()
+        return Dictionary(uniqueKeysWithValues: try waiting.values.map { event in
+            (event.peer, try XCTUnwrap(sent.last { $0.deliveryID == event.deliveryID.relayID }))
+        })
+    }
+
+    private func assertAsks(_ envelope: Envelope?, _ kind: String?, _ message: String = "", line: UInt = #line) {
+        guard let envelope else { return XCTFail("Not sent. \(message)", line: line) }
+        XCTAssertEqual(envelope.alert, kind == nil ? nil : true, message, line: line)
+        XCTAssertEqual(envelope.reaction, kind, message, line: line)
+    }
+
+    func testAReactionAsksToNotifyTheAuthorAndSaysToWhat() async throws {
+        let relay = ClipRelay(), (first, second, _, _) = try await relay.clips.groups.phones(namespaces)
+        let phones = try [first, second].map { phone in
+            GroupPhone(namespace: phone.namespace, card: phone.card, vault: phone.vault,
+                       relay: try Relay(base: phone.relay.base) { try await relay.respond($0) })
+        }
+        let (a, b) = (phones[0], phones[1])
+        var kinds: [(message: UUID, kind: String, what: String)] = []
+        kinds.append((try await a.exchange.sendText("Hello", to: b.id, expectedPolicy: .initial), "chat", "text"))
+        for phone in [a, b, a] { try await drain(phone) }
+        for (retention, kind) in [(Retention.replay, "snap"), (.saved, "chat")] {
+            kinds.append((try await a.exchange.send(photo(), to: b.id, seconds: nil, retention: retention, expectedPolicy: .initial),
+                          kind, "\(retention) photo"))
+            let clip = try VideoParts.seal(Data(repeating: 7, count: 5_000), in: a.vault.videoFiles.staging, id: UUID())
+            kinds.append((try await a.exchange.sendVideo(
+                clip, draft: VideoMetadata(quality: .hd60, durationMS: 2_345, hasAudio: true), to: .direct(b.id),
+                playback: .loop, retention: retention, expectedPolicy: .initial, audience: nil), kind, "\(retention) video"))
+        }
+        for phone in [a, b, a] { try await drain(phone) }
+        try await b.vault.transaction { state in
+            XCTAssertEqual(state.history.count, 5)
+            // A snap takes a reaction once it has been opened.
+            for id in state.history.keys { state.markSeen(id, at: Date()) }
+        }
+        for (message, kind, what) in kinds {
+            let reference = ItemReference(author: a.id, message: message)
+            for (emoji, told) in [("🔥", kind), ("👍", kind), (nil, nil)] as [(String?, String?)] {
+                try await react(b, emoji, to: reference)
+                let sent = try await uploads(from: b) { await relay.sends }
+                XCTAssertEqual(Array(sent.keys), [a.id])
+                assertAsks(sent[a.id], told, "\(what), \(emoji ?? "taken back")")
+            }
+        }
+
+        // Your own message is news to nobody.
+        let own = ItemReference(author: b.id, message: try await b.exchange.sendText("Mine", to: a.id, expectedPolicy: .initial))
+        for phone in [b, a, b] { try await drain(phone) }
+        try await react(b, "👍", to: own)
+        let quiet = try await uploads(from: b) { await relay.sends }
+        assertAsks(quiet[a.id], nil, "own text")
+
+        // Neither is a heart on a story.
+        let picture = try VideoParts.seal(Data(repeating: 9, count: 5_000), in: a.vault.videoFiles.staging, id: UUID())
+        let story = try await a.exchange.postStory(picture, content: StoryContent(media: .photo, preview: Data([1, 2, 3])))
+        for phone in [a, b] { try await drain(phone) }
+        let now = clock
+        try await b.vault.transaction { XCTAssertTrue($0.setStoryHeart(true, on: story.reference, now: now)) }
+        let heart = try await uploads(from: b) { await relay.sends }
+        assertAsks(heart[a.id], nil, "heart")
+    }
+
+    func testInAGroupOnlyTheDeliveryToTheAuthorAsks() async throws {
+        let all = try await phones()
+        let (a, b, c) = (all[0], all[1], all[2])
+        let text = try await post("Club", from: a, to: club(all))
+        for phone in [b, c] { try await phone.sync() }
+        try await react(b, "👍", to: text)
+        var sent = try await uploads(from: b) { await mail.sends }
+        XCTAssertEqual(Set(sent.keys), [a.id, c.id])
+        assertAsks(sent[a.id], "chat")
+        assertAsks(sent[c.id], nil)
+        try await react(b, nil, to: text)
+        sent = try await uploads(from: b) { await mail.sends }
+        for phone in [a, c] { assertAsks(sent[phone.id], nil, "taken back") }
+        try await react(a, "🔥", to: text)
+        sent = try await uploads(from: a) { await mail.sends }
+        XCTAssertEqual(Set(sent.keys), [b.id, c.id])
+        for phone in [b, c] { assertAsks(sent[phone.id], nil, "the author's own") }
+    }
+
+    /// The relay can't say which chat a reaction is in, so the phone that gets it keeps that.
+    func testAPhoneKnowsWhereSomeoneLastReactedToWhatItSent() async throws {
+        let all = try await phones()
+        let (a, b, c) = (all[0], all[1], all[2])
+        let roster = try await club(all)
+        let direct = ItemReference(author: a.id, message: try await a.exchange.sendText("Hi", to: b.id, expectedPolicy: .initial))
+        let post = try await self.post("Club", from: a, to: roster)
+        for phone in [b, c] { try await phone.sync() }
+        let theirs = try await self.post("Mine", from: b, to: roster)
+        for phone in [a, c] { try await phone.sync() }
+        func chats(after emoji: String?, by phone: GroupPhone, on reference: ItemReference) async throws -> [UUID: String]? {
+            try await react(phone, emoji, to: reference)
+            for phone in [phone, a] { try await phone.sync() }
+            return try await a.state().reactionChats
+        }
+        let one = "direct.\(b.id)", club = "group.\(roster.id)"
+        var known = try await chats(after: "👍", by: a, on: post)
+        XCTAssertNil(known, "Your own")
+        known = try await chats(after: "👍", by: b, on: theirs)
+        XCTAssertNil(known, "To something of theirs")
+        known = try await chats(after: "👍", by: b, on: direct)
+        XCTAssertEqual(known, [b.id: one])
+        known = try await chats(after: "🔥", by: b, on: post)
+        XCTAssertEqual(known, [b.id: club])
+        known = try await chats(after: "🔥", by: c, on: post)
+        XCTAssertEqual(known, [b.id: club, c.id: club])
+        // Neither one taken back nor an older one that comes late has a notification.
+        known = try await chats(after: nil, by: b, on: direct)
+        XCTAssertEqual(known, [b.id: club, c.id: club])
+        try await deliver(.reaction(direct, Reaction(emoji: "❤️", revision: 1)), from: b, to: a)
+        try await a.sync()
+        known = try await a.state().reactionChats
+        XCTAssertEqual(known, [b.id: club, c.id: club])
+        known = try await chats(after: "❤️", by: b, on: direct)
+        XCTAssertEqual(known, [b.id: one, c.id: club])
+        let others = try await [b.state().reactionChats, c.state().reactionChats]
+        XCTAssertEqual(others, [nil, nil], "Nobody reacted to what they sent, except B")
+    }
+
+    func testWhereSomeoneReactedIsForgottenWithThatChat() async throws {
+        let all = try await phones()
+        let (a, b) = (all[0], all[1])
+        let roster = try await club(all), known = try await a.state(), now = clock
+        let direct = ConversationID.direct(b.id).rowKey(), club = ConversationID.group(roster.id).rowKey()
+        func left(of chat: String, after change: (inout LocalState) throws -> Void) rethrows -> [UUID: String]? {
+            var state = known
+            state.reactionChats = [b.id: chat]
+            try change(&state)
+            return state.reactionChats
+        }
+        XCTAssertEqual(try left(of: direct) { try $0.removeFriend(b.card, now: now) }, [:])
+        XCTAssertEqual(try left(of: club) { try $0.removeFriend(b.card, now: now) }, [b.id: club], "Both are still in it")
+        XCTAssertEqual(try left(of: club) { state in
+            state.groups[roster.id]?.archive()
+            try state.removeFriend(b.card, now: now)
+        }, [:])
+        XCTAssertNil(left(of: direct) { $0.account = Account(card: a.card, credential: Data([9]), pending: []) })
     }
 
     // MARK: Audience
@@ -968,7 +1139,7 @@ final class ReactionTests: XCTestCase {
 
     func testWhatCanBeReactedTo() async throws {
         let (a, b, hello) = try await friends()
-        for retention in [Retention.once, .replay, .saved] {
+        for retention in Retention.allCases {
             _ = try await a.exchange.send(photo(), to: b.id, seconds: nil, retention: retention, expectedPolicy: .initial)
         }
         _ = try await a.exchange.sendText("Waiting", to: b.id, expectedPolicy: .initial)
@@ -979,7 +1150,7 @@ final class ReactionTests: XCTestCase {
         }
         try await a.sync()
         state = try await a.state()
-        XCTAssertEqual(state.history.count, 6)
+        XCTAssertEqual(state.history.count, 5)
         for item in state.history.values {
             XCTAssertEqual(state.canReact(to: item), item.content != .setting)
         }
@@ -989,10 +1160,10 @@ final class ReactionTests: XCTestCase {
 
         try await b.sync()
         let received = try await b.state()
-        XCTAssertEqual(received.history.count, 6)
+        XCTAssertEqual(received.history.count, 5)
         for item in received.history.values {
             let expected: Bool = switch item.content {
-            case .setting, .photo(retention: .once, _), .photo(retention: .replay, _): false
+            case .setting, .photo(retention: .replay, _): false
             default: true
             }
             XCTAssertEqual(received.canReact(to: item), expected, "\(item.content)")
@@ -1008,7 +1179,7 @@ final class ReactionTests: XCTestCase {
 
     func testOpenedSnapCanBeReactedToAndStaysSpent() async throws {
         let (a, b, _) = try await friends()
-        _ = try await a.exchange.send(photo(), to: b.id, seconds: nil, retention: .once)
+        _ = try await a.exchange.send(photo(), to: b.id, seconds: nil, retention: .replay)
         for phone in [a, b] { try await phone.sync() }
         let received = try await b.state()
         let id = try XCTUnwrap(received.inbox.first).id
@@ -1356,6 +1527,27 @@ final class ReactionTests: XCTestCase {
         XCTAssertEqual(state.heldEvents?.isEmpty, true)
     }
 
+    /// A tap on the notification opens the chat of the last one.
+    func testHeldReactionsApplyInTheOrderInWhichTheyWereMade() async throws {
+        let all = try await phones(), (a, b) = (all[0], all[1]), roster = try await club(all)
+        let direct = ItemReference(author: a.id, message: try await a.exchange.sendText("Hi", to: b.id, expectedPolicy: .initial))
+        let post = try await post("Club", from: a, to: roster), full = try await a.state(), now = clock
+        for groupIsLast in [true, false] {
+            var state = full
+            state.history = [:]
+            try read(reaction(Reaction(emoji: "👍", revision: 1), to: direct, from: b.id, to: a.id, issued: now - (groupIsLast ? 2 : 1)),
+                     in: &state, ready: [roster.id])
+            try read(reaction(Reaction(emoji: "🔥", revision: 1), to: post, from: b.id, to: a.id, group: roster.id,
+                              issued: now - (groupIsLast ? 1 : 2)), in: &state, ready: [roster.id])
+            XCTAssertEqual(state.heldEvents?.count, 2)
+            state.history = full.history
+            state.settleEvents(now: clock, ready: [roster.id])
+            XCTAssertEqual(state.heldEvents?.isEmpty, true)
+            let last = groupIsLast ? ConversationID.group(roster.id) : .direct(b.id)
+            XCTAssertEqual(state.reactionChats, [b.id: last.rowKey()])
+        }
+    }
+
     func testHeldReactionsAreLimitedForEachSender() async throws {
         let all = try await phones()
         let (a, b, c) = (all[0], all[1], all[2])
@@ -1568,8 +1760,8 @@ final class ReactionTests: XCTestCase {
         try await deliver(payload, id: id, expires: clock + Snap.lifetimeMilliseconds, from: b, to: a)
         // Storage fails from the moment the event arrives.
         let full = Mutex(false)
-        let vault = try Vault(namespace: a.namespace, replace: { source, target in
-            guard !full.withLock({ $0 }), rename(source.path, target.path) == 0 else { throw CocoaError(.fileWriteOutOfSpace) }
+        let vault = try Vault(namespace: a.namespace, beforeCommit: {
+            if full.withLock({ $0 }) { throw CocoaError(.fileWriteOutOfSpace) }
         })
         let relay = try Relay(base: a.relay.base) { [mail] request in
             if request.url?.lastPathComponent == "fetch" { full.withLock { $0 = true } }

@@ -1,9 +1,11 @@
 import SwiftUI
 
-struct RecipientPicker: View {
+/// Choosing somebody only marks them. The bar below the list sends.
+struct RecipientPicker<Bar: View>: View {
     @Environment(Session.self) private var session
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let groups: [GroupDestination]
     let friends: [Friend]
     let selection: ConversationID?
@@ -11,13 +13,14 @@ struct RecipientPicker: View {
     let chooseStory: () -> Void
     let chooseGroup: (GroupDestination) -> Void
     let chooseFriend: (Friend) -> Void
+    @ViewBuilder let bar: Bar
 
     var body: some View {
         NavigationStack {
             List {
                 Section("Story") {
                     myStory
-                    NavigationLink { StoryAudienceView() } label: { LabeledContent("Who Can See It", value: session.shelf.choiceLabel) }
+                    NavigationLink { StoryAudienceView() } label: { LabeledContent("Visibility", value: session.shelf.choiceLabel) }
                 }
                 if !groups.isEmpty {
                     Section("Groups") {
@@ -35,19 +38,19 @@ struct RecipientPicker: View {
                 }
             }
             .listPage()
+            .safeAreaInset(edge: .bottom, spacing: 0) { bar }
+            .animation(reduceMotion ? nil : .snappy, value: choseStory || selection != nil)
             .navigationTitle("Send To").navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { CloseButton { dismiss() } } }
         }
-        .presentationDetents(typeSize.isAccessibilitySize || groups.count + friends.count > 3 ? [.large] : [.medium, .large])
+        // At half height, the bar leaves room for one.
+        .presentationDetents(typeSize.isAccessibilitySize || groups.count + friends.count > 1 ? [.large] : [.medium, .large])
         .presentationDragIndicator(.visible)
     }
 
     private var myStory: some View {
         let obstacle = session.storyObstacle
-        return Button {
-            chooseStory()
-            dismiss()
-        } label: {
+        return Button(action: chooseStory) {
             HStack(spacing: 12) {
                 Image(systemName: "rectangle.stack.fill").font(.system(size: 17, weight: .semibold)).foregroundStyle(Color.onGlow)
                     .frame(width: 40, height: 40).background(Color.glow, in: Circle()).padding(4)
@@ -71,10 +74,7 @@ struct RecipientPicker: View {
     private func row(_ id: ConversationID, title: String, group: GroupDestination? = nil,
                      choose: @escaping () -> Void) -> some View {
         let selected = id == selection
-        return Button {
-            choose()
-            dismiss()
-        } label: {
+        return Button(action: choose) {
             HStack(spacing: 12) {
                 if let group {
                     GroupIcon(emoji: group.emoji, diameter: 40)

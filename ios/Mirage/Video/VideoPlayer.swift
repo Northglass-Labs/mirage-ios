@@ -54,6 +54,14 @@ final class VideoPlayer {
         return seconds.isFinite ? min(1, max(0, seconds * 1000 / Double(metadata.durationMS))) : 0
     }
 
+    /// What is on its surface now.
+    var snapshot: CGImage? {
+        guard let surface = layer.superlayer?.delegate as? UIView, surface.window != nil else { return nil }
+        return UIGraphicsImageRenderer(bounds: surface.bounds).image { _ in
+            surface.drawHierarchy(in: surface.bounds, afterScreenUpdates: false)
+        }.cgImage
+    }
+
     // allowsExternalPlayback governs video. Check the separate audio route too.
     nonisolated static var usesAirPlay: Bool {
         AVAudioSession.sharedInstance().currentRoute.outputs.contains { $0.portType == .airPlay }

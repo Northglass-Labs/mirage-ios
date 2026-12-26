@@ -591,7 +591,7 @@ final class FriendConsentTests: XCTestCase {
         let (ask, reviewID) = try await start(a, b)
         try await pairing(a).decide(reviewID, approve: true)
         let approval = try await outgoing(a)
-        let failing = try Vault(namespace: b.namespace, replace: { _, _ in throw CocoaError(.fileWriteOutOfSpace) })
+        let failing = try Vault(namespace: b.namespace, beforeCommit: { throw CocoaError(.fileWriteOutOfSpace) })
         let stamp = now
         do {
             try await failing.transaction { state in

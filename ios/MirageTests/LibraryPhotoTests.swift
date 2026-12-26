@@ -115,7 +115,7 @@ final class LibraryPhotoTests: XCTestCase {
         XCTAssertGreaterThan(try XCTUnwrap(attributes[.modificationDate] as? Date), old)
         XCTAssertEqual(try file.url.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup, true)
         #if !targetEnvironment(simulator)
-        XCTAssertEqual(attributes[.protectionKey] as? FileProtectionType, .complete)
+        XCTAssertEqual(attributes[.protectionKey] as? FileProtectionType, .completeUntilFirstUserAuthentication)
         #endif
         XCTAssertThrowsError(try LibraryFile(copying: folder.appending(path: "missing.heic"), to: scratch))
         XCTAssertEqual(try contents(scratch), [file.url.lastPathComponent])
@@ -244,7 +244,10 @@ final class LibraryPhotoTests: XCTestCase {
         await session.refresh()
         let policy = session.policy(for: peer)
         XCTAssertEqual(policy.duration, .oneHour)
+        session.typingPause = .zero
         session.message(for: peer).wrappedValue = "Lake day"
+        func typed() async throws -> [String: String]? { try await session.pairing.vault.inspect { state, _ in state.typedText } }
+        try await wait("the text to be stored") { try await typed() != nil }
         try choose(loads(3), to: peer)
         try await loaded()
         let digests = session.library.items.compactMap { item -> Data? in
@@ -265,6 +268,7 @@ final class LibraryPhotoTests: XCTestCase {
         XCTAssertTrue(session.library.items.isEmpty)
         XCTAssertEqual(session.message(for: peer).wrappedValue, "")
         XCTAssertNil(session.alert)
+        try await wait("the text to be forgotten") { try await typed() == nil }
     }
 
     func testTimerChangeQueuesNothingAndKeepsTheTray() async throws {
@@ -320,14 +324,13 @@ final class LibraryPhotoTests: XCTestCase {
 
     func testFailureKeepsTheRestAndNeverResends() async throws {
         let attempts = Mutex<Int?>(nil)
-        // Each photo publishes one snapshot.
-        let peer = try await openChat { source, target in
+        // Each photo is one commit.
+        let peer = try await openChat {
             let attempt = attempts.withLock { value in
                 if let count = value { value = count + 1 }
                 return value
             }
             if attempt == 2 { throw CocoaError(.fileWriteOutOfSpace) }
-            guard rename(source.path, target.path) == 0 else { throw CocoaError(.fileWriteUnknown) }
         }
         session.message(for: peer).wrappedValue = "Lake day"
         try choose(loads(3), to: peer)
@@ -351,7 +354,7 @@ final class LibraryPhotoTests: XCTestCase {
     func testAPhotoRefusedAfterALockIsReportedOnReturn() async throws {
         for text in ["", "Lake day"] {
             let lock = LockDuringWrite(), refused = text.isEmpty ? 2 : 3
-            let peer = try await openChat(replace: lock.replace)
+            let peer = try await openChat(beforeCommit: lock.beforeCommit)
             session.message(for: peer).wrappedValue = text
             try choose(loads(2), to: peer)
             try await loaded()
@@ -375,10 +378,10 @@ final class LibraryPhotoTests: XCTestCase {
         enum Case: CaseIterable { case lock, lockAndReturn, controlCenter, lockWhileDrawing, lockAfterDrawing }
         let message = "Couldn’t queue the photo. Check verification and storage, then try again."
         for test in Case.allCases {
-            let lock = LockDuringWrite(), peer = try await openChat(replace: lock.replace)
+            let lock = LockDuringWrite(), peer = try await openChat(beforeCommit: lock.beforeCommit)
             try await review(for: .direct(peer))
             let send: @MainActor @Sendable () async -> Void = { [session] in
-                await session?.sendPhoto(to: peer, seconds: nil, retention: .once, expectedPolicy: nil)
+                await session?.sendPhoto(to: peer, seconds: nil, retention: .replay, expectedPolicy: nil)
             }
             if test == .lockWhileDrawing || test == .lockAfterDrawing {
                 try await interruptDrawing(by: test == .lockWhileDrawing ? .lock : .slowLock, send)
@@ -407,7 +410,7 @@ final class LibraryPhotoTests: XCTestCase {
             let before = try await history().count
             let photo = try await review(for: .group(id))
             try await interruptDrawing(by: lock) { [session] in
-                _ = await session?.sendGroup(.photo(photo, seconds: nil, retention: .once), expected: roster)
+                _ = await session?.sendGroup(.photo(photo, seconds: nil, retention: .replay), expected: roster)
             }
             checkReportedOnReturn("Couldn’t queue this send. Check verification and storage, then try again.")
             let queued = try await history().count
@@ -426,13 +429,13 @@ final class LibraryPhotoTests: XCTestCase {
                 let (id, roster) = try await openGroup()
                 let photo = try await review(for: .group(id))
                 send = { [session] in
-                    _ = await session?.sendGroup(.photo(photo, seconds: nil, retention: .once), expected: roster)
+                    _ = await session?.sendGroup(.photo(photo, seconds: nil, retention: .replay), expected: roster)
                 }
             } else {
                 let peer = try await openChat()
                 try await review(for: .direct(peer))
                 send = { [session] in
-                    await session?.sendPhoto(to: peer, seconds: nil, retention: .once, expectedPolicy: nil)
+                    await session?.sendPhoto(to: peer, seconds: nil, retention: .replay, expectedPolicy: nil)
                 }
             }
             let before = try await history().count
@@ -502,19 +505,20 @@ final class LibraryPhotoTests: XCTestCase {
 
     // MARK: Losing the conversation
 
-    func testInactiveKeepsPhotosHiddenUntilTheReturn() async throws {
+    func testInactiveKeepsPhotosUntilTheAppIsLeft() async throws {
         let peer = try await openChat()
         try choose(loads(2), to: peer)
         try await loaded()
         session.openLibrary(for: .direct(peer))
         session.setActive(false)
-        XCTAssertEqual(session.libraryItems(for: .direct(peer)).count, 0)
+        XCTAssertEqual(session.libraryItems(for: .direct(peer)).count, 2, "The chat stays as it is under the cover")
         XCTAssertTrue(session.library.picking, "Control Center doesn’t close the picker")
         await session.refresh()
         session.setActive(true)
         await session.refresh()
         XCTAssertEqual(session.libraryItems(for: .direct(peer)).count, 2)
         session.leave()
+        XCTAssertEqual(session.libraryItems(for: .direct(peer)).count, 0)
         XCTAssertTrue(session.library.items.isEmpty)
         XCTAssertFalse(session.library.picking)
     }
@@ -586,13 +590,14 @@ final class LibraryPhotoTests: XCTestCase {
     private var scratch: [String] { get throws { try contents(session.pairing.vault.videoFiles.scratch) } }
     private func contents(_ url: URL) throws -> [String] { try FileManager.default.contentsOfDirectory(atPath: url.path) }
 
-    private func openChat(replace: (@Sendable (URL, URL) throws -> Void)? = nil) async throws -> UUID {
+    private func openChat(beforeCommit: (@Sendable () throws -> Void)? = nil) async throws -> UUID {
         session = try await SyntheticScenario.capture.session(namespace: namespace)
-        if let replace {
+        if let beforeCommit {
             let relay = try Relay(base: URL(string: "https://fixture.invalid")!) { _ in throw URLError(.notConnectedToInternet) }
-            session = Session(vault: try Vault(namespace: namespace, replace: replace), relay: relay, camera: Camera())
+            session = Session(vault: try Vault(namespace: namespace, beforeCommit: beforeCommit), relay: relay, camera: Camera())
         }
         session.active = true // Without the regular sync.
+        session.typingPause = .seconds(60) // The writes are counted.
         await session.refresh()
         let peer = try XCTUnwrap(session.inbox.friends.first?.id)
         await show(.conversation(peer))
@@ -644,9 +649,9 @@ final class LibraryPhotoTests: XCTestCase {
 
     private func loaded() async throws { try await wait("photos") { !self.session.library.isLoading } }
 
-    private func wait(_ reason: String, until done: () throws -> Bool) async throws {
+    private func wait(_ reason: String, until done: () async throws -> Bool) async throws {
         let deadline = ContinuousClock.now + .seconds(10)
-        while try !done() {
+        while try await !done() {
             guard ContinuousClock.now < deadline else {
                 XCTFail("Timed out: \(reason)")
                 throw CancellationError()
@@ -714,7 +719,7 @@ private final class LockDuringWrite: Sendable {
         next.withLock { $0 = (write, action) }
     }
 
-    @Sendable func replace(_ source: URL, _ target: URL) throws {
+    @Sendable func beforeCommit() throws {
         let action = next.withLock { value -> (@MainActor @Sendable () -> Void)? in
             value?.writes -= 1
             guard value?.writes == 0 else { return nil }
@@ -725,6 +730,5 @@ private final class LockDuringWrite: Sendable {
             DispatchQueue.main.sync { MainActor.assumeIsolated(action) }
             throw CocoaError(.fileWriteNoPermission)
         }
-        guard rename(source.path, target.path) == 0 else { throw CocoaError(.fileWriteUnknown) }
     }
 }

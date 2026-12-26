@@ -25,6 +25,14 @@
 			isa = PBXBuildFile;
 			productRef = 000000000000000000000033;
 		};
+		000000000000000000000070 = {
+			isa = XCSwiftPackageProductDependency;
+			productName = SignalKit;
+		};
+		000000000000000000000071 = {
+			isa = PBXBuildFile;
+			productRef = 000000000000000000000070;
+		};
 		000000000000000000000001 = {
 			isa = PBXProject;
 			packageReferences = (000000000000000000000032);
@@ -71,7 +79,7 @@
 			name = Debug;
 			buildSettings = {
 				SDKROOT = iphoneos;
-				CURRENT_PROJECT_VERSION = 14;
+				CURRENT_PROJECT_VERSION = 15;
 				MARKETING_VERSION = 0.1.1;
 				MIRAGE_APP_ID = org.example.Mirage;
 				MIRAGE_APP_GROUP = "group.$(MIRAGE_APP_ID)";
@@ -91,7 +99,7 @@
 			name = Release;
 			buildSettings = {
 				SDKROOT = iphoneos;
-				CURRENT_PROJECT_VERSION = 14;
+				CURRENT_PROJECT_VERSION = 15;
 				MARKETING_VERSION = 0.1.1;
 				MIRAGE_APP_ID = org.example.Mirage;
 				MIRAGE_APP_GROUP = "group.$(MIRAGE_APP_ID)";
@@ -327,6 +335,7 @@
 		};
 		000000000000000000000051 = {
 			isa = PBXNativeTarget;
+			packageProductDependencies = (000000000000000000000070);
 			name = MirageNotify;
 			productName = MirageNotify;
 			productReference = 000000000000000000000054;
@@ -361,7 +370,7 @@
 		000000000000000000000056 = {
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
-			files = ();
+			files = (000000000000000000000071);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 		000000000000000000000057 = {

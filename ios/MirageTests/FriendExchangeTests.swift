@@ -265,7 +265,8 @@ final class FriendExchangeTests: XCTestCase {
         }
         await inbox.add(fromStranger(to: full))
         await inbox.limit(1)
-        let start = Date()
+        // A wait counts whole milliseconds. From a fraction of one, a quick refusal would look too early.
+        let start = Date(timeIntervalSince1970: Date().timeIntervalSince1970.rounded(.up))
         /// How often each of the two was tried, and who still waits.
         func requests(at seconds: Double, next: Int?) async throws -> ([Int], [UUID]) {
             // Throws if this looks like a lost connection.
@@ -413,7 +414,7 @@ final class FriendExchangeTests: XCTestCase {
         _ = try await pairing(phone).issueLink(now: now)
         let photo = try PhotoCodec.prepare(SyntheticScenario.jpeg(), framing: CGSize(width: 1, height: 1))
         _ = try await friend.exchange.sendText("Hello", to: phone.id, expectedPolicy: .initial)
-        _ = try await friend.exchange.send(photo, to: phone.id, seconds: nil, retention: .once)
+        _ = try await friend.exchange.send(photo, to: phone.id, seconds: nil, retention: .replay)
         try await sync(friend)
         for _ in 1...2 { try await sync(phone) }
         let acks = await inbox.acknowledged, mutes = await inbox.mutes
@@ -505,7 +506,7 @@ final class FriendExchangeTests: XCTestCase {
         _ = try await requester.exchange.sendText("Hello", to: issuer.id, expectedPolicy: .initial)
         let photo = try PhotoCodec.prepare(UIGraphicsImageRenderer(size: CGSize(width: 4, height: 4))
             .jpegData(withCompressionQuality: 1) { $0.fill(CGRect(x: 0, y: 0, width: 4, height: 4)) })
-        _ = try await requester.exchange.send(photo, to: issuer.id, seconds: nil, retention: .once)
+        _ = try await requester.exchange.send(photo, to: issuer.id, seconds: nil, retention: .replay)
         try await sync(requester, vault: Vault(namespace: requester.namespace))
         let retry = try await inbox.uploads.map { try JSONDecoder().decode(Envelope.self, from: $0) }
             .filter { $0.deliveryID == receipt.deliveryID.relayID }
@@ -831,9 +832,8 @@ final class FriendExchangeTests: XCTestCase {
         let add = try await request(issuer, requester)
         await inbox.add(envelope(add))
         let fail = Mutex(false)
-        let blocked = try Vault(namespace: issuer.namespace, replace: { source, target in
+        let blocked = try Vault(namespace: issuer.namespace, beforeCommit: {
             if fail.withLock({ $0 }) { throw CocoaError(.fileWriteOutOfSpace) }
-            guard rename(source.path, target.path) == 0 else { throw CocoaError(.fileWriteUnknown) }
         })
         do {
             try await sync(issuer, vault: blocked) { fail.withLock { $0 = true } }

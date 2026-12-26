@@ -260,6 +260,19 @@ final class VideoCaptureTests: XCTestCase {
         }
     }
 
+    func testAStartAsksAnInterruptedPhotoSessionToRunAndIsReadyOnceItDoes() {
+        let interrupted = PhotoSessionStatus(running: false, interrupted: true, jpegConnected: true)
+        var asked = 0
+        XCTAssertEqual(interrupted.recover(starting: true) {
+            asked += 1
+            return interrupted
+        }, .unavailable)
+        XCTAssertEqual(asked, 1)
+        XCTAssertEqual(interrupted.recover(starting: true) {
+            PhotoSessionStatus(running: true, interrupted: false, jpegConnected: true)
+        }, .ready)
+    }
+
     #if DEBUG
     @MainActor
     private func camera(_ scenario: SyntheticScenario) async throws -> (Camera, Vault, cleanUp: () -> Void) {

@@ -42,9 +42,17 @@ private struct Presentation: Sendable {
     let receipt: DisplayReceipt?
 }
 
+/// Ends when the app loses the focus. The vault asks right before it counts something as opened or read, and that can be
+/// a while after the tap.
+private final class Focus: Sendable {
+    private let lost = Mutex(false)
+    func end() { lost.withLock { $0 = true } }
+    func check() throws { if lost.withLock({ $0 }) { throw Viewer.Failure.unavailable } }
+}
+
 // The spend transaction unlinks the committed ciphertext. Retain protected
 // links only for this opening and its optional replay. A failed transaction
-// releases them too, and normal vault recovery sweeps scratch after a crash.
+// releases them too, and normal vault recovery sweeps them after a crash.
 private final class VideoGrant: Sendable {
     let access: ViewingAccess
     let audioGeneration: UUID
@@ -67,7 +75,7 @@ private final class VideoGrant: Sendable {
             temporary = nil
             return
         }
-        root = files.scratch
+        root = files.viewing
         let source = files.committed.appending(path: item.id.uuidString)
         let target = root.appending(path: item.id.uuidString)
         try ProtectedFiles.requireDirectory(source)
@@ -144,7 +152,7 @@ private extension Vault {
         }
     }
 
-    func consume(_ id: UUID, now: Date, expected: ViewingAccess?) throws -> Presentation {
+    func consume(_ id: UUID, now: Date, expected: ViewingAccess?, focus: Focus) throws -> Presentation {
         try transaction { state, vault in
             try Task.checkCancellation()
             let (photo, item) = try state.readablePhoto(id, at: now)
@@ -158,12 +166,13 @@ private extension Vault {
             let sealed = SealedPhoto(ciphertext: try vault.read(id), digest: snap.digest, key: snap.key)
             let image = try PhotoCodec.render(sealed)
             try Task.checkCancellation()
+            try focus.check()
             if snap.retention == .saved { state.markSeen(id, at: now) }
             else { state.spend(photo, at: now) }
             return Presentation(thread: item.conversation, access: access, image: image, seconds: snap.seconds, seenAt: state.history[id]?.seenAt,
                                 deadline: snap.retention == .saved ? state.history[id]?.deadline : nil,
                                 temporaryExpiry: snap.retention == .saved ? nil : expiry,
-                                replay: snap.retention == .replay ? sealed : nil,
+                                replay: snap.retention == .saved ? nil : sealed,
                                 receipt: DisplayReceipt(item, access: access))
         }
     }
@@ -171,11 +180,7 @@ private extension Vault {
 
 @MainActor @Observable
 final class Viewer: NSObject {
-    enum Failure: Error {
-        case unavailable
-        /// The vault already counts it as opened, but it can't be shown.
-        case spent
-    }
+    typealias Failure = ViewingFailure
     /// Why a snap left the screen.
     enum Ending {
         /// A tap, its timer or the end of the video.
@@ -200,12 +205,15 @@ final class Viewer: NSObject {
     private let monotonic: () -> ContinuousClock.Instant
     private let readVideo: VideoResourceLoader.Read
     private var active = true
-    /// Changes when the chat is left, and when something in it is deleted: whoever read the vault before that
-    /// must not bring it back.
+    private var focus = Focus()
+    /// Changes when the chat is left or the app loses the focus, and when something in the chat is deleted: whoever read
+    /// the vault before that must not bring it back.
     private(set) var generation = UUID()
     /// Changes when the chat is left. A picture in it stays good for as long as it doesn't, also while something
     /// else is deleted.
     private(set) var visit = UUID()
+    /// Changes when unused replays end, with the chat or with the app. What was spent before that has none.
+    private var stay = UUID()
     private var conversation: VerifiedThread?
     private var current: (id: UUID, access: ViewingAccess, image: CGImage, deadline: Date?, receipt: DisplayReceipt?)?
     private var seconds: Int?
@@ -220,7 +228,7 @@ final class Viewer: NSObject {
         let expiry: Date
         let media: Replay
     }
-    /// Every replayable snap viewed in one chat and not replayed yet.
+    /// Every limited snap viewed in one chat and not replayed yet.
     private var pending: [UUID: Pending] = [:]
     private var playing: (grant: VideoGrant, player: VideoPlayer)?
     // A route change or vault revocation can arrive while the main actor is
@@ -234,7 +242,10 @@ final class Viewer: NSObject {
     @ObservationIgnored private var timer: Task<Void, Never>?
     @ObservationIgnored private var cleanup: Task<Void, Never>?
     @ObservationIgnored private var nextSweep: Date?
+    /// With a session, it loads what this shows, and is asked to when something on screen ends.
     @ObservationIgnored var refreshSession: (() async -> Void)?
+    /// The vault has ended a view, of a chat or of a group's page.
+    @ObservationIgnored var accessEnded: (() -> Void)?
     /// Something appeared whose sender is told.
     @ObservationIgnored var receiptSaved: (() -> Void)?
     /// Called while what is on screen, if anything, is still there.
@@ -262,7 +273,7 @@ final class Viewer: NSObject {
     var isPresenting: Bool { image != nil || video != nil }
     /// The photo or video that is open.
     var shownID: UUID? { current?.id ?? playing?.grant.item.id }
-    /// What is on screen, if its sender chose Save in chat.
+    /// What is on screen, if it was sent into the chat.
     var savedItem: UUID? {
         guard isPresenting, let id = shownID,
               conversation?.items.first(where: { $0.id == id })?.savedKind != nil else { return nil }
@@ -297,8 +308,9 @@ final class Viewer: NSObject {
                      AVAudioSession.routeChangeNotification] {
             NotificationCenter.default.addObserver(self, selector: #selector(audioEvent), name: name, object: nil)
         }
-        for name in [UIApplication.willResignActiveNotification, UIApplication.protectedDataWillBecomeUnavailableNotification] {
-            NotificationCenter.default.addObserver(self, selector: #selector(interrupted), name: name, object: nil)
+        for (name, action) in [(UIApplication.willResignActiveNotification, #selector(interrupted)),
+                               (UIApplication.protectedDataWillBecomeUnavailableNotification, #selector(leave))] {
+            NotificationCenter.default.addObserver(self, selector: action, name: name, object: nil)
         }
     }
 
@@ -324,6 +336,7 @@ final class Viewer: NSObject {
         if conversation?.access.isValid == false { leaveConversation() }
         pending = pending.filter { $0.value.access.isValid }
         if current?.access.isValid == false { dismiss() }
+        accessEnded?()
     }
 
     @objc private func interrupted() { setActive(false) }
@@ -355,16 +368,26 @@ final class Viewer: NSObject {
     func setActive(_ active: Bool) {
         self.active = active
         if active {
-            refresh()
+            focus = Focus()
+            // A session loads everything on its return, and what is open ends in time from then on.
+            if refreshSession == nil { refresh() }
         } else {
+            focus.end()
             cleanup?.cancel()
-            leaveConversation()
+            // Control Center or a banner is not leaving. The chat stays, and so does a replay that nobody used.
+            dismiss()
+            generation = UUID()
         }
+    }
+
+    /// The app is in the background or closing, or the phone is locking.
+    @objc func leave() {
+        setActive(false)
+        leaveConversation()
     }
 
     func update(_ thread: VerifiedThread?, deadline: Date?) {
         checkTime()
-        guard active else { return }
         // Snaps opened from Chats can have left replays for a chat that is only now entered.
         if conversation?.access !== thread?.access {
             // While no chat is open, a read that is under way can't be of another one. It may be a newer refresh.
@@ -379,13 +402,19 @@ final class Viewer: NSObject {
                 return true
             }
         }
-        schedule(deadline)
+        if active { schedule(deadline) }
+    }
+
+    /// For a load that had nothing to do with the open chat.
+    func wake(at deadline: Date?) {
+        checkTime()
+        if active { schedule(deadline) }
     }
 
     func thread(for peer: UUID) -> [ChatItem] { thread(for: .direct(peer)) }
 
     func thread(for thread: ConversationID) -> [ChatItem] {
-        guard active, let conversation, conversation.thread == thread, conversation.access.isValid else { return [] }
+        guard let conversation, conversation.thread == thread, conversation.access.isValid else { return [] }
         let now = wall()
         return conversation.items.filter { $0.available(at: now) }
     }
@@ -393,12 +422,12 @@ final class Viewer: NSObject {
     func policy(for peer: UUID) -> ChatPolicy { policy(for: .direct(peer)) }
 
     func policy(for thread: ConversationID) -> ChatPolicy {
-        guard active, let conversation, conversation.thread == thread, conversation.access.isValid else { return .initial }
+        guard let conversation, conversation.thread == thread, conversation.access.isValid else { return .initial }
         return conversation.policy
     }
 
     func canReveal(_ item: ChatItem) -> Bool {
-        guard active, let conversation, conversation.access.isValid, conversation.thread == item.conversation,
+        guard let conversation, conversation.access.isValid, conversation.thread == item.conversation,
               item.available(at: wall()), conversation.items.contains(item) else { return false }
         return !item.isUnread || item.content == .setting || (item.group == nil && item.policy?.duration == .never)
     }
@@ -408,12 +437,13 @@ final class Viewer: NSObject {
     }
 
     func markSeen(_ id: UUID, in thread: ConversationID) async throws -> Bool {
-        guard current == nil, playing == nil, !isOpening, let access = conversation?.access,
+        guard active, current == nil, playing == nil, !isOpening, let access = conversation?.access,
               let item = self.thread(for: thread).first(where: { $0.id == id }),
               item.isUnread, item.inline else { return false }
-        let now = wall()
+        let now = wall(), focus = focus
         return try await vault.transaction { state, vault in
             try Task.checkCancellation()
+            try focus.check()
             guard access.isValid, vault.viewingAccess(for: thread) === access,
                   state.history[id]?.conversation == thread else { return false }
             state.markSeen(id, at: now)
@@ -478,14 +508,16 @@ final class Viewer: NSObject {
         let request = UUID()
         opening = (id, request)
         defer { if opening?.request == request { opening = nil } }
-        let view = try await vault.consume(id, now: now, expected: conversation?.access)
+        let stay = stay
+        let view = try await vault.consume(id, now: now, expected: conversation?.access, focus: focus)
+        // Before anything else: the focus can have gone since the vault asked for it, and then nobody has seen it yet.
+        if let sealed = view.replay, let expiry = view.temporaryExpiry {
+            hold(id, Pending(thread: view.thread, access: view.access, expiry: expiry, media: .photo(sealed, view.seconds)), since: stay)
+        }
         // Cancelling is too late now. Only `dismiss`, as when the app is left, still hides it.
         guard active, opening?.request == request, view.access.isValid,
               (view.deadline ?? view.temporaryExpiry).map({ wall() < $0 }) ?? true else {
             throw Failure.spent
-        }
-        if let sealed = view.replay, let expiry = view.temporaryExpiry {
-            hold(id, Pending(thread: view.thread, access: view.access, expiry: expiry, media: .photo(sealed, view.seconds)))
         }
         let deadline = view.deadline ?? temporaryDeadline(view.temporaryExpiry)
         current = (id, view.access, view.image, deadline, view.receipt)
@@ -505,7 +537,7 @@ final class Viewer: NSObject {
         else { throw Failure.unavailable }
         let usesAirPlay = usesAirPlay
         guard !usesAirPlay() else { throw Failure.unavailable }
-        let request = UUID(), audioID = audioGeneration
+        let request = UUID(), audioID = audioGeneration, focus = focus, stay = stay
         opening = (id, request)
         defer { if opening?.request == request { opening = nil } }
         let grant = try await vault.transaction { state, vault in
@@ -513,20 +545,25 @@ final class Viewer: NSObject {
             guard access.isValid, vault.viewingAccess(for: thread) === access, !usesAirPlay()
             else { throw Failure.unavailable }
             let (descriptor, item) = try state.consumeVideo(id, in: thread, now: now)
+            try focus.check()
             return try VideoGrant(access: access, audioGeneration: audioID, item: item,
                                   descriptor: descriptor, files: vault.videoFiles)
         }
-        guard opening?.request == request else { throw Failure.spent }
-        do { try present(grant) } catch { throw Failure.spent }
         if case .video(.replay, _, _) = grant.item.content, let expiry = grant.item.temporaryExpiry {
-            hold(id, Pending(thread: thread, access: access, expiry: expiry, media: .video(grant)))
+            hold(id, Pending(thread: thread, access: access, expiry: expiry, media: .video(grant)), since: stay)
+        }
+        guard opening?.request == request else { throw Failure.spent }
+        do { try present(grant) } catch {
+            pending[id] = nil
+            throw Failure.spent
         }
         if let index = conversation?.items.firstIndex(where: { $0.id == id }) {
             conversation?.items[index].seenAt = grant.item.seenAt
         }
     }
 
-    private func hold(_ id: UUID, _ replay: Pending) {
+    private func hold(_ id: UUID, _ replay: Pending, since stay: UUID) {
+        guard stay == self.stay, replay.access.isValid, wall() < replay.expiry else { return }
         dropReplays(outside: replay.thread)
         pending[id] = replay
     }
@@ -538,7 +575,7 @@ final class Viewer: NSObject {
 
     func replayVideo(_ id: UUID) throws {
         checkTime()
-        guard replayIDs.contains(id), !usesAirPlay(), case let .video(grant) = pending[id]?.media else { throw Failure.unavailable }
+        guard active, replayIDs.contains(id), !usesAirPlay(), case let .video(grant) = pending[id]?.media else { throw Failure.unavailable }
         pending[id] = nil
         try present(grant, replay: true)
     }
@@ -598,7 +635,7 @@ final class Viewer: NSObject {
 
     // Only the revealed Image in an uncovered, visible row calls this.
     func didDisplayInline(_ item: ChatItem) async {
-        guard !isOpening, !isPresenting, item.content == .photo(retention: .saved, seconds: nil),
+        guard active, !isOpening, !isPresenting, item.content == .photo(retention: .saved, seconds: nil),
               item.seenAt != nil, canReveal(item), let access = conversation?.access,
               let receipt = DisplayReceipt(item, access: access) else { return }
         await receipt.record(in: vault, at: wall())
@@ -677,7 +714,10 @@ final class Viewer: NSObject {
         generation = UUID()
         visit = UUID()
         conversation = nil
-        if !keepingReplays { pending = [:] }
+        if !keepingReplays {
+            pending = [:]
+            stay = UUID()
+        }
     }
 
     func deleteSaved(_ id: UUID) async throws {

@@ -1,3 +1,4 @@
+import CryptoKit
 import Network
 import SignalKit
 import Synchronization
@@ -5,7 +6,7 @@ import XCTest
 @testable import Mirage
 
 /// Answers over HTTP and keeps its connections open, as the relay does. The test decides when each byte goes.
-private final class SlowRelay: Sendable {
+final class SlowRelay: Sendable {
     struct Exchange: Sendable {
         let path: String
         let length: Int
@@ -99,6 +100,12 @@ private final class SlowRelay: Sendable {
                 else { next.resume(throwing: error ?? NWError.posix(.ECONNRESET)) }
             }
         }
+    }
+}
+
+private extension Relay {
+    func downloadPicture(to file: URL, limit: Int = 1_000) async throws -> PictureDigest {
+        try await download(.fetchContent, ["deliveryID": "1"], to: file, limit: limit)
     }
 }
 
@@ -277,5 +284,109 @@ final class RelayTests: XCTestCase {
             late.cancel()
             await assertFails("Cancelled before it began", with: { ($0 as? URLError)?.code == .cancelled }) { try await late.value }
         }
+    }
+
+    /// The extension has little memory, so the reply has to end at its header and not once all of it is here.
+    func testASmallerLimitEndsAReplyAtItsHeader() async throws {
+        for (length, isTooLong) in [(131_072, false), (131_073, true)] {
+            let server = try SlowRelay { request in
+                try await request.start(length: length)
+                try await request.send(Data("{}".utf8))
+                // The rest never comes.
+                throw CancellationError()
+            }
+            defer { server.stop() }
+            let relay = try await relay(server.start())
+            await assertFails("\(length) bytes", with: { error in
+                if case Relay.Failure.invalidResponse = error { isTooLong } else { !isTooLong && error is URLError }
+            }) { _ = try await relay.post(.fetch, ["deliveryID": "1"], as: Empty.self, limit: 131_072) }
+        }
+    }
+
+    // MARK: Into a file
+
+    private func emptyFile() throws -> URL {
+        let file = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try Data().write(to: file)
+        addTeardownBlock { try? FileManager.default.removeItem(at: file) }
+        return file
+    }
+
+    private func waitUntil(_ file: URL, holds count: Int) async throws {
+        let end = ContinuousClock.now + .seconds(10)
+        while try Data(contentsOf: file).count < count, .now < end { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(try Data(contentsOf: file).count, count)
+    }
+
+    func testADownloadIsInItsFileWhileMoreIsComing() async throws {
+        let picture = Data((0..<PhotoCodec.maximumCiphertextBytes).map { UInt8(truncatingIfNeeded: $0 / 1_000) })
+        let first = Data(picture.prefix(1_000_000)), rest = Data(picture.dropFirst(first.count))
+        let released = AsyncStream<Void>.makeStream(), paths = Mutex<[String]>([])
+        let server = try SlowRelay { request in
+            paths.withLock { $0.append(request.path) }
+            try await request.start(type: "application/octet-stream", length: picture.count)
+            try await request.send(first)
+            for await _ in released.stream { break }
+            try await request.send(rest)
+        }
+        defer { server.stop() }
+        let relay = try await relay(server.start()), file = try emptyFile()
+        let task = Task { try await relay.downloadPicture(to: file, limit: picture.count) }
+        try await waitUntil(file, holds: first.count)
+        released.continuation.yield()
+        let digest = try await task.value
+        XCTAssertEqual(digest, PictureDigest(sha256: Data(SHA256.hash(data: picture)), count: picture.count))
+        XCTAssertTrue(try Data(contentsOf: file) == picture)
+        XCTAssertEqual(paths.withLock { $0 }, ["/v1/fetch-content"])
+    }
+
+    func testADownloadThatFailsLeavesNoFile() async throws {
+        func isInvalid(_ error: Error) -> Bool { if case Relay.Failure.invalidResponse = error { true } else { false } }
+        func isGone(_ error: Error) -> Bool { if case Relay.Failure.status(404) = error { true } else { false } }
+        func isLost(_ error: Error) -> Bool { error is URLError }
+        let type = "application/octet-stream"
+        let cases: [(String, SlowRelay.Answer, (Error) -> Bool)] = [
+            ("too long, as it says", {
+                try await $0.start(type: type, length: 1_001)
+                try await $0.send(Data(count: 1_001))
+            }, isInvalid),
+            // One that breaks off would look complete, and its photo would be put off as a wrong one.
+            ("doesn't say how long it is", {
+                try await $0.start(type: type)
+                try await $0.chunk(Data(count: 900))
+                try await $0.chunk()
+            }, isInvalid),
+            ("gone", { try await $0.start(404, length: 0) }, isGone),
+            ("a page of the network that this phone is in", {
+                try await $0.start(type: "text/html", length: 100)
+                try await $0.send(Data(count: 100))
+            }, isInvalid),
+            ("ends midway", {
+                try await $0.start(type: type, length: 1_000)
+                try await $0.send(Data(count: 500))
+                throw CancellationError()
+            }, isLost)
+        ]
+        for (name, answer, isExpected) in cases {
+            let server = try SlowRelay(answer: answer)
+            defer { server.stop() }
+            let relay = try await relay(server.start()), file = try emptyFile()
+            await assertFails(name, with: isExpected) { _ = try await relay.downloadPicture(to: file) }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: file.path), name)
+        }
+    }
+
+    func testADownloadEndsWithItsTask() async throws {
+        let server = try SlowRelay { request in
+            try await request.start(type: "application/octet-stream", length: 1_000)
+            try await request.send(Data(count: 600))
+        }
+        defer { server.stop() }
+        let relay = try await relay(server.start()), file = try emptyFile()
+        let task = Task { try await relay.downloadPicture(to: file) }
+        try await waitUntil(file, holds: 600)
+        task.cancel()
+        await assertFails("Cancelled", with: { ($0 as? URLError)?.code == .cancelled }) { _ = try await task.value }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
     }
 }

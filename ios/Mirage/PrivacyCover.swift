@@ -34,8 +34,14 @@ final class PrivacyCover: NSObject {
         }
         let view = UIView(frame: window.bounds)
         view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        view.backgroundColor = Tone.ink.color
+        // As the launch screen, so that the app switcher shows Mirage and not an empty page.
+        view.backgroundColor = UIColor(named: "Launch") ?? .black
         view.accessibilityViewIsModal = true
+        let logo = UIImageView(image: UIImage(named: "Logo"))
+        logo.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(logo)
+        NSLayoutConstraint.activate([logo.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+                                     logo.centerYAnchor.constraint(equalTo: view.centerYAnchor)])
         window.addSubview(view)
         shields.append(view)
     }
@@ -64,12 +70,21 @@ final class PrivacyCover: NSObject {
         guard UIApplication.shared.isProtectedDataAvailable else { return }
         let current = generation
         session?.setActive(true)
+        guard let returning = session?.returning else { return lift(current) }
+        // Until then, what was on the screen before the app was left is still under it.
+        Task {
+            await returning.value
+            lift(current)
+        }
+    }
+
+    private func lift(_ current: UUID) {
         // Let SwiftUI remove the invalidated capture/viewer before lifting the shield.
-        DispatchQueue.main.async { [weak self] in
-            guard let self, current == self.generation else { return }
-            self.covered = false
-            self.shields.forEach { $0.removeFromSuperview() }
-            self.shields.removeAll()
+        DispatchQueue.main.async { [self] in
+            guard current == generation else { return }
+            covered = false
+            shields.forEach { $0.removeFromSuperview() }
+            shields.removeAll()
         }
     }
 }

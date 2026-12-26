@@ -78,7 +78,6 @@ struct FriendLinkView: View {
             defer { busy = false }
             do {
                 let url = try await session.pairing.issueLink(now: session.friendTime, note: text)
-                await session.refresh()
                 guard session.active, session.path.last == .add else { return }
                 note = ""
                 share = SharedLink(url: url)
@@ -95,9 +94,10 @@ struct FriendLinkView: View {
         busy = true
         Task {
             defer { busy = false }
-            do { try await session.pairing.cancelLink(id: invite.id, now: session.friendTime) }
-            catch { session.alert = "Couldn’t cancel this link. Check storage and try again." }
-            await session.refresh()
+            do {
+                try await session.pairing.cancelLink(id: invite.id, now: session.friendTime)
+                await session.apply(StoreChange(people: true))
+            } catch { session.alert = "Couldn’t cancel this link. Check storage and try again." }
         }
     }
 }
@@ -236,13 +236,12 @@ private struct FriendLinkForm: View {
     private func request(_ link: FriendLink) {
         guard currentReview, !busy, !submitted else { return }
         busy = true
-        Task {
+        session.work {
             defer { busy = false }
             guard currentReview else { return }
             do {
                 try await session.pairing.request(link)
                 submitted = true
-                await session.refresh()
                 session.sync()
             } catch {
                 switch error {

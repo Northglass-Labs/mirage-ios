@@ -104,7 +104,7 @@ private final class LocalRelay: Sendable {
         listener = try NWListener(using: parameters)
         listener.newConnectionHandler = { connection in
             connection.start(queue: .global())
-            Task {
+            _ = Task {
                 defer { connection.cancel() }
                 let (status, data) = try await answer(Self.request(on: connection))
                 let format = DateFormatter()
@@ -170,7 +170,7 @@ final class ExchangeTests: XCTestCase {
 
     override func tearDown() async throws {
         for id in [alice, bob, carol] {
-            SecItemDelete([kSecClass: kSecClassGenericPassword, kSecAttrService: "Mirage.Vault",
+            SecItemDelete([kSecClass: kSecClassGenericPassword, kSecAttrService: "Mirage.Store",
                            kSecAttrAccount: id.uuidString] as CFDictionary)
             try? FileManager.default.removeItem(at: URL.applicationSupportDirectory.appending(path: id.uuidString))
         }
@@ -196,7 +196,7 @@ final class ExchangeTests: XCTestCase {
         try await Exchange(vault: Vault(namespace: id), relay: relay).sync(now: now)
     }
 
-    private func send(_ id: UUID, to peer: UUID, retention: Retention = .once) async throws -> UUID {
+    private func send(_ id: UUID, to peer: UUID, retention: Retention = .replay) async throws -> UUID {
         let vault = try Vault(namespace: id)
         let policy = try await vault.inspect { state, _ in state.policy(for: peer) }
         return try await Exchange(vault: vault, relay: relay)
@@ -359,7 +359,7 @@ final class ExchangeTests: XCTestCase {
         }
         let cases: [(String, (UUID, UUID) throws -> Data)] = [
             ("no shape", { _, _ in Data("untyped".utf8) }),
-            ("unknown kind", { try self.replacing("\"once\"", with: "\"thrice\"", in: snap($0, $1)) }),
+            ("unknown kind", { try self.replacing("\"replay\"", with: "\"thrice\"", in: snap($0, $1)) }),
             ("for a group", { try snap($0, $1, group: UUID()) })
         ]
         for (name, content) in cases {
@@ -499,8 +499,11 @@ final class ExchangeTests: XCTestCase {
         let session = Session(vault: try Vault(namespace: alice), relay: relay, camera: Camera(),
                               wall: { clock.withLock { $0 } })
         session.setActive(true)
-        defer { session.setActive(false) }
-        for _ in 0..<500 where !session.live || session.syncing != nil { try await Task.sleep(for: .milliseconds(10)) }
+        defer { session.leave() }
+        // Before the first load there is no account to sync with, and the connection can be up by then.
+        for _ in 0..<500 where session.inbox.card == nil || !session.live || session.syncing != nil {
+            try await Task.sleep(for: .milliseconds(10))
+        }
         XCTAssertTrue(session.live)
         /// Sets the clock and syncs. Returns how often B was tried so far.
         func sync(at seconds: Double) async throws -> Int {
@@ -935,14 +938,13 @@ final class ExchangeTests: XCTestCase {
         XCTAssertNotNil(blocked)
         let before = try await vault.inspect { state, _ in state }
         XCTAssertEqual(before.policy(for: b).duration, .never)
-        XCTAssertEqual(session.policy(for: b), displayed)
+        // Both screens show the new timer by themselves. These taps were for the old one.
         await session.sendMessage(to: b, expectedPolicy: displayed)
         XCTAssertEqual(session.message(for: b).wrappedValue, "Draft")
         XCTAssertEqual(session.policy(for: b).duration, .never)
         XCTAssertNotNil(session.alert)
 
-        XCTAssertEqual(review.friend(b)?.policy, displayed)
-        await review.sendPhoto(to: b, seconds: nil, retention: .saved, expectedPolicy: review.friend(b)?.policy)
+        await review.sendPhoto(to: b, seconds: nil, retention: .saved, expectedPolicy: displayed)
         XCTAssertEqual(review.draft?.photo.digest, image.digest)
         XCTAssertEqual(review.path.last, .capture(b))
         XCTAssertEqual(review.friend(b)?.policy.duration, .never)
@@ -1111,7 +1113,7 @@ final class ExchangeTests: XCTestCase {
 
     func testTextRollbackOnWriteFailure() async throws {
         let b = try await ready()
-        let blocked = try Vault(namespace: alice, replace: { _, _ in throw CocoaError(.fileWriteOutOfSpace) })
+        let blocked = try Vault(namespace: alice, beforeCommit: { throw CocoaError(.fileWriteOutOfSpace) })
         do {
             _ = try await Exchange(vault: blocked, relay: relay).sendText("uncommitted", to: b, expectedPolicy: .initial)
             XCTFail("Expected a failed commit")
@@ -1122,9 +1124,8 @@ final class ExchangeTests: XCTestCase {
         _ = try await Exchange(vault: sender, relay: relay).sendText("committed", to: b, expectedPolicy: .initial)
         try await sync(alice)
         let fetched = Mutex(false)
-        let recipient = try Vault(namespace: bob, replace: { source, target in
+        let recipient = try Vault(namespace: bob, beforeCommit: {
             if fetched.withLock({ $0 }) { throw CocoaError(.fileWriteOutOfSpace) }
-            guard rename(source.path, target.path) == 0 else { throw CocoaError(.fileWriteUnknown) }
         })
         let network = try Relay(base: URL(string: "https://test.invalid")!) { [mail] request in
             if request.url?.lastPathComponent == "fetch" { fetched.withLock { $0 = true } }
@@ -1144,6 +1145,39 @@ final class ExchangeTests: XCTestCase {
         XCTAssertEqual(delivered.history.values.map(\.content), [.text("committed")])
     }
 
+    /// Mirage can end right after a text was queued, and then the chat may not bring it back as something still to be sent.
+    func testAQueuedTextIsNoLongerTyped() async throws {
+        let b = try await ready(), chat = ConversationID.direct(b), commits = Mutex(1)
+        let vault = try Vault(namespace: alice, beforeCommit: {
+            let left = commits.withLock { left in
+                left -= 1
+                return left
+            }
+            if left < 0 { throw CocoaError(.fileWriteOutOfSpace) }
+        })
+        let exchange = try Exchange(vault: vault, relay: relay), story = ItemReference(author: b, message: UUID())
+        func typed() async throws -> String? { try await vault.inspect { state, _ in state.typedText?[chat.rowKey()] } }
+        try await vault.transaction { $0.keepTyped("Hello", in: chat) }
+        // None of these is what was typed in the chat.
+        commits.withLock { $0 = 3 }
+        _ = try await exchange.sendText("Nice", to: b, reply: story, story: true, expectedPolicy: .initial)
+        _ = try await exchange.send(photo(), to: b, seconds: nil, retention: .saved, expectedPolicy: .initial)
+        _ = try await exchange.setDuration(.sevenDays, for: b)
+        var kept = try await typed()
+        XCTAssertEqual(kept, "Hello")
+
+        let policy = try await vault.inspect { state, _ in state.policy(for: b) }
+        commits.withLock { $0 = 1 }
+        _ = try await exchange.sendText("Hello", to: b, expectedPolicy: policy)
+        kept = try await typed()
+        XCTAssertNil(kept)
+        let queued = try await Vault(namespace: alice).inspect { state, _ in
+            (state.typedText, state.history.values.contains { $0.content == .text("Hello") })
+        }
+        XCTAssertNil(queued.0)
+        XCTAssertTrue(queued.1)
+    }
+
     func testReceiveRejectsPartialWrites() async throws {
         let b = try await ready()
         _ = try await send(alice, to: b)
@@ -1155,11 +1189,11 @@ final class ExchangeTests: XCTestCase {
         XCTAssertEqual(attempts.count, 2)
         XCTAssertEqual(attempts.first, attempts.last)
         let before = await mail.acks
+        let folder = URL.applicationSupportDirectory.appending(path: bob.uuidString).path
         for code in [CocoaError.Code.fileWriteNoPermission, .fileWriteOutOfSpace] {
-            let vault = try Vault(namespace: bob, replace: { source, target in
-                let names = try FileManager.default.contentsOfDirectory(atPath: target.deletingLastPathComponent().path)
+            let vault = try Vault(namespace: bob, beforeCommit: {
+                let names = try FileManager.default.contentsOfDirectory(atPath: folder)
                 if names.contains(where: { UUID(uuidString: $0) != nil }) { throw CocoaError(code) }
-                guard rename(source.path, target.path) == 0 else { throw CocoaError(.fileWriteUnknown) }
             })
             do {
                 try await Exchange(vault: vault, relay: relay).sync(now: Date())

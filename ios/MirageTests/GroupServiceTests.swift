@@ -638,11 +638,10 @@ final class GroupServiceTests: XCTestCase {
 
     func testFailedCommitSendsNothing() async throws {
         let (a, b, c, _) = try await mail.phones(namespaces)
-        let writes = Mutex(0)
-        let vault = try Vault(namespace: a.namespace, writeFile: { data, url, options in
+        let commits = Mutex(0)
+        let vault = try Vault(namespace: a.namespace, beforeCommit: {
             // Let the capacity update through. Fail the introduction transaction.
-            if writes.withLock({ count in count += 1; return count }) == 2 { throw CocoaError(.fileWriteOutOfSpace) }
-            try data.write(to: url, options: options)
+            if commits.withLock({ count in count += 1; return count }) == 2 { throw CocoaError(.fileWriteOutOfSpace) }
         })
         do {
             _ = try await GroupService(vault: vault, relay: a.relay).create(title: "Circle", peers: [b.id, c.id])

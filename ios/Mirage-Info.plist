@@ -20,6 +20,8 @@
     <dict>
         <key>UIColorName</key>
         <string>Launch</string>
+        <key>UIImageName</key>
+        <string>Logo</string>
     </dict>
 </dict>
 </plist>

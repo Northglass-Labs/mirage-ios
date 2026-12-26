@@ -1,24 +1,6 @@
 import AVFoundation
 import SwiftUI
 
-extension Retention {
-    var label: String {
-        switch self {
-        case .once: "View once"
-        case .replay: "Allow one replay"
-        case .saved: "Save in chat"
-        }
-    }
-
-    var icon: String {
-        switch self {
-        case .once: "1.circle"
-        case .replay: "arrow.counterclockwise"
-        case .saved: "bookmark"
-        }
-    }
-}
-
 private struct CameraRun: Equatable {
     let live: Bool
     let clipsKept: Int

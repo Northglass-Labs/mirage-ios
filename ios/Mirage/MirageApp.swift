@@ -66,7 +66,7 @@ struct MirageApp: App {
                     ContentUnavailableView {
                         Label("Mirage is locked", systemImage: "lock")
                     } description: {
-                        Text("Set a device passcode, unlock this iPhone and check your storage and relay configuration.")
+                        Text("Unlock this iPhone and check your storage and relay configuration.")
                     } actions: {
                         Button("Try Again", action: recover)
                     }
@@ -113,7 +113,19 @@ struct MirageApp: App {
         #endif
         await launch.start()
         privacy.session = launch.session
-        if UIApplication.shared.applicationState == .active { privacy.reveal() }
+        switch UIApplication.shared.applicationState {
+        case .active: privacy.reveal()
+        // It was left before it could be told.
+        case .background: privacy.leave()
+        default: break
+        }
+        #if DEBUG
+        // As in the app switcher, which no command can open.
+        if SyntheticScenario.opened == "cover" {
+            try? await Task.sleep(for: .seconds(3))
+            privacy.cover()
+        }
+        #endif
     }
 }
 
@@ -144,8 +156,8 @@ struct RootView: View {
                             destination(page)
                         }
                 }
-                // For a hardware keyboard. It turns the controls grey, so not before the snap covers them.
-                .disabled(session.showsSnaps && !session.isGrowing || session.saves.showsCard)
+                // For a hardware keyboard. It turns the controls grey, so only while the snap covers them.
+                .disabled(session.showsSnaps && !session.isGrowing && !session.zoom.isDragged || session.saves.showsCard)
                 .accessibilityHidden(session.coversChat || session.saves.showsCard)
                 // This takes the chat's touches. When its hit testing was switched off instead, a touch on the
                 // navigation bar while a picture returned could leave Back dead afterwards (iOS 26).
@@ -164,8 +176,8 @@ struct RootView: View {
         }
         .task(id: session.readyFriendLinkID) { await session.reviewFriendLink() }
         .tint(.glow)
-        // Nothing can appear over an open story, so this waits until it has closed.
-        .alert(Binding { session.stories.isOnScreen ? nil : session.alert } set: { session.alert = $0 })
+        // Nothing can appear over an open story, so this waits until it has closed. Send To shows its own.
+        .alert(Binding { session.stories.isOnScreen || session.listsRecipients ? nil : session.alert } set: { session.alert = $0 })
     }
 
     @ViewBuilder private func destination(_ page: Screen) -> some View {
@@ -193,7 +205,7 @@ struct RootView: View {
     }
 }
 
-/// An opened snap. A tap closes it, and from Chats shows the next one.
+/// An opened snap. A tap closes it, and from Chats shows the next one. A drag downward closes it as the X does.
 struct SnapView: View {
     @Environment(Session.self) private var session
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -202,9 +214,11 @@ struct SnapView: View {
     @State private var showsMarks = true
 
     var body: some View {
+        let shown = session.viewer.appearance, hidesButtons = session.isGrowing || session.zoom.isDragged
         ZStack {
             ZStack {
-                Color.black.ignoresSafeArea().opacity(session.showsLifted ? progress : 1)
+                Color.black.ignoresSafeArea()
+                    .opacity((session.showsLifted ? progress : 1) * DragToClose.backdrop(session.zoom.drag))
                 if let image = session.viewer.image {
                     grown(named(Image(image, scale: 1, label: Text("Opened snap"))
                         .resizable().scaledToFit()), size: CGSize(width: image.width, height: image.height))
@@ -235,6 +249,9 @@ struct SnapView: View {
             }
             .contentShape(Rectangle())
             .onTapGesture { session.viewer.tap() }
+            .dragsToClose(follows: !reduceMotion, offset: drag(of: shown)) { dragAway(shown) }
+            // The time of a snap can run out under the finger. That finger must not take the next one along.
+            .id(shown)
             VStack {
                 HStack {
                     if let item = session.viewer.savedItem {
@@ -252,8 +269,8 @@ struct SnapView: View {
                 }
                 Spacer()
             }.padding()
-            .opacity(session.isGrowing ? 0 : 1)
-            .animation(.easeOut(duration: 0.15), value: session.isGrowing)
+            .opacity(hidesButtons ? 0 : 1)
+            .animation(.easeOut(duration: 0.15), value: hidesButtons)
         }
         .accessibilityAction(.escape) { session.closeSnap() }
         .onAppear {
@@ -264,14 +281,32 @@ struct SnapView: View {
         }
     }
 
-    /// Moves a picture from its thumbnail to its place. The rest is in its place at once.
+    private func drag(of shown: UUID) -> Binding<CGSize> {
+        Binding { session.zoom.drag } set: {
+            if session.viewer.isPresenting, session.viewer.appearance == shown { session.zoom.drag = $0 }
+        }
+    }
+
+    /// The same as the X. What has no thumbnail to go back to fades where the finger let go of it.
+    private func dragAway(_ shown: UUID) {
+        let viewer = session.viewer, drag = session.zoom.drag
+        guard viewer.appearance == shown else { return }
+        let id = viewer.shownID, video = viewer.video
+        let image = viewer.image ?? (session.showsLifted ? session.zoom.still : video?.snapshot)
+        session.closeSnap()
+        if !session.showsSnaps, session.zoom.leaving == nil, let id, let image {
+            session.zoom.fade(id, image: image, isVideo: video != nil, from: drag)
+        }
+    }
+
+    /// Moves a picture from its thumbnail to its place, and with a finger. The rest is in its place at once.
     @ViewBuilder private func grown(_ picture: some View, size: CGSize, isVideo: Bool = false) -> some View {
         if session.showsLifted {
             picture.modifier(Zoomed(progress: reduceMotion ? 1 : progress, thumbnail: session.zoom.thumbnail,
-                                    shape: session.zoom.shape, picture: size, isVideo: isVideo,
+                                    shape: session.zoom.shape, picture: size, isVideo: isVideo, drag: session.zoom.drag,
                                     // Without movement they stay in the chat, which the picture fades over.
                                     item: reduceMotion || !session.isGrowing ? nil : session.liftedItem, showsMarks: showsMarks))
-        } else { picture }
+        } else { picture.dragged(by: session.zoom.drag) }
     }
 
     private func text(on video: VideoPlayer) -> some View {

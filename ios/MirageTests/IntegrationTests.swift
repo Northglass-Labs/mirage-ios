@@ -390,7 +390,7 @@ final class IntegrationTests: XCTestCase {
         XCTAssertFalse(sender.awaitsFriendConfirmation(peer))
         let (clip, metadata, marker) = try await video(casey.vault.videoFiles)
         let message = try await casey.exchange.sendVideo(clip, draft: metadata, to: .direct(peer),
-                                                         playback: .once, retention: .once,
+                                                         playback: .once, retention: .replay,
                                                          expectedPolicy: nil, audience: nil)
         for _ in clip.manifest.parts { try await casey.sync() }
         let uploading = try await casey.state()
@@ -418,7 +418,7 @@ final class IntegrationTests: XCTestCase {
         let id = try XCTUnwrap(received.videos.first { $0.value.deliveryID == delivery }?.key)
         let video = try XCTUnwrap(received.video(for: id, in: .direct(author), now: Date()))
         XCTAssertTrue(video.messageID == message && video.manifest == clip.manifest && video.key == clip.key)
-        XCTAssertTrue(video.retention == .once && video.playback == .once && video.hasAudio)
+        XCTAssertTrue(video.retention == .replay && video.playback == .once && video.hasAudio)
         let local = SealedVideo(manifest: video.manifest, key: video.key, assetID: id)
         let end = Int64(try video.manifest.validate())
         let tail = try VideoParts.read((end - Int64(marker.count))..<end, from: local, in: drew.vault.videoFiles.committed)
@@ -435,7 +435,9 @@ final class IntegrationTests: XCTestCase {
         await player.play()
         XCTAssertNotNil(player.layer.player?.currentItem)
         viewer.dismiss()
-        XCTAssertThrowsError(try viewer.replayVideo())
+        try viewer.replayVideo(id)
+        viewer.dismiss()
+        XCTAssertThrowsError(try viewer.replayVideo(id))
         let spent = try await drew.state()
         XCTAssertTrue(spent.videos[id] == nil && spent.videoAssets[id] == nil)
     }
@@ -459,7 +461,7 @@ final class IntegrationTests: XCTestCase {
                 try await alice.sync()
             }
             // Bob has no running client while Alice uploads.
-            delivery = try await alice.exchange.send(first, to: b.id, seconds: 10, retention: .once)
+            delivery = try await alice.exchange.send(first, to: b.id, seconds: 10, retention: .replay)
             let text = try await alice.exchange.sendText(testText, to: b.id, expectedPolicy: .initial)
             let timer = try await alice.exchange.setDuration(.thirtyDays, for: b.id)
             try await alice.sync()
@@ -623,7 +625,7 @@ final class IntegrationTests: XCTestCase {
             }
 
             // Queue locally and stop Bob before any upload.
-            staleMessage = try await bob.exchange.sendGroup(.photo(stale, seconds: 10, retention: .once), expected: roster)
+            staleMessage = try await bob.exchange.sendGroup(.photo(stale, seconds: 10, retention: .replay), expected: roster)
             let queued = try await bob.state()
             XCTAssertNotNil(queued.groupOutbox[staleMessage])
         }
@@ -768,6 +770,19 @@ final class IntegrationTests: XCTestCase {
         // Nothing of the story waits for anyone, and the syncs took the last receipt along.
         evidence += try await inspect(endpoint)
         photos.append(photo)
+
+        // As the extension takes one on a push: the picture comes apart from its packet, and Alice hears of it at once.
+        let last = try self.photo(.green, size: CGSize(width: 40, height: 30))
+        let pushed = try await alice.exchange.send(last, to: b, seconds: nil, retention: .replay, expectedPolicy: policy)
+        try await alice.sync()
+        evidence += try await inspect(endpoint, photos: [pushed: last])
+        let taken = try await bob.exchange.receiveOnPush(now: Date(), deadline: .now + .seconds(15)) { false }
+        XCTAssertEqual(taken, Exchange.Taken(stored: 1, left: 0))
+        evidence += try await inspect(endpoint, marks: [a: 1])
+        try await alice.sync()
+        let told = try await alice.item(pushed)
+        XCTAssertEqual(told.stage, .delivered)
+        photos.append(last)
     }
 
     /// A HEIC as a camera stores it: on its side, with a place, a time and the camera's name.

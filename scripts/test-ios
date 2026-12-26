@@ -6,5 +6,5 @@ for suite in "$@"; do
     args+=("-only-testing:MirageTests/$suite")
 done
 exec xcodebuild test -project ios/Mirage.xcodeproj -scheme Mirage \
-    -destination 'platform=iOS Simulator,name=iPhone 17,OS=26.2' \
+    -destination 'platform=iOS Simulator,name=iPhone 17,OS=27.3' \
     -parallel-testing-enabled NO ${args[@]+"${args[@]}"}

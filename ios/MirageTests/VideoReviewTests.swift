@@ -355,7 +355,7 @@ final class VideoReviewTests: XCTestCase {
         XCTAssertFalse(before.isValid)
         await session.refresh()
         XCTAssertTrue(session.friend(peer)?.verified == true)
-        await session.sendVideo(playback: .once, retention: .once, to: .direct(peer), audience: nil, policy: nil)
+        await session.sendVideo(playback: .once, retention: .replay, to: .direct(peer), audience: nil, policy: nil)
         XCTAssertTrue(review === session.videoReview)
         let empty = try await vault.inspect { state, _ in state.history.isEmpty }
         XCTAssertTrue(empty)

@@ -71,12 +71,12 @@ final class ReactionViewTests: XCTestCase {
 
     func testOnlyOpenedOrDeliveredItemsTakeReactions() {
         let soon = Date() + 60
-        let once = ChatItem.Content.photo(retention: .once, seconds: 3)
+        let limited = ChatItem.Content.photo(retention: .replay, seconds: 3)
         XCTAssertTrue(item().takesReactions)
         XCTAssertFalse(item(content: .setting).takesReactions)
         XCTAssertFalse(item(status: .queued).takesReactions)
         XCTAssertTrue(item(status: .sent).takesReactions)
-        var snap = item(content: once, expiry: soon)
+        var snap = item(content: limited, expiry: soon)
         XCTAssertFalse(snap.takesReactions, "Still to be opened")
         snap.seenAt = Date()
         XCTAssertTrue(snap.takesReactions)
@@ -239,16 +239,21 @@ final class ReactionViewTests: XCTestCase {
             let target = try XCTUnwrap(before.first { $0.takesReactions && $0.isUnread })
             var support = await session.reactionSupport(for: target.id)
             XCTAssertEqual(support, .ready)
+            func mine() -> String? { session.thread(for: thread).first { $0.id == target.id }?.reaction(of: me) }
             await session.react("🌮", to: target.id)
+            // The chat hears of it from the store.
+            for _ in 0..<500 where mine() != "🌮" { try await Task.sleep(for: .milliseconds(10)) }
             var after = session.thread(for: thread)
             XCTAssertEqual(after.map(\.id), before.map(\.id))
             XCTAssertEqual(after.filter(\.isUnread).map(\.id), before.filter(\.isUnread).map(\.id))
-            XCTAssertEqual(after.first { $0.id == target.id }?.reaction(of: me), "🌮")
+            XCTAssertEqual(mine(), "🌮")
             XCTAssertEqual(Inbox.activity(session.inbox, thread), activity)
             XCTAssertNil(session.alert)
             await session.react(nil, to: target.id)
+            for _ in 0..<500 where mine() != nil { try await Task.sleep(for: .milliseconds(10)) }
             after = session.thread(for: thread)
-            XCTAssertNil(after.first { $0.id == target.id }?.reaction(of: me))
+            XCTAssertEqual(after.map(\.id), before.map(\.id))
+            XCTAssertNil(mine())
 
             // An unopened snap stays closed and can't be reacted to.
             if let snap = before.first(where: { $0.temporaryExpiry != nil && $0.isUnread }) {

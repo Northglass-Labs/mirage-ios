@@ -1,5 +1,6 @@
 import CryptoKit
 import Security
+import SignalKit
 import XCTest
 @testable import Mirage
 
@@ -13,7 +14,7 @@ final class VideoPartsTests: XCTestCase {
     override func tearDown() async throws {
         try? files.removeItem(at: root)
         try? files.removeItem(at: directory)
-        SecItemDelete([kSecClass: kSecClassGenericPassword, kSecAttrService: "Mirage.Vault",
+        SecItemDelete([kSecClass: kSecClassGenericPassword, kSecAttrService: "Mirage.Store",
                        kSecAttrAccount: namespace.uuidString] as CFDictionary)
     }
 
@@ -134,13 +135,13 @@ extension VideoPartsTests {
         XCTAssertEqual(try url.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup, true)
         #if !targetEnvironment(simulator)
         let attributes = try files.attributesOfItem(atPath: url.path)
-        XCTAssertEqual(attributes[.protectionKey] as? FileProtectionType, .complete)
+        XCTAssertEqual(attributes[.protectionKey] as? FileProtectionType, .completeUntilFirstUserAuthentication)
         #endif
     }
 
     func testSealingKeepsProtectedScratchUntilStartupSweep() throws {
         let storage = try Vault(namespace: namespace).videoFiles
-        for folder in [storage.staging, storage.committed, storage.scratch] {
+        for folder in [storage.staging, storage.committed, storage.viewing, storage.scratch] {
             try checkProtection(folder)
         }
         let external = try source(Data([42]))
@@ -176,20 +177,6 @@ extension VideoPartsTests {
         XCTAssertEqual(try Data(contentsOf: external), Data([7]))
     }
 
-    func testVideoRollbackWhenKeyReadFails() async throws {
-        try await checkVideoRollback(on: .fileReadNoPermission) {
-            let status = SecItemDelete([kSecClass: kSecClassGenericPassword, kSecAttrService: "Mirage.Vault",
-                                        kSecAttrAccount: namespace.uuidString] as CFDictionary)
-            XCTAssertEqual(status, errSecSuccess)
-        }
-    }
-
-    func testVideoRollbackWhenSnapshotReadFails() async throws {
-        try await checkVideoRollback(on: .fileReadNoSuchFile) {
-            try files.removeItem(at: directory.appending(path: "snapshot"))
-        }
-    }
-
     func testWrongPublicationDirectionCannotConsumeStagedFiles() async throws {
         let vault = try Vault(namespace: namespace)
         let storage = try vault.videoFiles
@@ -207,7 +194,7 @@ extension VideoPartsTests {
         XCTAssertEqual(try VideoParts.read(0..<1, from: video, in: storage.staging), Data([2]))
     }
 
-    private func checkVideoRollback(on expected: CocoaError.Code, failRead: () throws -> Void) async throws {
+    func testVideoRollbackWhenTheDatabaseCannotBeRead() async throws {
         let vault = try Vault(namespace: namespace)
         let storage = try vault.videoFiles
         let outgoing = try VideoParts.seal(file: source(Data([1])), in: storage.staging, id: UUID())
@@ -215,20 +202,16 @@ extension VideoPartsTests {
         try await vault.transaction { $0.videoDownloads[download.assetID] = download.manifest }
         let part = try VideoParts.ciphertext(outgoing.manifest.parts[0], assetID: outgoing.assetID, in: storage.staging)
         try storage.stage(part, index: 0, for: download.manifest, assetID: download.assetID)
-        try failRead()
+        try StoredVault(namespace).setReadable(false)
         do {
             try await vault.transaction(publishingVideo: outgoing) { _ in }
-            XCTFail("Published without opening the vault")
-        } catch let error as CocoaError {
-            XCTAssertEqual(error.code, expected)
-        }
+            XCTFail("Published without reading the vault")
+        } catch CipherDatabase.Failure.unreadable {}
         XCTAssertFalse(files.fileExists(atPath: storage.staging.appending(path: outgoing.assetID.uuidString).path))
         do {
             try await vault.transaction(promotingDownload: download.assetID) { _ in ((), download) }
-            XCTFail("Promoted a download without opening the vault")
-        } catch let error as CocoaError {
-            XCTAssertEqual(error.code, expected)
-        }
+            XCTFail("Promoted a download without reading the vault")
+        } catch CipherDatabase.Failure.unreadable {}
         XCTAssertEqual(try VideoParts.ciphertext(download.manifest.parts[0], assetID: download.assetID,
                                                  in: storage.staging), part)
         XCTAssertEqual(try files.contentsOfDirectory(atPath: storage.committed.path), [])
@@ -243,12 +226,12 @@ extension VideoPartsTests {
             try await lowDisk.transaction(publishingVideo: outOfSpace) { state in
                 state.videoQuality = .uhd30
             }
-            XCTFail("Video published without space for the snapshot")
+            XCTFail("Video published without space for the commit")
         } catch CocoaError.fileWriteOutOfSpace {}
         XCTAssertEqual(try files.contentsOfDirectory(atPath: storage.committed.path), [])
         XCTAssertEqual(try files.contentsOfDirectory(atPath: storage.staging.path), [])
 
-        let failing = try Vault(namespace: namespace, writeFile: { _, _, _ in
+        let failing = try Vault(namespace: namespace, beforeCommit: {
             XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: storage.committed.path).count, 1)
             throw CocoaError(.fileWriteUnknown)
         })
@@ -257,12 +240,12 @@ extension VideoPartsTests {
             try await failing.transaction(publishingVideo: failed) { state in
                 state.videoQuality = .hd60
             }
-            XCTFail("Ignored a snapshot write failure")
+            XCTFail("Ignored a failed commit")
         } catch CocoaError.fileWriteUnknown {}
         XCTAssertEqual(try files.contentsOfDirectory(atPath: storage.committed.path), [])
         XCTAssertEqual(try files.contentsOfDirectory(atPath: storage.staging.path), [])
 
-        // The process can die between publishing ciphertext and replacing the old snapshot.
+        // The process can die between publishing ciphertext and the commit.
         let orphan = try VideoParts.seal(file: source(Data([7])), in: storage.staging, id: UUID())
         try files.moveItem(at: storage.staging.appending(path: orphan.assetID.uuidString),
                            to: storage.committed.appending(path: orphan.assetID.uuidString))
@@ -313,10 +296,10 @@ extension VideoPartsTests {
         XCTAssertTrue(previous.videoAssets.isEmpty)
         XCTAssertNil(previous.videoQuality)
         let video = SealedVideo(manifest: manifest, key: outgoing.key, assetID: id)
-        let failing = try Vault(namespace: namespace, replace: { _, _ in throw CocoaError(.fileWriteUnknown) })
+        let failing = try Vault(namespace: namespace, beforeCommit: { throw CocoaError(.fileWriteUnknown) })
         do {
             try await failing.transaction(promotingDownload: id) { _ in ((), video) }
-            XCTFail("Published despite a failed snapshot replacement")
+            XCTFail("Published despite a failed commit")
         } catch CocoaError.fileWriteUnknown {}
         XCTAssertEqual(try VideoParts.ciphertext(manifest.parts[0], assetID: id, in: storage.staging), part)
         XCTAssertEqual(try files.contentsOfDirectory(atPath: storage.committed.path), [])

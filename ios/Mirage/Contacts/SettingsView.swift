@@ -25,7 +25,7 @@ struct SettingsView: View {
             } footer: { Text("System follows this iPhone’s setting. The camera is always dark.").foregroundStyle(Color.muted) }
             Section {
                 NavigationLink(value: Screen.storyAudience) {
-                    LabeledContent("Who Can See My Story", value: session.shelf.choiceLabel)
+                    LabeledContent("Visibility", value: session.shelf.choiceLabel)
                 }
                 Toggle("Show New Stories in Chats", isOn: story(\.hidesInChats))
             } header: { Text("Stories") }

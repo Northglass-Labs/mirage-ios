@@ -1048,7 +1048,7 @@ final class InterruptedRecordingTests: XCTestCase {
         XCTAssertEqual(session.photoReview?.roster, reviewed.roster)
         let current = try XCTUnwrap(session.destination(for: id))
         XCTAssertEqual(current.change(since: reviewed), "Group members changed")
-        await session.sendVideo(playback: .once, retention: .once, to: .group(id), audience: current.roster, policy: nil)
+        await session.sendVideo(playback: .once, retention: .replay, to: .group(id), audience: current.roster, policy: nil)
         XCTAssertTrue(session.videoReview === review)
         let queued = try await session.pairing.vault.inspect { state, _ in state.videoOutbox.count }
         XCTAssertEqual(queued, 0)

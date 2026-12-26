@@ -201,7 +201,7 @@ enum SyntheticScenario: String {
                     }
                     for (index, minutes) in [(3, 37), (5, 540)] {
                         let id = UUID()
-                        state.record(.video(retention: .once, playback: .once, durationMS: 8_000),
+                        state.record(.video(retention: .replay, playback: .once, durationMS: 8_000),
                                      id: id, peer: peers[index], issuedAt: now - Int64(minutes) * 60_000,
                                      outgoing: true, policy: nil, temporaryExpiry: Date() + 3_600)
                         state.history[id]?.status = .sent
@@ -373,6 +373,25 @@ enum SyntheticScenario: String {
                 }, creationDate: .now))
             }), on: screen, limit: nil)
             if self.opened == "draw" { session.drawingDraft.start() }
+        case "reviewcamera", "sendtofriend", "sendtogroup", "sendtostory":
+            session.page = .camera
+            session.draft = try? await Draft.prepare(jpeg(), framing: UIScreen.main.bounds.size)
+        case "reviewphoto", "reviewvideo":
+            guard let friend else { return }
+            session.path = [.conversation(.direct(friend))]
+            Task {
+                for _ in 0..<50 where !session.isViewing(friend) { try? await Task.sleep(for: .milliseconds(100)) }
+                session.capture(for: friend)
+                // The camera starts first, and what it took belongs to that start.
+                try? await Task.sleep(for: .seconds(1))
+                if screen == "reviewvideo" {
+                    guard let files = try? session.pairing.vault.videoFiles,
+                          let clip = try? await movie(files, quality: .hd30, audio: true) else { return }
+                    session.finishCapture(clip, generation: session.camera.generation)
+                } else if let photo = try? await Draft.prepare(jpeg(), framing: UIScreen.main.bounds.size) {
+                    session.finishCapture(photo, generation: session.camera.generation)
+                }
+            }
         case "zoom":
             session.page = .camera
             Task {
@@ -440,8 +459,11 @@ enum SyntheticScenario: String {
         case "newgroup", "picked": session.path = [.newGroup]
         case "addmembers": session.path = group.map { [.addMembers($0)] } ?? []
         case "inperson": session.path = [.add, .inPerson]
-        case "chat", "timer", "receipt", "menu": session.path = friend.map { [.conversation(.direct($0))] } ?? []
-        case "group", "grouptimer", "grouprecipients": session.path = group.map { [.conversation(.group($0))] } ?? []
+        case "chat", "receipt", "menu": session.path = friend.map { [.conversation(.direct($0))] } ?? []
+        case "group", "grouprecipients": session.path = group.map { [.conversation(.group($0))] } ?? []
+        // Their pages open the sheet.
+        case "timer": session.path = friend.map { [.conversation(.direct($0)), .profile($0)] } ?? []
+        case "grouptimer": session.path = group.map { [.conversation(.group($0)), .groupDetails($0)] } ?? []
         case "profile": session.path = friend.map { [.profile($0)] } ?? []
         case "number": session.path = friend.map { [.profile($0)] } ?? []
         case "details": session.path = group.map { [.groupDetails($0)] } ?? []
@@ -596,7 +618,7 @@ enum SyntheticScenario: String {
         let friend = peers[0], other = roster == nil ? friend : peers[1]
         try await addPhoto(vault, from: friend, to: me, time: now - 600_000, outgoing: false, group: roster)
         try await addPhoto(vault, from: friend, to: me, time: now - 60_000, outgoing: false, seconds: 5,
-                           retention: .once, group: roster)
+                           retention: .replay, group: roster)
         try await vault.transaction { state in
             state.build7Peers = Set(peers)
             let texts: [(String, Int64, Bool)] = [
@@ -645,7 +667,7 @@ enum SyntheticScenario: String {
         try await addPhoto(vault, from: me, to: roster == nil ? friend : me, time: now - 420_000, outgoing: true, group: roster)
         if roster != nil {
             try await addPhoto(vault, from: me, to: me, time: now - 400_000, outgoing: true, seconds: 5,
-                               retention: .once, group: roster)
+                               retention: .replay, group: roster)
         }
         try await vault.transaction { state in
             let thread = roster.map { ConversationID.group($0.id) } ?? .direct(friend)

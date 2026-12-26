@@ -92,7 +92,7 @@ final class FriendLinkRoutingTests: XCTestCase {
         let failOnce = Mutex(false)
         let release = DispatchSemaphore(value: 0)
         let (writes, blocked) = AsyncStream.makeStream(of: Void.self)
-        let vault = try Vault(namespace: namespace, writeFile: { data, url, options in
+        let vault = try Vault(namespace: namespace, beforeCommit: {
             let fail = failOnce.withLock { enabled in
                 defer { enabled = false }
                 return enabled
@@ -102,7 +102,6 @@ final class FriendLinkRoutingTests: XCTestCase {
                 _ = release.wait(timeout: .now() + 5)
                 throw CocoaError(.fileWriteOutOfSpace)
             }
-            try data.write(to: url, options: options)
         })
         let (session, link) = try await fixture(vault, path: [.conversation(peer)])
         session.message(for: peer).wrappedValue = "Keep this"
@@ -124,10 +123,18 @@ final class FriendLinkRoutingTests: XCTestCase {
         XCTAssertEqual(session.message(for: peer).wrappedValue, "Keep this\nNext")
         session.alert = nil
         await session.reviewFriendLink()
-        XCTAssertEqual(session.path, [.conversation(peer)])
-        session.message(for: peer).wrappedValue = ""
-        await session.reviewFriendLink()
         XCTAssertEqual(session.path, [.conversation(peer), .reviewLink])
+        // It is back with the chat.
+        session.closeFriendLink()
+        await session.refresh()
+        XCTAssertEqual(session.message(for: peer).wrappedValue, "Keep this\nNext")
+        // What couldn't come back holds the review up.
+        for text in [String(repeating: "x", count: 4_097), ""] {
+            session.message(for: peer).wrappedValue = text
+            session.openFriendLink(link)
+            await session.reviewFriendLink()
+            XCTAssertEqual(session.path, text.isEmpty ? [.conversation(peer), .reviewLink] : [.conversation(peer)])
+        }
     }
 
     func testArrivalImmediatelySuspendsAddAndResolvesOnlyNewestLink() async throws {
@@ -193,20 +200,17 @@ final class FriendLinkRoutingTests: XCTestCase {
     }
 
     func testUnlockRetriesFirstVaultRefreshAndClearsOnlyTheStartupAlert() async throws {
-        let locked = Mutex(false)
-        let vault = try Vault(namespace: namespace, deviceKey: DeviceKey(account: namespace.uuidString, copy: { query, item in
-            locked.withLock { $0 } ? errSecInteractionNotAllowed : SecItemCopyMatching(query, item)
-        }))
-        let (session, link) = try await fixture(vault, path: [])
+        let (session, link) = try await fixture(Vault(namespace: namespace), path: [])
+        let stored = try StoredVault(namespace)
         session.loaded = false
         let launch = AppLaunch { session }
         launch.open(link)
         await launch.start()
-        locked.withLock { $0 = true }
+        try stored.setReadable(false)
         await session.refresh()
         XCTAssertNotNil(session.alert)
         XCTAssertNil(session.readyFriendLinkID)
-        locked.withLock { $0 = false }
+        try stored.setReadable(true)
         await launch.recover()
         XCTAssertNil(session.alert)
         await session.reviewFriendLink()
@@ -218,15 +222,13 @@ final class FriendLinkRoutingTests: XCTestCase {
 
     func testUnavailableVaultPreviewRetriesSameLinkWithoutReplacementPrompt() async throws {
         let (session, link) = try await fixture(Vault(namespace: namespace), path: [])
-        let folder = URL.applicationSupportDirectory.appending(path: namespace.uuidString)
-        let snapshot = folder.appending(path: "snapshot")
-        let held = folder.appending(path: "held")
-        try FileManager.default.moveItem(at: snapshot, to: held)
+        let stored = try StoredVault(namespace)
+        try stored.setReadable(false)
         session.openFriendLink(link)
         await session.reviewFriendLink()
         XCTAssertTrue(session.canRetryPreview)
         XCTAssertNil(session.pendingFriendLink)
-        try FileManager.default.moveItem(at: held, to: snapshot)
+        try stored.setReadable(true)
         session.retryPreview()
         await session.reviewFriendLink()
         XCTAssertFalse(session.canRetryPreview)

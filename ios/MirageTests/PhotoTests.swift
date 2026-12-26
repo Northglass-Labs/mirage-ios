@@ -60,6 +60,22 @@ final class PhotoTests: XCTestCase {
         XCTAssertEqual(try jfifThumbnailSize(jpeg), [0, 0])
     }
 
+    func testASnapThatBuild14SealedAsViewOnceIsALimitedView() throws {
+        let snap = try Snap(senderID: UUID(), recipientID: UUID(), issuedAt: 1_800_000_000_000,
+                            digest: Data(repeating: 1, count: 32), key: Data(repeating: 2, count: 32), retention: .replay)
+        var fields = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(snap)) as? [String: Any])
+        XCTAssertEqual(fields["retention"] as? String, "replay", "Build 14 reads this too")
+        fields["retention"] = "once"
+        let sealed = try JSONSerialization.data(withJSONObject: fields)
+        XCTAssertEqual(try JSONDecoder().decode(Snap.self, from: sealed), snap)
+        let marker = ChatItem.Content.video(retention: .replay, playback: .once, durationMS: 1_000)
+        let stored = String(decoding: try JSONEncoder().encode(marker), as: UTF8.self)
+            .replacingOccurrences(of: "\"replay\"", with: "\"once\"")
+        XCTAssertEqual(try JSONDecoder().decode(ChatItem.Content.self, from: Data(stored.utf8)), marker)
+        XCTAssertEqual(Retention.allCases.map(\.rawValue), ["replay", "saved"])
+        XCTAssertThrowsError(try JSONDecoder().decode([Retention].self, from: Data(#"["twice"]"#.utf8)))
+    }
+
     func testRejectInvalidPhoto() throws {
         let source = try portraitJPEG()
         var largeCapture = source
@@ -106,7 +122,7 @@ final class PhotoTests: XCTestCase {
         XCTAssertEqual(roundTrip, snap)
         XCTAssertEqual(roundTrip.expiresAt - roundTrip.issuedAt, 86_400_000)
         XCTAssertEqual(roundTrip.seconds, 10)
-        XCTAssertEqual(roundTrip.retention, .once)
+        XCTAssertEqual(roundTrip.retention, .replay)
         let json = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
         XCTAssertNil(json["ciphertext"])
         let anotherSnap = try Snap(senderID: snap.senderID, recipientID: snap.recipientID,

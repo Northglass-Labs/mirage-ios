@@ -45,6 +45,34 @@ final class GroupExchangeTests: XCTestCase {
         return (a, b, c, roster)
     }
 
+    /// As for one friend: one commit has both.
+    func testAQueuedTextIsNoLongerTyped() async throws {
+        let (a, _, _, roster) = try await setup(), chat = ConversationID.group(roster.id), commits = Mutex(1)
+        let vault = try Vault(namespace: a.namespace, beforeCommit: {
+            let left = commits.withLock { left in
+                left -= 1
+                return left
+            }
+            if left < 0 { throw CocoaError(.fileWriteOutOfSpace) }
+        })
+        let exchange = Exchange(vault: vault, relay: a.relay)
+        func typed() async throws -> String? { try await vault.inspect { state, _ in state.typedText?[chat.rowKey()] } }
+        try await vault.transaction { $0.keepTyped("Dinner?", in: chat) }
+        commits.withLock { $0 = 1 }
+        _ = try await exchange.sendGroup(.photo(photo(), seconds: nil, retention: .saved), expected: roster)
+        var kept = try await typed()
+        XCTAssertEqual(kept, "Dinner?")
+        commits.withLock { $0 = 1 }
+        _ = try await exchange.sendGroup(.text("Dinner?"), expected: roster)
+        kept = try await typed()
+        XCTAssertNil(kept)
+        let queued = try await Vault(namespace: a.namespace).inspect { state, _ in
+            (state.typedText, state.history.values.contains { $0.content == .text("Dinner?") })
+        }
+        XCTAssertNil(queued.0)
+        XCTAssertTrue(queued.1)
+    }
+
     func testLateProofAfterAuthorDepartureUnlocksTimerAndEarlierContent() async throws {
         let (_, b, c, roster) = try await lateProof()
         _ = try await b.exchange.sendGroup(.timer(.sevenDays), expected: roster)
@@ -374,7 +402,7 @@ final class GroupExchangeTests: XCTestCase {
 
     func testStaleQueuedAudience() async throws {
         let (a, b, c, roster) = try await setup()
-        let id = try await b.exchange.sendGroup(.photo(photo(), seconds: 10, retention: .once), expected: roster)
+        let id = try await b.exchange.sendGroup(.photo(photo(), seconds: 10, retention: .replay), expected: roster)
         try await a.service.remove(c.id, from: roster)
         try await b.sync()
         let stale = try await b.state()
@@ -1586,20 +1614,21 @@ final class GroupExchangeTests: XCTestCase {
     func testStorageFailure() async throws {
         let (a, b, _, roster) = try await setup()
         let directory = URL.applicationSupportDirectory.appending(path: a.namespace.uuidString)
-        let snapshot = directory.appending(path: "snapshot")
-        let before = try Data(contentsOf: snapshot)
-        let failing = try Vault(namespace: a.namespace, replace: { _, _ in throw CocoaError(.fileWriteOutOfSpace) })
+        let stored = try StoredVault(a.namespace), before = try stored.rows(), counter = try stored.counter()
+        let failing = try Vault(namespace: a.namespace, beforeCommit: { throw CocoaError(.fileWriteOutOfSpace) })
         do {
             _ = try await Exchange(vault: failing, relay: a.relay)
                 .sendGroup(.photo(photo(), seconds: nil, retention: .saved), expected: roster)
             XCTFail("Disk full")
         } catch CocoaError.fileWriteOutOfSpace {}
         let after = try await a.state()
-        XCTAssertEqual(before, try Data(contentsOf: snapshot))
+        XCTAssertEqual(try stored.rows(), before)
+        XCTAssertEqual(try stored.counter(), counter)
         XCTAssertTrue(after.history.isEmpty)
         XCTAssertTrue(after.attachmentIDs.isEmpty)
         XCTAssertTrue(after.groupOutbox.isEmpty)
-        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path), ["snapshot"])
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path).sorted(),
+                       ["store.sqlite", "store.sqlite-shm", "store.sqlite-wal"])
         _ = try await a.exchange.sendGroup(.text("after failure"), expected: roster)
         try await a.sync()
         try await b.sync()
@@ -1725,7 +1754,7 @@ final class GroupExchangeTests: XCTestCase {
 
     func testOfflineSweepExpiresQueuedTemporaryAsset() async throws {
         let (a, _, _, roster) = try await setup()
-        _ = try await a.exchange.sendGroup(.photo(photo(), seconds: 5, retention: .once), expected: roster)
+        _ = try await a.exchange.sendGroup(.photo(photo(), seconds: 5, retention: .replay), expected: roster)
         _ = try await a.vault.transaction { $0.sweepPhotos(at: Date() + 86_401) }
         let state = try await a.state()
         XCTAssertTrue(state.history.isEmpty)
@@ -1735,7 +1764,7 @@ final class GroupExchangeTests: XCTestCase {
 
     func testRevocationAndIdentityChangeStopOutstandingRecipients() async throws {
         let (a, b, c, roster) = try await setup()
-        let id = try await a.exchange.sendGroup(.photo(photo(), seconds: nil, retention: .once), expected: roster)
+        let id = try await a.exchange.sendGroup(.photo(photo(), seconds: nil, retention: .replay), expected: roster)
         await mail.fail("quota-" + b.id.relayID)
         await mail.fail("revoked-" + c.id.relayID)
         try await a.sync()
@@ -1802,7 +1831,7 @@ final class GroupExchangeTests: XCTestCase {
 
         let session = Session(vault: a.vault, relay: a.relay, camera: Camera())
         session.active = true
-        session.path = [.conversation(.group(roster.id))]
+        session.path = [.conversation(.group(roster.id)), .groupDetails(roster.id)]
         await session.refresh()
         let target = try XCTUnwrap(session.destination(for: roster.id))
         XCTAssertFalse(target.canSend)
@@ -1815,14 +1844,13 @@ final class GroupExchangeTests: XCTestCase {
         XCTAssertEqual(try after.roster(for: roster.id).policy, ChatPolicy(duration: .oneDay, revision: 2, author: a.id))
     }
 
-    func testTheTimerCanBeSeenAndChangedInTheChatAndOnItsDetails() async throws {
+    func testTheTimerCanBeSeenAndChangedOnItsPagesAndNotInTheChat() async throws {
         let (a, b, _, roster) = try await setup()
         let session = Session(vault: a.vault, relay: a.relay, camera: Camera())
         let group = ConversationID.group(roster.id), friend = ConversationID.direct(b.id)
         session.active = true
-        for (path, duration) in [([Screen.conversation(group)], ChatDuration.oneHour),
-                                 ([.conversation(group), .groupDetails(roster.id)], .never)] {
-            session.path = path
+        for duration in [ChatDuration.oneHour, .never] {
+            session.path = [.conversation(group), .groupDetails(roster.id)]
             await session.refresh()
             XCTAssertTrue(session.showsTimer(of: group))
             XCTAssertFalse(session.showsTimer(of: friend))
@@ -1842,10 +1870,15 @@ final class GroupExchangeTests: XCTestCase {
             XCTAssertEqual(session.timer(of: friend), .sevenDays)
         }
         // Not from anywhere else.
+        session.path = [.groupDetails(roster.id)]
+        await session.refresh()
         let expected = try XCTUnwrap(session.destination(for: roster.id)?.timerAudience)
-        for page in [Screen.member(group: roster.id, peer: b.id), .settings, .conversation(.direct(b.id)), .groupDetails(UUID())] {
+        for page in [Screen.conversation(group), .member(group: roster.id, peer: b.id), .settings, .conversation(friend), .groupDetails(UUID())] {
             session.path = [page]
+            await session.refresh()
+            if case .conversation(let thread) = page { XCTAssertTrue(session.isViewing(thread)) }
             XCTAssertFalse(session.showsTimer(of: group))
+            if case .conversation = page { XCTAssertFalse(session.showsTimer(of: friend)) }
             let sent = await session.sendGroup(.timer(.oneDay), expected: expected)
             XCTAssertFalse(sent)
         }
@@ -1874,7 +1907,7 @@ final class GroupExchangeTests: XCTestCase {
             XCTFail("A revoked timer sheet cannot queue a change")
         } catch GroupService.Failure.conflict {}
         await session.refresh()
-        let sent = await session.sendGroup(.photo(image, seconds: 10, retention: .once), expected: roster)
+        let sent = await session.sendGroup(.photo(image, seconds: 10, retention: .replay), expected: roster)
         XCTAssertFalse(sent)
         XCTAssertEqual(session.draft?.photo.digest, image.digest)
         session.path = [.conversation(thread)]
@@ -1886,7 +1919,7 @@ final class GroupExchangeTests: XCTestCase {
         XCTAssertTrue(after.history.isEmpty)
         XCTAssertTrue(after.groupOutbox.isEmpty)
         XCTAssertTrue(after.attachmentIDs.isEmpty)
-        session.setActive(false)
+        session.leave()
         XCTAssertEqual(session.message(for: thread).wrappedValue, "")
     }
 
@@ -1936,7 +1969,7 @@ final class GroupExchangeTests: XCTestCase {
         let armed = Mutex(false)
         let (writing, started) = AsyncStream<Void>.makeStream()
         let resume = DispatchSemaphore(value: 0)
-        let vault = try Vault(namespace: a.namespace, replace: { source, target in
+        let vault = try Vault(namespace: a.namespace, beforeCommit: {
             if armed.withLock({ enabled in
                 defer { enabled = false }
                 return enabled
@@ -1944,7 +1977,6 @@ final class GroupExchangeTests: XCTestCase {
                 started.yield()
                 guard resume.wait(timeout: .now() + 5) == .success else { throw URLError(.timedOut) }
             }
-            guard rename(source.path, target.path) == 0 else { throw CocoaError(.fileWriteUnknown) }
         })
         let thread = ConversationID.group(roster.id)
         let session = Session(vault: vault, relay: a.relay, camera: Camera())
@@ -2037,31 +2069,29 @@ final class GroupExchangeTests: XCTestCase {
     }
 
     // Simulate disk pressure during a camera reply with text underneath.
-    // Use a real vault and Signal queue. The snapshot write fails. The refresh after it has nothing
-    // to write, so it only fails because the iPhone locks then.
+    // Use a real vault and Signal queue. The commit fails. So does the refresh after it, which has an
+    // expired receipt to remove.
     private func interruptedWrite() async throws -> (Session, Vault, GroupAudience, SealedPhoto) {
         let (a, _, _, roster) = try await setup()
-        let full = Mutex(false), locked = Mutex(false)
-        let key = DeviceKey(account: a.namespace.uuidString, copy: { query, item in
-            locked.withLock { $0 } ? errSecInteractionNotAllowed : SecItemCopyMatching(query, item)
-        })
-        let vault = try Vault(namespace: a.namespace, deviceKey: key, replace: { source, target in
+        let full = Mutex(false), refused = Mutex(0)
+        let vault = try Vault(namespace: a.namespace, beforeCommit: {
             if full.withLock({ $0 }) {
-                locked.withLock { $0 = true }
+                refused.withLock { $0 += 1 }
                 throw CocoaError(.fileWriteOutOfSpace)
             }
-            guard rename(source.path, target.path) == 0 else { throw CocoaError(.fileWriteUnknown) }
         })
         let session = Session(vault: vault, relay: a.relay, camera: Camera())
         let thread = ConversationID.group(roster.id)
         session.path = [.conversation(thread)]
         session.active = true
+        session.typingPause = .seconds(60) // The writes are counted.
         await session.refresh()
         session.message(for: thread).wrappedValue = "On the way"
         session.capture(for: thread)
         let image = try photo()
         session.draft = try Draft(photo: image, image: PhotoCodec.render(image))
         await session.refresh()
+        try await vault.transaction { $0.receipts[.friendRequest(id: UUID())] = 1 }
         full.withLock { $0 = true }
         let queued = await session.sendGroup(.photo(image, seconds: 5, retention: .saved), expected: roster)
         XCTAssertFalse(queued)
@@ -2071,8 +2101,7 @@ final class GroupExchangeTests: XCTestCase {
         XCTAssertFalse(session.canReviewPhoto)
         XCTAssertNil(session.messageReview(for: roster.id))
         XCTAssertEqual(session.message(for: thread).wrappedValue, "")
-        XCTAssertTrue(locked.withLock { $0 })
-        locked.withLock { $0 = false }
+        XCTAssertEqual(refused.withLock { $0 }, 2, "The photo and the refresh")
         let before = try await vault.inspect { state, _ in state }
         XCTAssertTrue(before.history.isEmpty && before.groupOutbox.isEmpty && before.attachmentIDs.isEmpty)
         full.withLock { $0 = false }
@@ -2091,6 +2120,8 @@ final class GroupExchangeTests: XCTestCase {
         XCTAssertTrue(retried)
         let thread = ConversationID.group(roster.id)
         XCTAssertEqual(session.path, [.conversation(thread)])
+        // Once the chat has loaded.
+        for _ in 0..<500 where session.message(for: thread).wrappedValue.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertEqual(session.message(for: thread).wrappedValue, "On the way")
         let sent = await session.sendGroup(.text("On the way"), expected: roster)
         XCTAssertTrue(sent)
@@ -2153,7 +2184,16 @@ final class GroupExchangeTests: XCTestCase {
         session.setActive(false)
         session.leave()
         session.setActive(true)
-        await assertDiscarded(session, roster)
+        await session.refresh()
+        XCTAssertNil(session.photoReview)
+        XCTAssertNil(session.draft)
+        // The words come back with the chat, for the group as it is now.
+        let thread = ConversationID.group(roster.id)
+        session.path = [.conversation(thread)]
+        await session.refresh()
+        XCTAssertEqual(session.message(for: thread).wrappedValue, "On the way")
+        let current = try XCTUnwrap(session.destination(for: roster.id))
+        XCTAssertNil(current.change(since: try XCTUnwrap(session.messageReview(for: roster.id))))
     }
 
     private func assertDiscarded(_ session: Session, _ roster: GroupAudience) async {

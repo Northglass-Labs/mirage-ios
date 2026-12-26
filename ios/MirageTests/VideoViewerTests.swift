@@ -72,7 +72,7 @@ final class VideoViewerTests: XCTestCase {
         let files = try vault.videoFiles
         let video: SealedVideo
         if let clip {
-            video = try VideoParts.seal(file: clip.url, in: files.staging, id: UUID())
+            video = try files.sealRecording(file: clip.url, id: UUID())
         } else {
             let draft = try files.newRecording(reserving: bytes.count)
             try bytes.write(to: draft)
@@ -120,6 +120,14 @@ final class VideoViewerTests: XCTestCase {
         let viewer = Viewer(vault: vault, wall: { self.now }, monotonic: { .now }, readVideo: read)
         try await bind(viewer, vault, group: group)
         return viewer
+    }
+
+    private func contents(_ folder: URL) throws -> [String] { try FileManager.default.contentsOfDirectory(atPath: folder.path) }
+
+    /// Clear files, and the parts of videos that are being viewed.
+    private func leftovers(_ vault: Vault) throws -> [String] {
+        let files = try vault.videoFiles
+        return try contents(files.scratch) + contents(files.viewing)
     }
 
     private func waitFor(_ condition: () -> Bool) async throws {
@@ -200,7 +208,7 @@ final class VideoViewerTests: XCTestCase {
         let vault = try Vault(namespace: namespace)
         let clip = try await Self.movie(vault.videoFiles)
         defer { clip.discard() }
-        let id = try await seed(vault, .once, .loop, group: true, clip: clip, openToken: UUID())
+        let id = try await seed(vault, .replay, .loop, group: true, clip: clip, openToken: UUID())
         let viewer = try await viewer(vault, group: true)
         defer { viewer.leaveConversation() }
         try await viewer.openVideo(id, now: now)
@@ -228,7 +236,7 @@ final class VideoViewerTests: XCTestCase {
         let vault = try Vault(namespace: namespace)
         let clip = try await Self.movie(vault.videoFiles)
         defer { clip.discard() }
-        let invalid = try await seed(vault, .once, clip: clip, durationMS: 1_000, openToken: UUID())
+        let invalid = try await seed(vault, .replay, clip: clip, durationMS: 1_000, openToken: UUID())
         let cancelled = try await seed(vault, .replay, .loop, clip: clip, openToken: UUID())
         let valid = try await seed(vault, .saved, .loop, clip: clip, openToken: UUID())
         let viewer = try await viewer(vault)
@@ -311,14 +319,13 @@ final class VideoViewerTests: XCTestCase {
         if case .success = await response.result { XCTFail("Cancelled load returned bytes") }
         XCTAssertEqual(callbacks, 0)
         XCTAssertNil(player.layer.player)
-        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: vault.videoFiles.scratch.path), [])
+        XCTAssertEqual(try leftovers(vault), [])
     }
 
     func testFailedSpendLeavesNoVolatileGrantOrTemporaryLinks() async throws {
         let failing = Mutex(false)
-        let vault = try Vault(namespace: namespace, replace: { source, target in
+        let vault = try Vault(namespace: namespace, beforeCommit: {
             if failing.withLock({ $0 }) { throw CocoaError(.fileWriteOutOfSpace) }
-            guard rename(source.path, target.path) == 0 else { throw CocoaError(.fileWriteUnknown) }
         })
         let id = try await seed(vault, .replay)
         let viewer = try await viewer(vault)
@@ -329,7 +336,7 @@ final class VideoViewerTests: XCTestCase {
         } catch CocoaError.fileWriteOutOfSpace {}
         XCTAssertFalse(viewer.isPresenting)
         XCTAssertNil(viewer.replayID)
-        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: vault.videoFiles.scratch.path), [])
+        XCTAssertEqual(try leftovers(vault), [])
         let state = try await vault.inspect { state, _ in state }
         XCTAssertNotNil(state.videos[id])
         XCTAssertEqual(state.history[id]?.isUnread, true)
@@ -342,7 +349,7 @@ final class VideoViewerTests: XCTestCase {
         let vault = try Vault(namespace: namespace)
         let stride = 4 * 1024 * 1024 - 28
         let bytes = Data(repeating: 1, count: stride) + Data(repeating: 2, count: stride) + Data([3])
-        let id = try await seed(vault, .once, bytes: bytes)
+        let id = try await seed(vault, .replay, bytes: bytes)
         let reads = Mutex<[Int64]>([])
         let viewer = try await viewer(vault) { range, sealed, root in
             reads.withLock { $0.append(range.lowerBound) }
@@ -430,7 +437,42 @@ final class VideoViewerTests: XCTestCase {
             }
         }
         clip.discard()
-        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: vault.videoFiles.scratch.path), [])
+        XCTAssertEqual(try leftovers(vault), [])
+    }
+
+    /// With an App Group, the store and the clear files are in two containers. iOS may refuse a hard link from one into
+    /// the other, so the parts of a video that is being viewed stay in the store.
+    func testALimitedVideoOpensWhenClearFilesAreKeptElsewhere() async throws {
+        let location = StoreLocation(directory: StoreLocation.namespace(namespace).directory, keychainGroup: "group.example")
+        // The simulator has no such group, so the key is the app's own.
+        let key = DeviceKey(account: namespace.uuidString)
+        let vault = try Vault(location: location, deviceKey: key, moving: nil), files = try vault.videoFiles
+        defer { try? FileManager.default.removeItem(at: files.scratch) }
+        XCTAssertFalse(files.scratch.path.hasPrefix(location.directory.path))
+        let clip = try await Self.movie(files), recording = clip.url.lastPathComponent
+        XCTAssertEqual(try contents(files.scratch), [recording])
+        let ids = [try await seed(vault, .replay, clip: clip), try await seed(vault, .replay, clip: clip)]
+        let viewer = try await viewer(vault)
+        for id in ids {
+            try await viewer.openVideo(id, now: now)
+            let player = try XCTUnwrap(viewer.video)
+            await player.play()
+            XCTAssertNotNil(player.layer.player)
+            XCTAssertEqual(try contents(files.scratch), [recording], "Only clear files")
+            XCTAssertTrue(try contents(files.viewing).contains(id.uuidString))
+            XCTAssertFalse(try contents(files.committed).contains(id.uuidString))
+            viewer.dismiss()
+        }
+        try viewer.replayVideo(ids[0])
+        let replay = try XCTUnwrap(viewer.video)
+        await replay.play()
+        XCTAssertNotNil(replay.layer.player)
+        viewer.dismiss()
+        XCTAssertEqual(try contents(files.viewing), [ids[1].uuidString], "Its replay is unused")
+        // As after a crash.
+        _ = try Vault(location: location, deviceKey: key, moving: nil)
+        XCTAssertEqual(try leftovers(vault), [])
+        XCTAssertEqual(try contents(files.root).sorted(), ["committed", "staging", "viewing"])
     }
 
     // What you have sent or seen shows its first frame in the chat. Nothing else may.
@@ -440,16 +482,15 @@ final class VideoViewerTests: XCTestCase {
         for group in [false, true] {
             let thread = group ? ConversationID.group(author.id) : .direct(author.id)
             let saved = try await seed(vault, .saved, group: group, clip: clip)
-            let once = try await seed(vault, .once, group: group, clip: clip)
+            let limited = try await seed(vault, .replay, group: group, clip: clip)
             let viewer = try await viewer(vault, group: group)
-            for id in [saved, once] {
+            for id in [saved, limited] {
                 let early = try? await viewer.frame(of: id, in: thread)
                 XCTAssertNil(early, "It still waits to be opened")
             }
             try await viewer.openVideo(saved, now: now)
             viewer.dismiss()
-            let scratch = try await vault.videoFiles.scratch.path
-            let before = try FileManager.default.contentsOfDirectory(atPath: scratch)
+            let before = try leftovers(vault)
             let frame = try await viewer.frame(of: saved, in: thread)
             XCTAssertGreaterThan(frame.height, frame.width, "Upright, as it was held")
             XCTAssertLessThanOrEqual(frame.height, 768)
@@ -457,7 +498,7 @@ final class VideoViewerTests: XCTestCase {
             XCTAssertNotNil(state.videos[saved], "Looking doesn't use it up")
             let other = try? await viewer.frame(of: saved, in: group ? .direct(author.id) : .group(author.id))
             XCTAssertNil(other)
-            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: scratch), before, "Never written out")
+            XCTAssertEqual(try leftovers(vault), before, "Never written out")
             now += 301
             let expired = try? await viewer.frame(of: saved, in: thread)
             XCTAssertNil(expired)
@@ -570,7 +611,7 @@ final class VideoViewerTests: XCTestCase {
     func testReleasingViewerRetiresRetainedLayer() async throws {
         let vault = try Vault(namespace: namespace)
         let clip = try await Self.movie(vault.videoFiles)
-        let id = try await seed(vault, .once, .loop, clip: clip)
+        let id = try await seed(vault, .replay, .loop, clip: clip)
         var owner: Viewer? = try await viewer(vault)
         try await owner?.openVideo(id, now: now)
         let player = try XCTUnwrap(owner?.video)
@@ -610,7 +651,7 @@ final class VideoViewerTests: XCTestCase {
         XCTAssertNil(spent)
         try await next.openVideo(saved, now: now)
         next.dismiss()
-        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: vault.videoFiles.scratch.path), [])
+        XCTAssertEqual(try leftovers(vault), [])
     }
 
     func testThreadChangeInterruptionAndSingleReplay() async throws {
@@ -636,6 +677,61 @@ final class VideoViewerTests: XCTestCase {
         XCTAssertFalse(viewer.isPresenting)
         XCTAssertNil(viewer.replayID)
         XCTAssertThrowsError(try viewer.replayVideo())
+    }
+
+    func testAnUnusedReplayOfAVideoOutlastsAGlanceAway() async throws {
+        let vault = try Vault(namespace: namespace)
+        let id = try await seed(vault, .replay)
+        let session = try await chats(vault), viewer = session.viewer
+        session.path = [.conversation(author.id)]
+        await session.refresh()
+        try await viewer.openVideo(id, now: now)
+        viewer.dismiss()
+        for leaves in [false, true] {
+            session.setActive(false)
+            XCTAssertThrowsError(try viewer.replayVideo(id), "Nothing opens without the focus")
+            if leaves { session.leave() }
+            session.active = true // Without a sync.
+            viewer.setActive(true)
+            await session.refresh()
+            XCTAssertEqual(viewer.replayIDs, leaves ? [] : [id])
+        }
+        XCTAssertEqual(try leftovers(vault), [])
+    }
+
+    func testAVideoThatIsSpentAsTheFocusGoesCanStillBeReplayed() async throws {
+        let late = Mutex<(@MainActor @Sendable () -> Void)?>(nil)
+        let vault = try Vault(namespace: namespace, beforeCommit: {
+            guard let change = late.withLock({ change in
+                defer { change = nil }
+                return change
+            }) else { return }
+            DispatchQueue.main.sync { MainActor.assumeIsolated(change) }
+        })
+        let session = try await chats(vault), viewer = session.viewer
+        session.path = [.conversation(author.id)]
+        for leaves in [false, true] {
+            let id = try await seed(vault, .replay)
+            await session.refresh()
+            late.withLock {
+                $0 = {
+                    session.setActive(false)
+                    if leaves { session.leave() }
+                }
+            }
+            do {
+                try await viewer.openVideo(id, now: now)
+                XCTFail("Nothing opens without the focus")
+            } catch { XCTAssertEqual(error as? Viewer.Failure, .spent) }
+            session.active = true // Without a sync.
+            viewer.setActive(true)
+            await session.refresh()
+            XCTAssertEqual(viewer.replayIDs, leaves ? [] : [id])
+            if !leaves { try viewer.replayVideo(id) }
+            viewer.dismiss()
+            XCTAssertThrowsError(try viewer.replayVideo(id))
+        }
+        XCTAssertEqual(try leftovers(vault), [])
     }
 
     // The real surface plays them. Only a tap or the end of a video moves on.
@@ -674,8 +770,7 @@ final class VideoViewerTests: XCTestCase {
         session.viewer.dismiss()
         NotificationCenter.default.post(name: AVAudioSession.interruptionNotification, object: AVAudioSession.sharedInstance())
         XCTAssertEqual(session.viewer.replayIDs, [])
-        let links = try FileManager.default.contentsOfDirectory(atPath: vault.videoFiles.scratch.path)
-        XCTAssertFalse(links.contains { $0 == first.uuidString || $0 == second.uuidString })
+        XCTAssertEqual(try contents(vault.videoFiles.viewing), [])
     }
 
     private func chats(_ vault: Vault) async throws -> Session {
@@ -701,7 +796,7 @@ final class VideoViewerTests: XCTestCase {
 
     func testAirPlaySpendsNoVideo() async throws {
         let vault = try Vault(namespace: namespace)
-        let first = try await seed(vault, .once), second = try await seed(vault, .replay)
+        let first = try await seed(vault, .replay), second = try await seed(vault, .replay)
         let session = try await chats(vault)
         session.viewer.usesAirPlay = { true }
         session.openSnaps(in: .direct(author.id))
@@ -727,8 +822,8 @@ final class VideoViewerTests: XCTestCase {
     func testAFailedVideoEndsTheSequence() async throws {
         let vault = try Vault(namespace: namespace)
         let clip = try await Self.movie(vault.videoFiles)
-        _ = try await seed(vault, .once, clip: clip, durationMS: 1_000)
-        let second = try await seed(vault, .once, clip: clip, durationMS: 1_000, issuedAt: 1_001_000)
+        _ = try await seed(vault, .replay, clip: clip, durationMS: 1_000)
+        let second = try await seed(vault, .replay, clip: clip, durationMS: 1_000, issuedAt: 1_001_000)
         let session = try await chats(vault)
         let window = try mount(session)
         defer { window.isHidden = true }
@@ -742,15 +837,14 @@ final class VideoViewerTests: XCTestCase {
 
     func testAudioInterruptionWhileOpeningEndsTheSequence() async throws {
         let armed = Mutex(false)
-        let vault = try Vault(namespace: namespace, replace: { source, target in
+        let vault = try Vault(namespace: namespace, beforeCommit: {
             if armed.withLock({ $0 }) {
                 NotificationCenter.default.post(name: AVAudioSession.interruptionNotification,
                                                 object: AVAudioSession.sharedInstance())
             }
-            guard rename(source.path, target.path) == 0 else { throw CocoaError(.fileWriteUnknown) }
         })
-        _ = try await seed(vault, .once)
-        let second = try await seed(vault, .once, issuedAt: 1_001_000)
+        _ = try await seed(vault, .replay)
+        let second = try await seed(vault, .replay, issuedAt: 1_001_000)
         let session = try await chats(vault)
         armed.withLock { $0 = true }
         session.openSnaps(in: .direct(author.id))
@@ -788,8 +882,8 @@ final class VideoViewerTests: XCTestCase {
 
     func testAVideoWithoutAFrameFails() async throws {
         let vault = try Vault(namespace: namespace)
-        _ = try await seed(vault, .once)
-        let second = try await seed(vault, .once, issuedAt: 1_001_000)
+        _ = try await seed(vault, .replay)
+        let second = try await seed(vault, .replay, issuedAt: 1_001_000)
         let session = try await chats(vault)
         session.viewer.frameTimeout = .milliseconds(200)
         session.openSnaps(in: .direct(author.id))
@@ -803,8 +897,8 @@ final class VideoViewerTests: XCTestCase {
     func testCloseLetsASpentVideoAppearFirst() async throws {
         let vault = try Vault(namespace: namespace)
         let clip = try await Self.movie(vault.videoFiles)
-        let first = try await seed(vault, .once, .loop, clip: clip, durationMS: clip.durationMS)
-        let second = try await seed(vault, .once, .loop, clip: clip, durationMS: clip.durationMS, issuedAt: 1_001_000)
+        let first = try await seed(vault, .replay, .loop, clip: clip, durationMS: clip.durationMS)
+        let second = try await seed(vault, .replay, .loop, clip: clip, durationMS: clip.durationMS, issuedAt: 1_001_000)
         let session = try await chats(vault), viewer = session.viewer
         for chat in [false, true] {
             if chat {
@@ -842,7 +936,7 @@ final class VideoViewerTests: XCTestCase {
 
     func testASecondCloseLeavesAStuckVideo() async throws {
         let vault = try Vault(namespace: namespace)
-        for second in 0..<3 { _ = try await seed(vault, .once, issuedAt: 1_000_000 + Int64(second) * 1_000) }
+        for second in 0..<3 { _ = try await seed(vault, .replay, issuedAt: 1_000_000 + Int64(second) * 1_000) }
         let session = try await chats(vault)
         session.openSnaps(in: .direct(author.id))
         try await waitFor { session.viewer.isWaitingForFrame }
@@ -875,8 +969,8 @@ final class VideoViewerTests: XCTestCase {
     func testTheFirstFrameLimitCountsOnlyTimeWithoutProgress() async throws {
         let vault = try Vault(namespace: namespace)
         let clip = try await Self.movie(vault.videoFiles)
-        let first = try await seed(vault, .once, .loop, clip: clip, durationMS: clip.durationMS)
-        let second = try await seed(vault, .once, .loop, clip: clip, durationMS: clip.durationMS)
+        let first = try await seed(vault, .replay, .loop, clip: clip, durationMS: clip.durationMS)
+        let second = try await seed(vault, .replay, .loop, clip: clip, durationMS: clip.durationMS)
         let viewer = try await viewer(vault)
         viewer.frameTimeout = .milliseconds(400)
         try await viewer.openVideo(first, now: now)
@@ -900,7 +994,7 @@ final class VideoViewerTests: XCTestCase {
     func testBytesDoNotExtendTheWaitOnceAVideoCanPlay() async throws {
         let vault = try Vault(namespace: namespace)
         let clip = try await Self.movie(vault.videoFiles)
-        let id = try await seed(vault, .once, .loop, clip: clip, durationMS: clip.durationMS)
+        let id = try await seed(vault, .replay, .loop, clip: clip, durationMS: clip.durationMS)
         let viewer = try await viewer(vault)
         try await viewer.openVideo(id, now: now)
         let player = try XCTUnwrap(viewer.video), loader = player.loader
@@ -920,7 +1014,7 @@ final class VideoViewerTests: XCTestCase {
     func testInterruptingAWatchedVideoSaysThatPlaybackStopped() async throws {
         let vault = try Vault(namespace: namespace)
         let clip = try await Self.movie(vault.videoFiles)
-        _ = try await seed(vault, .once, .loop, clip: clip, durationMS: clip.durationMS)
+        _ = try await seed(vault, .replay, .loop, clip: clip, durationMS: clip.durationMS)
         let session = try await chats(vault)
         let window = try mount(session)
         defer { window.isHidden = true }
@@ -933,8 +1027,8 @@ final class VideoViewerTests: XCTestCase {
 
     func testAudioInterruptionEndsASequence() async throws {
         let vault = try Vault(namespace: namespace)
-        _ = try await seed(vault, .once)
-        _ = try await seed(vault, .once)
+        _ = try await seed(vault, .replay)
+        _ = try await seed(vault, .replay)
         let relay = try Relay(base: URL(string: "https://fixture.invalid")!) { _ in throw URLError(.badURL) }
         let session = Session(vault: vault, relay: relay, camera: Camera(), wall: { self.now })
         session.page = .chats
@@ -961,7 +1055,7 @@ final class VideoViewerTests: XCTestCase {
         try await viewer.sweep()
         XCTAssertNil(viewer.replayID)
         XCTAssertThrowsError(try viewer.replayVideo())
-        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: vault.videoFiles.scratch.path), [])
+        XCTAssertEqual(try leftovers(vault), [])
     }
 
     func testRevocationAndBlockedDeletion() async throws {

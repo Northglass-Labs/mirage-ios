@@ -75,7 +75,7 @@ final class PairingTests: XCTestCase {
 
     override func tearDown() async throws {
         for id in namespaces {
-            SecItemDelete([kSecClass: kSecClassGenericPassword, kSecAttrService: "Mirage.Vault",
+            SecItemDelete([kSecClass: kSecClassGenericPassword, kSecAttrService: "Mirage.Store",
                            kSecAttrAccount: id.uuidString] as CFDictionary)
             try? FileManager.default.removeItem(at: URL.applicationSupportDirectory.appending(path: id.uuidString))
         }
@@ -182,8 +182,7 @@ final class PairingTests: XCTestCase {
         try await alice.verify(b, proof: .number(number))
         let other = try SignalEngine(id: b.id, records: SignalRecords(), pins: [:]).bootstrap()
         let card = Card(id: b.id, identityKey: other.identityKey)
-        let folder = URL.applicationSupportDirectory.appending(path: try XCTUnwrap(namespaces.first).uuidString)
-        let before = try Data(contentsOf: folder.appending(path: "snapshot"))
+        let stored = try StoredVault(XCTUnwrap(namespaces.first)), before = try stored.counter()
         let attempts: [(String, () async throws -> Void)] = [
             ("number", { _ = try await alice.fingerprint(for: card) }),
             ("scan", { try await alice.addFriend(card, name: "Bob") }),
@@ -194,8 +193,7 @@ final class PairingTests: XCTestCase {
                 try await attempt()
                 XCTFail("Took another key for a friend: \(name)")
             } catch Pairing.Failure.identityChanged {}
-            // Every commit seals the vault anew.
-            XCTAssertEqual(try Data(contentsOf: folder.appending(path: "snapshot")), before, name)
+            XCTAssertEqual(try stored.counter(), before, name)
         }
         let known = try await alice.fingerprint(for: b).number
         XCTAssertEqual(known, number)

@@ -35,7 +35,7 @@ final class SaveNoticeTests: XCTestCase {
             .jpegData(withCompressionQuality: 1) { $0.fill(CGRect(x: 0, y: 0, width: 4, height: 4)) })
     }
 
-    /// B holds a photo that A sent as Save in chat, and knows that A has Build 7.
+    /// B holds a photo that A sent into the chat, and knows that A has Build 7.
     private func friends() async throws -> (GroupPhone, GroupPhone, UUID) {
         let all = try await phones()
         let (a, b) = (all[0], all[1])
@@ -211,7 +211,7 @@ final class SaveNoticeTests: XCTestCase {
 
     func testOnlySaveInChatMediaCanBeSaved() async throws {
         let (a, b, _) = try await friends()
-        for (retention, seconds) in [(Retention.once, nil), (.replay, nil), (.saved, 5)] as [(Retention, Int?)] {
+        for (retention, seconds) in [(.replay, nil), (.saved, 5)] as [(Retention, Int?)] {
             _ = try await a.exchange.send(photo(), to: b.id, seconds: seconds, retention: retention, expectedPolicy: .initial)
         }
         _ = try await a.exchange.sendText("Hello", to: b.id, expectedPolicy: .initial)
@@ -221,7 +221,7 @@ final class SaveNoticeTests: XCTestCase {
         for phone in [a, b] {
             var state = try await phone.state()
             let peer = phone.id == a.id ? b.id : a.id
-            for retention in [Retention.once, .saved] {
+            for retention in Retention.allCases {
                 let id = UUID(), message = UUID(), policy: ChatPolicy? = retention == .saved ? .initial : nil
                 state.record(.video(retention: retention, playback: .once, durationMS: 3_000), id: id, peer: peer,
                              issuedAt: now, outgoing: phone.id == a.id, policy: policy,
@@ -231,7 +231,7 @@ final class SaveNoticeTests: XCTestCase {
                     messageID: message, deliveryID: UUID(), issuedAt: now, expiresAt: now + Snap.lifetimeMilliseconds,
                     quality: .uhd30, hasAudio: true, durationMS: 3_000, retention: retention, playback: .once, policy: policy)
             }
-            XCTAssertEqual(state.history.count, 8)
+            XCTAssertEqual(state.history.count, 7)
             for item in state.history.values {
                 let expected: Bool = switch item.content {
                 case .photo(.saved, _), .video(.saved, _, _): true
@@ -290,9 +290,7 @@ final class SaveNoticeTests: XCTestCase {
     // Build 6 kept no message ID for a direct item. It still gets the reason any other old item gets.
     func testDirectMediaReceivedOnBuild6SaysWhyItCannotBeSaved() async throws {
         let (a, b, message) = try await friends()
-        for retention in [Retention.once, .replay] {
-            _ = try await a.exchange.send(photo(), to: b.id, seconds: nil, retention: retention, expectedPolicy: .initial)
-        }
+        _ = try await a.exchange.send(photo(), to: b.id, seconds: nil, retention: .replay, expectedPolicy: .initial)
         for phone in [a, b] { try await phone.sync() }
         let id = try await item(b, message).id, now = Date()
         var state = try await b.state()
@@ -305,7 +303,7 @@ final class SaveNoticeTests: XCTestCase {
             messageID: UUID(), deliveryID: UUID(), issuedAt: issued, expiresAt: issued + Snap.lifetimeMilliseconds,
             quality: .uhd30, hasAudio: true, durationMS: 3_000, retention: .saved, playback: .once, policy: .initial)
         state = try state.without(["directMessage", "directGeneration", "takesSaveNotices", "build7Peers"])
-        XCTAssertEqual(state.history.count, 4)
+        XCTAssertEqual(state.history.count, 3)
         for known in [false, true] {
             if known { state.build7Peers = [a.id] }
             for item in state.history.values {
@@ -453,7 +451,7 @@ final class SaveNoticeTests: XCTestCase {
             try await b.sync()
         }
         let received = try await b.state().inbox
-        XCTAssertEqual(received.count, 6)
+        XCTAssertEqual(received.count, 4)
         for request in await mail.requests { XCTAssertNil(request.range(of: Data("takesSaveNotices".utf8))) }
     }
 
@@ -1263,7 +1261,7 @@ final class SaveNoticeTests: XCTestCase {
 
     func testFalseNoticesChangeNothing() async throws {
         let (a, b, message) = try await friends()
-        let once = try await a.exchange.send(photo(), to: b.id, seconds: nil, retention: .once)
+        let limited = try await a.exchange.send(photo(), to: b.id, seconds: nil, retention: .replay)
         let text = try await a.exchange.sendText("Hello", to: b.id, expectedPolicy: .initial)
         let theirs = try await b.exchange.send(photo(), to: a.id, seconds: nil, retention: .saved, expectedPolicy: .initial)
         for phone in [a, b, a] { try await phone.sync() }
@@ -1271,7 +1269,7 @@ final class SaveNoticeTests: XCTestCase {
         func claim(_ message: UUID, author: UUID? = nil, _ kind: SavedKind = .photo) -> ChatEvent.Kind {
             .saved(notice: notice, ItemReference(author: author ?? a.id, message: message), kind)
         }
-        let claims = [event(claim(UUID()), from: b.id, to: a.id), event(claim(once), from: b.id, to: a.id),
+        let claims = [event(claim(UUID()), from: b.id, to: a.id), event(claim(limited), from: b.id, to: a.id),
                       event(claim(text), from: b.id, to: a.id), event(claim(message, .video), from: b.id, to: a.id),
                       event(claim(message, author: b.id), from: b.id, to: a.id), event(claim(theirs, author: b.id), from: b.id, to: a.id),
                       event(claim(theirs), from: b.id, to: a.id), event(claim(message), from: b.id, to: a.id, group: UUID()),
@@ -1397,9 +1395,7 @@ final class SaveNoticeTests: XCTestCase {
 
     func testWhatRemainsOfASentPhotoIsNotItsContent() async throws {
         let (a, b, message) = try await friends()
-        for retention in [Retention.once, .replay] {
-            _ = try await a.exchange.send(self.photo(), to: b.id, seconds: nil, retention: retention)
-        }
+        _ = try await a.exchange.send(self.photo(), to: b.id, seconds: nil, retention: .replay)
         var state = try await a.state()
         let photo = try await item(a, message)
         _ = state.sweepPhotos(at: try XCTUnwrap(photo.deadline))

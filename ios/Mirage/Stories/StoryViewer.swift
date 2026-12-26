@@ -27,7 +27,7 @@ private struct StoryScreen: ViewModifier {
     }
 }
 
-/// Right goes on, left goes back, holding pauses.
+/// Right goes on, left goes back, holding pauses. A drag downward closes, which the zoom brings with it.
 struct StoryViewer: View {
     @Environment(Session.self) private var session
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -54,7 +54,11 @@ struct StoryViewer: View {
             Color.black.ignoresSafeArea()
             if let item = player.item {
                 picture(item).ignoresSafeArea().ignoresSafeArea(.keyboard)
-                touches.ignoresSafeArea(.keyboard)
+                Group {
+                    // Under the buttons and the field, which need their own touches.
+                    if reduceMotion { touches.dragsToClose(follows: false) { player.close() } } else { touches }
+                }
+                .ignoresSafeArea(.keyboard)
                 VStack(spacing: 0) {
                     top(item)
                     Spacer()
@@ -64,6 +68,8 @@ struct StoryViewer: View {
             }
         }
         .foregroundStyle(.white)
+        // The zoom's own drag moves the story whatever this setting says.
+        .interactiveDismissDisabled(reduceMotion)
         .accessibilityAction(.escape) { player.close() }
         .onChange(of: typing) { if typing { player.pause(.typing) } else { player.resume(.typing) } }
         .onChange(of: showsViewers || deleting != nil) { _, covered in
@@ -304,7 +310,8 @@ struct StoryViewersView: View {
                     Spacer(minLength: 8)
                     if viewer.hearted { Image(systemName: "heart.fill").foregroundStyle(Color.glow).accessibilityLabel("Heart") }
                     if let watched = viewer.watched {
-                        Text(MessageTime.age(watched, now: .now)).font(.subheadline).foregroundStyle(Color.muted).monospacedDigit()
+                        TimelineView(.periodic(from: watched, by: 60)) { Text(MessageTime.age(watched, now: $0.date)) }
+                            .font(.subheadline).foregroundStyle(Color.muted).monospacedDigit()
                     }
                 }
                 .accessibilityElement(children: .combine)

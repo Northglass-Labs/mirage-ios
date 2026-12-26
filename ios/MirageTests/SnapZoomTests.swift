@@ -30,9 +30,9 @@ final class SnapZoomTests: XCTestCase {
         try? FileManager.default.removeItem(at: URL.applicationSupportDirectory.appending(path: namespace.uuidString))
     }
 
-    private func wait(_ reason: String, file: StaticString = #filePath, line: UInt = #line,
+    private func wait(_ reason: String, within limit: Duration = .seconds(10), file: StaticString = #filePath, line: UInt = #line,
                       until done: () throws -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(10)
+        let deadline = ContinuousClock.now + limit
         while try !done() {
             guard ContinuousClock.now < deadline else {
                 XCTFail("Timed out: \(reason)", file: file, line: line)
@@ -335,13 +335,13 @@ final class SnapZoomTests: XCTestCase {
 
     func testWhateverOpensNextTakesTheReturningPictureAway() async throws {
         let vault = try Vault(namespace: namespace), id = try await photo(in: vault)
-        let once = try await photo(in: vault, .once), again = try await photo(in: vault, .replay), session = try await session(vault)
+        let other = try await photo(in: vault, .replay), again = try await photo(in: vault, .replay), session = try await session(vault)
         session.zoom.flight = 60
         session.openSnap(again, in: chat)
         try await wait("the snap") { session.viewer.isPresenting }
         session.closeSnap()
         let ways: [(String, UUID, () -> Void)] = [
-            ("a snap without a thumbnail", once, { [chat] in session.openSnap(once, in: chat) }),
+            ("a snap without a thumbnail", other, { [chat] in session.openSnap(other, in: chat) }),
             ("a replay", again, { session.replay(again, video: false) })
         ]
         for (name, next, act) in ways {
@@ -427,8 +427,25 @@ final class SnapZoomTests: XCTestCase {
         return changed
     }
 
+    private func bar(in view: UIView) -> UINavigationBar? {
+        view as? UINavigationBar ?? view.subviews.lazy.compactMap { self.bar(in: $0) }.first
+    }
+
     private func screen(_ view: UIView) throws -> [UInt8] {
         try pixels(of: view, in: CGRect(x: 0, y: 0, width: view.bounds.width.rounded(), height: view.bounds.height.rounded()))
+    }
+
+    /// The screen once nothing on it moves by itself. With messages behind the bar, the system gives the glass of its
+    /// buttons a stronger shadow, and fades that in for most of a second after the chat has appeared.
+    private func stillScreen(_ view: UIView) async throws -> [UInt8] {
+        var picture = try screen(view), since = ContinuousClock.now
+        try await wait("a screen that stands still") {
+            let next = try screen(view)
+            if next != picture { (picture, since) = (next, .now) }
+            // The shadow starts late, and the screen is still before that too, but never for this long.
+            return ContinuousClock.now - since > .milliseconds(500)
+        }
+        return picture
     }
 
     /// Nothing may appear over the bar or the message field when a photo leaves, nor vanish there when it is back.
@@ -438,20 +455,27 @@ final class SnapZoomTests: XCTestCase {
         for (name, edge) in [("the bar", \CGRect.minY), ("the message field", \CGRect.maxY)] {
             let (session, view) = try await chatWithSnap(in: vault)
             try await wait("the thumbnail") { try session.zoom.spot(of: id) != nil && red(in: view) != nil }
-            let list = try XCTUnwrap(session.zoom.spot(of: id)).list
-            XCTAssertEqual(list.minY, view.safeAreaInsets.top + 54, accuracy: 1, "Below the bar")
+            let list = try XCTUnwrap(session.zoom.spot(of: id)).list, bar = try XCTUnwrap(bar(in: view))
+            XCTAssertEqual(list.minY, bar.convert(bar.bounds, to: view).maxY, accuracy: 1, "Below the bar")
             XCTAssertEqual(list.maxY, camera(in: view).y - 31, accuracy: 1, "Above the message field")
             try await scroll(id, to: list[keyPath: edge], in: view, session)
             let spot = try XCTUnwrap(session.zoom.spot(of: id)), seen = spot.frame.intersection(spot.list)
             XCTAssertEqual(seen.height, 109, accuracy: 1, name)
-            // The other edge is left out: the system's glass follows what the list moves under it, a little later.
-            let area = edge == \.minY ? CGRect(x: 0, y: 0, width: view.bounds.width, height: list.maxY)
-                : CGRect(x: 0, y: list.minY, width: view.bounds.width, height: view.bounds.height - list.minY)
-            let before = try screen(view)
+            // The other edge is left out: the system's glass follows what the list moves under it, a little later. So is
+            // the bar before iOS 26. What is behind it shines through, and that light goes and comes with the photo.
+            let hasSolidBar = if #available(iOS 26, *) { true } else { false }
+            let top = edge == \.minY && hasSolidBar ? 0 : list.minY, bottom = edge == \.minY ? list.maxY : view.bounds.height
+            let area = CGRect(x: 0, y: top, width: view.bounds.width, height: bottom - top)
+            let before = try await stillScreen(view)
             try await Touches.tap(CGPoint(x: seen.midX, y: seen.midY), in: XCTUnwrap(window))
             try await wait("the photo") { session.viewer.isPresenting }
-            var changed = try changes(from: before, to: screen(view), in: area, except: seen.insetBy(dx: -6, dy: -6).intersection(list))
+            // iOS 18 draws it with one of the next frames.
+            try await Task.sleep(for: .milliseconds(100))
+            let place = seen.insetBy(dx: -6, dy: -6).intersection(list)
+            var changed = try changes(from: before, to: screen(view), in: area, except: place)
             XCTAssertTrue(changed.isNull, "Lifted from behind \(name), it changed \(changed)")
+            let lifted = try XCTUnwrap(red(in: view), name)
+            XCTAssertTrue(place.integral.contains(lifted), "Lifted from behind \(name), it is at \(lifted)")
 
             // The list moves while the photo is open.
             try await scroll(id, to: list[keyPath: edge] + (edge == \.minY ? -30 : 30), in: view, session)
@@ -460,12 +484,12 @@ final class SnapZoomTests: XCTestCase {
             session.closeSnap()
             // It is there at once, and stays.
             session.zoom.flight = 0.01
-            try await wait("the photo in its row") { try red(in: view).map { abs($0.width - 168) < 2 } ?? false }
+            let landed = try await stillScreen(view)
             XCTAssertNotNil(session.zoom.leaving)
             assertEqual(try red(in: view), left, within: 1.5, "Back behind \(name)")
-            let landed = try screen(view)
             session.zoom.drop()
-            changed = try changes(from: landed, to: screen(view), in: area, except: left)
+            // Its border comes back with it, and half of that is outside it.
+            changed = try await changes(from: landed, to: stillScreen(view), in: area, except: left.insetBy(dx: -1, dy: -1).intersection(list))
             XCTAssertTrue(changed.isNull, "Landed behind \(name), it changed \(changed)")
             session.leave()
             window?.isHidden = true
@@ -477,7 +501,7 @@ final class SnapZoomTests: XCTestCase {
     /// The second tap of a double tap comes while the picture still covers what is below.
     func testNothingUnderTheReturningPictureTakesATouch() async throws {
         let vault = try Vault(namespace: namespace)
-        let id = try await photo(in: vault), snap = try await photo(in: vault, .once, at: 1_001_000)
+        let id = try await photo(in: vault), snap = try await photo(in: vault, .replay, at: 1_001_000)
         let places: [(String, (CGRect, UIView) throws -> CGPoint, (Session, UIView) -> Bool)] = [
             ("the message field", { [self] in CGPoint(x: 200, y: camera(in: $1).y) }, { [self] in hasKeyboard($1) }),
             ("the camera", { [self] in camera(in: $1) }, { session, _ in session.path.count > 1 }),
@@ -547,21 +571,21 @@ final class SnapZoomTests: XCTestCase {
         try await wait("the photo") { session.viewer.isPresenting }
         session.closeSnap()
         XCTAssertNotNil(try red(in: view))
-        try await Touches.drag(swipe, in: XCTUnwrap(window))
+        try await Touches.drag(swipe, fromEdge: true, in: XCTUnwrap(window))
         // As long as the chat would take to leave.
         try await Task.sleep(for: .milliseconds(600))
         XCTAssertNotNil(session.zoom.leaving)
         XCTAssertEqual(session.path, [.conversation(chat)])
         session.zoom.drop()
-        _ = try red(in: view)
-        try await Touches.drag(swipe, in: XCTUnwrap(window))
+        try await wait("the thumbnail again") { try red(in: view).map { $0.width < 200 } ?? false }
+        try await Touches.drag(swipe, fromEdge: true, in: XCTUnwrap(window))
         try await wait("the way back") { session.path.isEmpty }
         session.leave()
     }
 
     func testTheChatKeepsItsLookAndTakesNoTouchWhileAPictureGrows() async throws {
         let vault = try Vault(namespace: namespace)
-        let id = try await photo(in: vault), snap = try await photo(in: vault, .once, at: 1_001_000)
+        let id = try await photo(in: vault), snap = try await photo(in: vault, .replay, at: 1_001_000)
         let (session, view) = try await chatWithSnap(in: vault)
         try await wait("the thumbnail") { try session.zoom.spot(of: id) != nil && red(in: view) != nil }
         let row = try XCTUnwrap(session.zoom.spot(of: id)).frame, below = try snapRow(below: row, in: view)
@@ -632,10 +656,19 @@ final class SnapZoomTests: XCTestCase {
     /// The cover goes over the window at once, but iOS can take its picture of the app after that.
     func testNothingOfThePictureIsLeftUnderThePrivacyCover() async throws {
         let vault = try Vault(namespace: namespace)
+        var ids: [UUID] = []
         for returning in [false, true] {
+            let name = returning ? "On its way back" : "On its way out"
             let id = try await photo(in: vault), session = try await session(vault), view = try show(session)
+            ids.append(id)
             session.zoom.flight = 60
-            try await wait("the thumbnail") { try session.zoom.spot(of: id) != nil && red(in: view) != nil }
+            var rows = CGRect.null
+            try await wait("the thumbnails") {
+                let spots = ids.compactMap { session.zoom.spot(of: $0)?.frame }
+                rows = spots.reduce(.null) { $0.union($1) }
+                guard spots.count == ids.count, let red = try red(in: view) else { return false }
+                return spots.allSatisfy { red.contains(CGPoint(x: $0.midX, y: $0.midY)) }
+            }
             let spot = try XCTUnwrap(session.zoom.spot(of: id))
             session.zoom.lift(id, from: spot, shape: shape)
             session.openSnap(id, in: chat)
@@ -649,7 +682,15 @@ final class SnapZoomTests: XCTestCase {
             self.cover = cover
             cover.session = session
             cover.cover()
-            XCTAssertNil(try red(in: view), returning ? "On its way back" : "On its way out")
+            XCTAssertNil(try red(in: XCTUnwrap(window)), "It can be seen at once. \(name)")
+            XCTAssertNil(session.zoom.leaving, name)
+            XCTAssertFalse(session.showsSnaps, name)
+            // The chat stays as it was, with its thumbnails. iOS 18 draws that with one of the next frames.
+            try await Task.sleep(for: .milliseconds(100))
+            try await wait("only the thumbnails, \(name)", within: .seconds(1)) { try red(in: view).map { rows.insetBy(dx: -2, dy: -2).contains($0) } ?? false }
+            // It goes as well once the app is left.
+            cover.leave()
+            try await wait("nothing under the cover, \(name)", within: .seconds(1)) { try red(in: view) == nil }
             cover.reveal()
             window?.isHidden = true
         }

@@ -2,19 +2,14 @@ import SwiftUI
 
 struct ReviewView: View {
     @Environment(Session.self) private var session
+    @Environment(\.dynamicTypeSize) private var typeSize
     let draft: Session.CaptureDraft
     let replyTo: ConversationID?
-    @State private var policy = Retention.once
-    @State private var seconds: Int? = 10
-    @State private var selection: ConversationID?
-    /// Nil until a recipient is chosen here.
-    @State private var storyChosen: Bool?
     @State private var inspecting: GroupDestination?
-    @State private var sending = false
-    @State private var hint: Retention?
+    /// What the button that was tapped sends.
+    @State private var sending: Retention?
     @State private var choosingRecipient = false
     @State private var choosingTime = false
-    @State private var approvedTimer: ChatPolicy?
     @State private var checked: Target?
     @State private var retry = 0
     @State private var playbackHint: String?
@@ -33,6 +28,7 @@ struct ReviewView: View {
         if case .video(let video) = draft { return video }
         return nil
     }
+    private var options: ShotOptions { session.shotOptions }
     private var typing: Bool { session.captionDraft.typing }
     private var drawing: Bool { session.drawingDraft.active }
     /// Only a video sends its lines. On a photo they become part of the picture.
@@ -49,7 +45,9 @@ struct ReviewView: View {
         return Target(thread: thread, audience: group?.roster, card: friend?.card, needs: needs, retry: retry)
     }
     private var timerChanged: Bool {
-        video != nil && friend != nil && policy == .saved && approvedTimer != savedTimer
+        // Until one was shown here, none can have changed.
+        guard friend != nil, let shown = options.approvedTimer else { return false }
+        return shown != chatTimer
     }
     private var friends: [Friend] { session.inbox.friends.filter(\.canSend) }
 
@@ -57,9 +55,9 @@ struct ReviewView: View {
         session.inbox.groups.compactMap { session.destination(for: $0.id) }
             .filter(\.canSend).sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
     }
-    private var thread: ConversationID? { replyTo ?? selection }
+    private var thread: ConversationID? { replyTo ?? options.recipient }
     /// It goes to My Story and not into a chat.
-    private var story: Bool { replyTo == nil && (storyChosen ?? session.postsStory) }
+    private var story: Bool { replyTo == nil && (options.story ?? session.postsStory) }
     private var friend: Friend? {
         guard case .direct(let id) = thread else { return nil }
         return friends.first { $0.id == id }
@@ -69,8 +67,11 @@ struct ReviewView: View {
         return session.destination(for: id)
     }
     private var title: String? { story ? "My Story" : group?.title ?? friend?.groupName }
-    private var savedTimer: ChatPolicy? {
-        guard policy == .saved, !story else { return nil }
+    /// The camera was opened for a chat or for My Story, so the review says who gets it. Otherwise Send To does.
+    private var named: Bool { replyTo != nil || session.postsStory }
+    /// How long what is sent into the chat stays there.
+    private var chatTimer: ChatPolicy? {
+        guard !story else { return nil }
         if let group { return group.roster.unavailablePolicy == nil ? group.roster.policy : nil }
         return friend?.policy
     }
@@ -78,8 +79,20 @@ struct ReviewView: View {
         guard let group, let prior = session.photoReview else { return nil }
         return group.change(since: prior)
     }
-    private var ready: Bool {
-        story ? session.storyObstacle == nil : eligible && (video == nil || (target != nil && target == checked && video?.capabilityError == nil && !timerChanged))
+    /// For the one who is chosen.
+    private var choices: SendChoices {
+        SendChoices(target: story ? .story : group != nil ? .group : friend != nil ? .friend : .none,
+                    isVideo: video != nil, holdsBoth: isHeld, timerChanged: timerChanged)
+    }
+    /// On the review itself. From the camera page it names nobody, also after somebody was marked in the list.
+    private var reviewChoices: SendChoices {
+        var choices = choices
+        if !named { choices.target = .none }
+        return choices
+    }
+    private var isHeld: Bool {
+        if story { return session.storyObstacle != nil }
+        return !eligible || (video != nil && (target == nil || target != checked || video?.capabilityError != nil))
     }
     private var eligible: Bool {
         if let group { return group.canSend && session.photoReview != nil && change == nil }
@@ -190,28 +203,24 @@ struct ReviewView: View {
                 DrawingEditor(draft: $session.drawingDraft, picture: picture, limit: drawingLimit, caption: session.captionDraft.caption)
             }
         }
-        .disabled(sending)
+        .disabled(sending != nil)
         #if DEBUG
-        .task { if SyntheticScenario.opened == "sendto" { choosingRecipient = true } }
+        .task { await showSendTo() }
         #endif
         .sheet(isPresented: $choosingRecipient) {
-            RecipientPicker(groups: groups, friends: friends, selection: selection, choseStory: story) {
-                selection = nil
-                storyChosen = true
-                session.photoReview = nil
-            } chooseGroup: { group in
-                selection = .group(group.id)
-                storyChosen = false
-                session.photoReview = group
-            } chooseFriend: { friend in
-                selection = .direct(friend.id)
-                storyChosen = false
-                approvedTimer = friend.policy
-                session.photoReview = nil
-                retry += 1
-            }
+            RecipientPicker(groups: groups, friends: friends, selection: options.recipient, choseStory: story,
+                            chooseStory: chooseStory, chooseGroup: choose, chooseFriend: choose) { sendBar }
+                .disabled(sending != nil)
+                // An alert's buttons are blue, and so would be everything before it.
+                .tint(.glow)
+                // The app's own alert can't appear over a sheet, and would be lost.
+                .alert(Binding { session.listsRecipients ? session.alert : nil } set: { session.alert = $0 })
+                .onAppear { session.listsRecipients = true }
+                .onDisappear { session.listsRecipients = false }
         }
-        .onAppear { if approvedTimer == nil { approvedTimer = friend?.policy } }
+        .onChange(of: friend?.policy, initial: true) { _, timer in
+            if options.approvedTimer == nil { session.shotOptions.approvedTimer = timer }
+        }
         .task(id: target) { await checkSupport(target) }
         .task(id: playbackHint) {
             guard playbackHint != nil else { return }
@@ -219,12 +228,43 @@ struct ReviewView: View {
             playbackHint = nil
         }
         .task { if replyTo == nil { await session.refresh() } }
-        .task(id: hint) {
-            guard hint != nil else { return }
-            do { try await Task.sleep(for: .milliseconds(1400)) } catch { return }
-            hint = nil
+    }
+
+    private func chooseStory() {
+        session.shotOptions.recipient = nil
+        session.shotOptions.story = true
+        session.photoReview = nil
+    }
+
+    private func choose(_ group: GroupDestination) {
+        session.shotOptions.recipient = .group(group.id)
+        session.shotOptions.story = false
+        session.photoReview = group
+    }
+
+    private func choose(_ friend: Friend) {
+        session.shotOptions.recipient = .direct(friend.id)
+        session.shotOptions.story = false
+        session.shotOptions.approvedTimer = friend.policy
+        session.photoReview = nil
+        retry += 1
+    }
+
+    #if DEBUG
+    /// `-mirage-open sendtofriend`, `sendtogroup` and `sendtostory` choose one as well.
+    private func showSendTo() async {
+        guard let screen = SyntheticScenario.opened, screen.hasPrefix("sendto") else { return }
+        choosingRecipient = true
+        // The groups are known after a refresh, and who can see a story after a sync.
+        for _ in 0..<50 where groups.isEmpty || session.storyObstacle != nil { try? await Task.sleep(for: .milliseconds(100)) }
+        switch screen {
+        case "sendtofriend": if let friend = friends.first { choose(friend) }
+        case "sendtogroup": if let group = groups.first { choose(group) }
+        case "sendtostory": chooseStory()
+        default: break
         }
     }
+    #endif
 
     @ViewBuilder private func text(behind areas: [ControlAreas.Area], in geometry: GeometryProxy) -> some View {
         let caption = session.captionDraft.caption
@@ -260,13 +300,8 @@ struct ReviewView: View {
 
     private var sideControls: some View {
         VStack(alignment: .trailing, spacing: 2) {
-            if !story {
-                ForEach(Retention.allCases, id: \.self) { item in
-                    option(item)
-                }
-            }
-            if let video { videoOptions(video) }
-            else if !story, policy != .saved { timerMenu }
+            if let video { videoOptions(video, story: reviewChoices.target == .story) }
+            else if reviewChoices.showsViewingTime { timerMenu }
         }
         .shadow(color: .black.opacity(0.55), radius: 3, y: 1)
         .background(.black.opacity(0.45), in: RoundedRectangle(cornerRadius: 24))
@@ -287,48 +322,95 @@ struct ReviewView: View {
             .coversPicture()
         } else {
             VStack(alignment: .leading, spacing: 8) {
-                if let group {
-                    if let change {
-                        Button { inspecting = session.photoReview } label: {
-                            Label("\(change). Tap to review before sending.", systemImage: "exclamationmark.circle")
-                        }
-                        .noticeStyle().coversPicture()
-                    } else if !group.canSend {
-                        Text("Sending paused. Check group details.").notice()
-                    }
-                }
-                if story, let obstacle = session.storyObstacle { Text(obstacle).notice() }
                 if let video, video.soundLost {
                     Text("Recording stopped because the microphone was interrupted.").notice()
                 }
                 if let video, video.failed {
                     Text("Can’t preview this video. Check your audio output or record again.").notice()
                 }
-                if let video, !video.hasAccess, friend != nil {
-                    Text("Verification changed. Choose the recipient again.").notice()
+                if named {
+                    recipientNotices
+                    besideButtons(reviewChoices) { destination.coversPicture() }
+                } else {
+                    sendButtons(reviewChoices).frame(maxWidth: .infinity, alignment: .trailing)
                 }
-                if target != nil, checked != target || video?.capabilityError != nil {
-                    if let capabilityError = video?.capabilityError {
-                        videoNotice(capabilityError)
-                    } else {
-                        ProgressView("Checking video support…").tint(.white).showsOverPicture()
-                    }
+            }
+        }
+    }
+
+    /// At the bottom of Send To, once somebody is chosen there.
+    @ViewBuilder private var sendBar: some View {
+        if let title {
+            VStack(alignment: .leading, spacing: 8) {
+                recipientNotices
+                besideButtons(choices) { Text("To: \(title)").font(.headline).fixedSize(horizontal: false, vertical: true) }
+            }
+            .padding(.horizontal, 16).padding(.vertical, 10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(.bar)
+            .overlay(alignment: .top) { Divider() }
+            // As in the system's own bars, so that the list keeps its room.
+            .dynamicTypeSize(...DynamicTypeSize.accessibility2)
+        }
+    }
+
+    /// Why it can't be sent to whom it is for, or not yet.
+    @ViewBuilder private var recipientNotices: some View {
+        if let group {
+            if let change {
+                Button {
+                    // The comparison can't open over the list.
+                    choosingRecipient = false
+                    inspecting = session.photoReview
+                } label: {
+                    Label("\(change). Tap to review before sending.", systemImage: "exclamationmark.circle")
                 }
-                if timerChanged {
-                    Button("Chat timer changed. Confirm new timer") { approvedTimer = savedTimer }.noticeStyle().coversPicture()
-                }
-                if let savedTimer {
-                    Text("Chat timer · \(savedTimer.duration.label)")
-                        .font(.subheadline.weight(.medium))
-                        .padding(.horizontal, 12).padding(.vertical, 7)
-                        .background(.black.opacity(0.62), in: RoundedRectangle(cornerRadius: 18))
-                        .showsOverPicture()
-                }
-                HStack(spacing: 12) {
-                    destination.coversPicture()
-                    Spacer(minLength: 0)
-                    sendButton.coversPicture()
-                }
+                .noticeStyle().coversPicture()
+            } else if !group.canSend {
+                Text("Sending paused. Check group details.").notice()
+            }
+        }
+        if story, let obstacle = session.storyObstacle { Text(obstacle).notice() }
+        if let video, !video.hasAccess, friend != nil {
+            Text("Verification changed. Choose the recipient again.").notice()
+        }
+        if target != nil, checked != target || video?.capabilityError != nil {
+            if let capabilityError = video?.capabilityError {
+                videoNotice(capabilityError)
+            } else {
+                ProgressView("Checking video support…").tint(.white).showsOverPicture()
+            }
+        }
+        if timerChanged, let chatTimer {
+            Button("Chat timer changed to \(chatTimer.duration.label)") { session.shotOptions.approvedTimer = chatTimer }
+                .noticeStyle().coversPicture()
+        }
+    }
+
+    /// Large text gets the whole width, and the buttons go below it.
+    @ViewBuilder private func besideButtons(_ choices: SendChoices, @ViewBuilder _ content: () -> some View) -> some View {
+        if typeSize.isAccessibilitySize {
+            content()
+            sendButtons(choices).frame(maxWidth: .infinity, alignment: .trailing)
+        } else {
+            HStack(spacing: 12) {
+                content()
+                Spacer(minLength: 0)
+                sendButtons(choices)
+            }
+        }
+    }
+
+    private func sendButtons(_ choices: SendChoices) -> some View {
+        HStack(spacing: 12) {
+            if choices.showsChat { sendButton(.saved).disabled(!choices.canSendChat) }
+            if choices.opensSendTo {
+                Button { choosingRecipient = true } label: { SendFace(retention: .replay) }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Send To").accessibilityValue(title ?? "")
+                    .coversPicture()
+            } else {
+                sendButton(.replay).disabled(!choices.canSendLimited)
             }
         }
     }
@@ -360,31 +442,19 @@ struct ReviewView: View {
         .coversPicture(isNotice: true)
     }
 
-    private var sendButton: some View {
-        let label = title.map { "Send to \($0)" } ?? "Send"
-        let details = [story ? "My Story, \(session.shelf.audienceLabel)" : group?.count ?? title,
-                       story ? nil : policy.label, savedTimer?.duration.label,
+    private func sendButton(_ retention: Retention) -> some View {
+        let name = title ?? ""
+        let label = story ? "Send to \(name)" : retention == .saved ? "Send into chat with \(name)" : "Send limited view to \(name)"
+        let details = [story ? session.shelf.audienceLabel : group?.count,
+                       retention == .saved ? chatTimer?.duration.label : nil,
                        story ? nil : video.map { $0.playback == .loop ? "Loop" : "Play once" },
                        video.map { $0.muted ? "Muted" : "Sound on" }]
             .compactMap { $0 }.joined(separator: ", ")
-        return Button(action: send) {
-            ZStack {
-                Circle().fill(ready ? Color.glow : Color.white.opacity(0.55))
-                if sending {
-                    ProgressView().tint(.ink)
-                } else {
-                    Image(systemName: "paperplane.fill")
-                        .font(.system(size: 24, weight: .bold))
-                        .rotationEffect(.degrees(45)).offset(x: 1)
-                        .foregroundStyle(Color.ink)
-                }
-            }
-            .frame(width: 56, height: 56)
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(group == nil ? "Send" : label)
-        .accessibilityValue(details)
-        .disabled(!ready)
+        return Button { send(retention) } label: { SendFace(retention: retention, sending: sending == retention) }
+            .buttonStyle(.plain)
+            .accessibilityLabel(label)
+            .accessibilityValue(details)
+            .coversPicture()
     }
 
     @ViewBuilder private var destination: some View {
@@ -408,52 +478,25 @@ struct ReviewView: View {
                 Circle().strokeBorder(lineWidth: 2.3).frame(width: 27, height: 27)
                 Capsule().frame(width: 9, height: 2.5).offset(y: -16)
                 Capsule().frame(width: 5, height: 2.5).rotationEffect(.degrees(45)).offset(x: 11, y: -11)
-                Text(seconds.map(String.init) ?? "∞")
-                    .font(.system(size: seconds == nil ? 19 : 13, weight: .bold, design: .rounded))
+                Text(options.seconds.map(String.init) ?? "∞")
+                    .font(.system(size: options.seconds == nil ? 19 : 13, weight: .bold, design: .rounded))
             }
             .foregroundStyle(.white)
             .frame(width: 48, height: 48)
             .contentShape(Rectangle())
         }
-        .accessibilityLabel("Timer").accessibilityValue(seconds.map { "\($0) s" } ?? "∞")
+        .accessibilityLabel("Timer").accessibilityValue(options.seconds.map { "\($0) s" } ?? "∞")
         .popover(isPresented: $choosingTime) {
             List {
                 ForEach(1...10, id: \.self) { value in
-                    Button("\(value) s") { seconds = value; choosingTime = false }
+                    Button("\(value) s") { session.shotOptions.seconds = value; choosingTime = false }
                 }
-                Button("∞") { seconds = nil; choosingTime = false }
+                Button("∞") { session.shotOptions.seconds = nil; choosingTime = false }
             }
             .listStyle(.plain)
             .frame(width: 152, height: min(530, choiceHeight * 11))
             .presentationCompactAdaptation(.popover)
         }
-    }
-
-    private func option(_ item: Retention) -> some View {
-        let selected = policy == item
-        return Button {
-            policy = item
-            hint = item
-        } label: {
-            Group {
-                if item == .once && selected {
-                    Text("1").font(.system(size: 21, weight: .bold, design: .rounded))
-                } else {
-                    Image(systemName: item == .replay ? "arrow.clockwise" : item.icon)
-                        .font(.system(size: item == .once ? 27 : 24, weight: .medium))
-                }
-            }
-            .foregroundStyle(selected ? Color.ink : .white)
-            .frame(width: 36, height: 36)
-            .background(selected ? Color.glow : .clear, in: Circle())
-            .frame(width: 48, height: 48)
-            .contentShape(Rectangle())
-        }
-        .overlay(alignment: .trailing) {
-            if hint == item { ChoiceHint(text: item.label, screen: screen.width) }
-        }
-        .accessibilityLabel(item.label)
-        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     private func checkSupport(_ request: Target?) async {
@@ -482,7 +525,7 @@ struct ReviewView: View {
         }
     }
 
-    @ViewBuilder private func videoOptions(_ video: VideoReview) -> some View {
+    @ViewBuilder private func videoOptions(_ video: VideoReview, story: Bool) -> some View {
         // A story always plays once, and then the next one.
         if !story { playbackChoice(video) }
         Button { video.toggleMute() } label: {
@@ -524,31 +567,62 @@ struct ReviewView: View {
         }
     }
 
-    private func send() {
-        guard ready, !sending else { return }
-        sending = true
+    private func send(_ retention: Retention) {
+        guard sending == nil, retention == .saved ? choices.canSendChat : choices.canSendLimited else { return }
+        sending = retention
         if story {
             Task {
-                defer { sending = false }
+                defer { sending = nil }
                 await session.postStory()
             }
             return
         }
-        // Saved photos use the chat timer. Keep the chosen viewing time for switching back.
-        let viewingSeconds = policy == .saved ? nil : seconds
-        Task { [friend, group, policy, savedTimer, video, thread] in
-            defer { sending = false }
+        // What is sent into the chat has the chat's timer instead of a viewing time.
+        let viewingSeconds = retention == .saved ? nil : options.seconds
+        let expectedTimer = retention == .saved ? chatTimer : nil
+        Task { [friend, group, video, thread] in
+            defer { sending = nil }
             if let video, let thread, session.videoReview === video {
-                await session.sendVideo(playback: video.playback, retention: policy, to: thread,
-                                        audience: group?.roster, policy: savedTimer)
+                await session.sendVideo(playback: video.playback, retention: retention, to: thread,
+                                        audience: group?.roster, policy: expectedTimer)
                 if video.capabilityError != nil { checked = nil }
             } else if case .photo(let draft) = draft, let group {
-                await session.sendGroup(.photo(draft.photo, seconds: viewingSeconds, retention: policy),
+                await session.sendGroup(.photo(draft.photo, seconds: viewingSeconds, retention: retention),
                                         expected: group.roster)
             } else if video == nil, let friend {
-                await session.sendPhoto(to: friend.id, seconds: viewingSeconds, retention: policy, expectedPolicy: savedTimer)
+                await session.sendPhoto(to: friend.id, seconds: viewingSeconds, retention: retention, expectedPolicy: expectedTimer)
             }
         }
+    }
+}
+
+/// What a send button looks like. The large one sends a limited view, and the smaller one into the chat.
+private struct SendFace: View {
+    @Environment(\.isEnabled) private var enabled
+    let retention: Retention
+    var sending = false
+
+    private var intoChat: Bool { retention == .saved }
+
+    var body: some View {
+        ZStack {
+            Circle().fill(intoChat ? Color.lagoon : enabled || sending ? Color.glow : Color.white.opacity(0.55))
+            if sending {
+                ProgressView().tint(intoChat ? Color.glow : .ink)
+            } else if intoChat {
+                Image(systemName: "bubble.left.fill")
+                    .font(.system(size: 19, weight: .semibold))
+                    .foregroundStyle(enabled ? Color.glow : .white.opacity(0.45))
+            } else {
+                Image(systemName: "paperplane.fill")
+                    .font(.system(size: 24, weight: .bold))
+                    .rotationEffect(.degrees(45)).offset(x: 1)
+                    .foregroundStyle(Color.ink)
+            }
+        }
+        .frame(width: intoChat ? 44 : 56, height: intoChat ? 44 : 56)
+        .overlay { if intoChat { Circle().strokeBorder(.white.opacity(0.16)) } }
+        .contentShape(Circle())
     }
 }
 

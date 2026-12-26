@@ -185,7 +185,7 @@ final class MarksTests: XCTestCase {
         let all = try await phones(), a = all[0], b = all[1], c = all[2]
         let roster = try await club(all)
         var sent: [ItemReference] = []
-        for content in [GroupContent.photo(try photo(), seconds: 5, retention: .once),
+        for content in [GroupContent.photo(try photo(), seconds: 5, retention: .replay),
                         .photo(try photo(), seconds: nil, retention: .saved), .text("Hello")] {
             sent.append(ItemReference(author: a.id, message: try await a.exchange.sendGroup(content, expected: roster)))
         }

@@ -21,6 +21,7 @@ actor FakeLibrary: PhotoLibrary {
     var added: Int { photos.count + videos.count }
 
     func deny() { granted = false }
+    func allow() { granted = true }
     func fail(_ error: Error?) { failure = error }
     func whileAsking(_ action: (@Sendable () async -> Void)?) { duringAsk = action }
     func whileAdding(_ action: (@Sendable () async -> Void)?) { duringAdd = action }
@@ -651,7 +652,7 @@ final class CameraRollTests: XCTestCase {
         XCTAssertTrue(seen.value.values.allSatisfy { $0 })
         XCTAssertEqual(try scratch(), [])
         try Data([1]).write(to: folder.appending(path: UUID().uuidString + ".mp4"))
-        try files.prepare(sweepingScratch: true)
+        try files.prepare(sweeping: true)
         XCTAssertEqual(try scratch(), [])
     }
 

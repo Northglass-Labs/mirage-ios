@@ -341,10 +341,10 @@ final class SnapCaptionTests: XCTestCase {
         XCTAssertFalse(surface(30, inset.top + 24), "Discard")
         XCTAssertFalse(surface(30, inset.top + 82), "Save to camera roll")
         XCTAssertFalse(surface(30, inset.top + 140), "Draw")
-        for index in 0..<4 { XCTAssertFalse(surface(size.width - 30, inset.top + 24 + CGFloat(index) * 50), "Side control \(index)") }
-        // Nobody is chosen yet, so Send is disabled. It still isn't part of the picture.
+        XCTAssertFalse(surface(size.width - 30, inset.top + 24), "Timer")
+        XCTAssertTrue(surface(size.width - 30, inset.top + 74), "Nothing else is chosen beside the picture")
         XCTAssertFalse(surface(size.width - 44, size.height - inset.bottom - 38), "Send")
-        XCTAssertFalse(surface(60, size.height - inset.bottom - 38), "Recipient")
+        XCTAssertTrue(surface(60, size.height - inset.bottom - 38), "Send To asks who gets it")
 
         find(CaptionSurface.Surface.self)?.tap?()
         XCTAssertTrue(session.captionDraft.typing)
@@ -423,6 +423,8 @@ final class SnapCaptionTests: XCTestCase {
     // Text dropped at the bottom has to come back.
     func testTextBehindTheFooterCanStillBeMoved() async throws {
         let (session, _) = try await review()
+        // My Story is named beside Send.
+        session.postsStory = true
         session.captionDraft.type("Hello")
         let window = try show(session)
         try await wait("the picture") { find(CaptionSurface.Surface.self)?.bounds.height == window.bounds.height }
@@ -446,7 +448,7 @@ final class SnapCaptionTests: XCTestCase {
         }
         for screen in [375.0, 402, 440] {
             // Each is offered only the width of its 48-point button, and ends 56 points from the edge of the screen.
-            for text in Retention.allCases.map(\.label) + ["Play once", "Loop"] {
+            for text in ["Play once", "Loop"] {
                 XCTAssertLessThanOrEqual(size(ChoiceHint(text: text, screen: screen), in: 48).width, screen - 56, "\(text), \(screen)")
             }
             // The footer's margins, the send button and the space beside it.
@@ -473,7 +475,7 @@ final class SnapCaptionTests: XCTestCase {
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let window = UIWindow(windowScene: scene)
         // Too short for the footer, which only scrolls when it doesn't fit.
-        window.frame = CGRect(x: 0, y: 0, width: 375, height: 420)
+        window.frame = CGRect(x: 0, y: 0, width: 375, height: 360)
         window.rootViewController = UIHostingController(rootView: CaptureView(thread: thread).environment(session)
             .dynamicTypeSize(.accessibility5))
         window.isHidden = false

@@ -30,7 +30,7 @@ final class CameraFramingTests: XCTestCase {
         for (scenario, light) in [("videoLight", true), ("capture", false)] {
             let app = launch(scenario)
             let review = try record(app, name: "Portrait\(light ? "Light" : "Dark")Review")
-            try checkControls(app)
+            try checkControls(app, side: 2)
             if light {
                 try checkBacking(app, review)
                 // A fitted picture would leave this corner black.
@@ -47,7 +47,7 @@ final class CameraFramingTests: XCTestCase {
         for (scenario, light) in [("videoLandscapeLight", true), ("videoLandscape", false)] {
             let app = launch(scenario)
             let review = try record(app, name: "Landscape\(light ? "Light" : "Dark")Review")
-            try checkControls(app)
+            try checkControls(app, side: 2)
             let received = try openSaved(app, name: "Landscape\(light ? "Light" : "Dark")Received")
             guard light else { continue }
             let middle = app.frame.midY, edge = app.frame.width * 9 / 32
@@ -76,12 +76,11 @@ final class CameraFramingTests: XCTestCase {
             // Every control the group can hold.
             app.buttons["Loop"].tap()
             XCTAssertTrue(app.buttons["Replay preview"].waitForExistence(timeout: 5))
-            app.buttons["Save in chat"].tap()
             // A long group title scrolls below the side controls.
             let send = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Send'")).firstMatch
             if !send.isHittable { app.scrollViews.containing(.button, identifier: send.label).firstMatch.swipeUp() }
             _ = capture("LargestText\(name)Saved")
-            try checkControls(app)
+            try checkControls(app, side: 3)
         }
     }
 
@@ -90,7 +89,7 @@ final class CameraFramingTests: XCTestCase {
         _ = try record(app, name: "SoundLightReview")
         app.buttons["Mute video"].tap()
         XCTAssertTrue(app.buttons["Unmute video"].waitForExistence(timeout: 3))
-        try checkControls(app)
+        try checkControls(app, side: 2)
         try checkBacking(app, picture(app, name: "MutedLightReview"))
 
         app = launch("videoLightDenied")
@@ -101,7 +100,7 @@ final class CameraFramingTests: XCTestCase {
         let silent = try record(app, name: "SilentLightReview")
         let speaker = app.buttons["No audio"]
         XCTAssertFalse(speaker.isEnabled)
-        try checkControls(app)
+        try checkControls(app, side: 2)
         try checkBacking(app, silent)
         // A disabled button is dimmed. Compare the icon itself with what is just beside it.
         let frame = speaker.frame
@@ -117,7 +116,7 @@ final class CameraFramingTests: XCTestCase {
         app.buttons["Take photo"].tap()
         XCTAssertTrue(app.images["Snap preview"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["Timer"].isHittable)
-        try checkControls(app)
+        try checkControls(app, side: 1)
         _ = capture("PhotoReview")
     }
 
@@ -157,10 +156,9 @@ final class CameraFramingTests: XCTestCase {
     }
 
     private func openSaved(_ app: XCUIApplication, name: String) throws -> Picture {
-        app.buttons["Save in chat"].tap()
-        app.buttons["Choose friend"].tap()
+        app.buttons["Send To"].tap()
         app.buttons["River"].tap()
-        let send = app.buttons["Send"]
+        let send = app.buttons["Send into chat with River"]
         XCTAssertTrue(send.wait(for: \.isEnabled, toEqual: true, timeout: 5))
         send.tap()
         let saved = app.buttons["Open saved video"]
@@ -182,17 +180,18 @@ final class CameraFramingTests: XCTestCase {
     }
 
     private func sideControls(_ app: XCUIApplication) -> [XCUIElement] {
-        ["View once", "Allow one replay", "Save in chat", "Timer", "Loop", "Play once",
+        ["Timer", "Loop", "Play once",
          "Mute video", "Unmute video", "No audio", "Replay preview"]
             .map { app.buttons[$0] }.filter(\.exists)
     }
 
-    private func checkControls(_ app: XCUIApplication) throws {
+    /// `count` is how many of the side controls the review has at least.
+    private func checkControls(_ app: XCUIApplication, side count: Int) throws {
         let safe = try safeArea(app)
         let discard = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Discard '")).firstMatch
         let send = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Send'")).firstMatch
         let side = sideControls(app)
-        XCTAssertGreaterThanOrEqual(side.count, 4)
+        XCTAssertGreaterThanOrEqual(side.count, count)
         if discard.label == "Discard video" {
             let speakers = side.filter { ["Mute video", "Unmute video", "No audio"].contains($0.label) }
             XCTAssertEqual(speakers.count, 1, "One speaker button")

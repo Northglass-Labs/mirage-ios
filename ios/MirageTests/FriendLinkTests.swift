@@ -165,7 +165,7 @@ final class FriendLinkTests: XCTestCase {
 
     func testNoLinkOnFailedCommit() async throws {
         let pairing = try await phone()
-        let failing = try Vault(namespace: namespace, replace: { _, _ in throw CocoaError(.fileWriteOutOfSpace) })
+        let failing = try Vault(namespace: namespace, beforeCommit: { throw CocoaError(.fileWriteOutOfSpace) })
         do {
             _ = try await Pairing(vault: failing, relay: pairing.relay).issueLink(now: issued)
             XCTFail("Returned an invitation despite a failed write")

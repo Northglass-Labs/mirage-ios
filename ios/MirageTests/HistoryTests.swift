@@ -13,7 +13,7 @@ final class HistoryTests: XCTestCase {
     private var short: ChatPolicy { ChatPolicy(duration: .fiveMinutes, revision: 1, author: me) }
 
     override func tearDown() async throws {
-        SecItemDelete([kSecClass: kSecClassGenericPassword, kSecAttrService: "Mirage.Vault",
+        SecItemDelete([kSecClass: kSecClassGenericPassword, kSecAttrService: "Mirage.Store",
                        kSecAttrAccount: namespace.uuidString] as CFDictionary)
         try? FileManager.default.removeItem(at: URL.applicationSupportDirectory.appending(path: namespace.uuidString))
     }
@@ -137,7 +137,7 @@ final class HistoryTests: XCTestCase {
         let saved = try snap(.saved, policy: short)
         let encoded = try JSONEncoder().encode(saved)
         XCTAssertEqual(try JSONDecoder().decode(Snap.self, from: encoded).policy, short)
-        XCTAssertNil(try snap(.once).policy)
+        XCTAssertNil(try snap(.replay).policy)
         XCTAssertThrowsError(try snap(.replay, policy: short))
         XCTAssertThrowsError(try snap(.saved, policy: ChatPolicy(duration: .never, revision: 1, author: UUID())))
         XCTAssertThrowsError(try snap(.saved, policy: ChatPolicy(duration: .never, revision: 0, author: nil)))
@@ -152,7 +152,7 @@ final class HistoryTests: XCTestCase {
 
     func testSenderMarkerSurvivesUploadWithoutRetainingPhoto() throws {
         var state = device(talkingTo: peer)
-        let snap = try snap(.once)
+        let snap = try snap(.replay)
         let id = snap.attachmentID
         let upload = Outgoing(deliveryID: UUID(), expiresAt: snap.expiresAt,
                               packet: Packet(kind: 2, bytes: Data([1])), attachmentID: id)
@@ -185,6 +185,77 @@ final class HistoryTests: XCTestCase {
         XCTAssertEqual(latest.label, "New message")
         XCTAssertEqual(latest.sent, sent + 1)
         XCTAssertEqual(latest.unread, 1)
+    }
+
+    /// The same number on the tab, on the icon and in the rows, whatever this phone may not show any more.
+    func testTheUnreadCountIsWhatTheRowsInChatsAddUpTo() async throws {
+        let namespaces = (0..<4).map { _ in UUID() }
+        addTeardownBlock {
+            for id in namespaces {
+                DeviceKey(account: id.uuidString).rollbackCreation()
+                try? FileManager.default.removeItem(at: StoreLocation.namespace(id).directory)
+            }
+        }
+        let (a, b, c, _) = try await GroupMailbox().phones(namespaces), now = Date()
+        func check(_ state: LocalState, at now: Date, _ expected: Int, _ message: String = "", line: UInt = #line) {
+            var swept = state
+            _ = swept.sweepPhotos(at: now)
+            let inbox = Inbox(swept, now: now)
+            let rows = inbox.friends.map { inbox.activity[$0.id] } + inbox.groups.map(\.activity)
+            XCTAssertEqual(rows.reduce(0) { $0 + ($1?.unread ?? 0) }, expected, "In the rows. \(message)", line: line)
+            XCTAssertEqual(inbox.unread, expected, "On the tab. \(message)", line: line)
+            // The extension doesn't sweep.
+            XCTAssertEqual(state.unreadCount(now: now), expected, "On the icon. \(message)", line: line)
+        }
+        check(LocalState(), at: now, 0)
+
+        let group = try await a.service.create(title: "Club", peers: [b.id, c.id])
+        for phone in [b, c] { try await phone.service.refresh() }
+        try await b.verify(c, in: group)
+        try await c.verify(b, in: group)
+        for phone in [b, c, b, a] { try await phone.sync() }
+        let size = CGSize(width: 6, height: 6)
+        let photo = try PhotoCodec.prepare(UIGraphicsImageRenderer(size: size).jpegData(withCompressionQuality: 1) {
+            $0.fill(CGRect(origin: .zero, size: size))
+        })
+        for (sender, recipient) in [(b, a), (c, a), (a, b)] {
+            _ = try await sender.exchange.sendText("Hello", to: recipient.id, expectedPolicy: .initial)
+            _ = try await sender.exchange.send(photo, to: recipient.id, seconds: nil, retention: .replay, expectedPolicy: .initial)
+        }
+        _ = try await b.exchange.send(photo, to: a.id, seconds: nil, retention: .saved, expectedPolicy: .initial)
+        for sender in [a, b] { _ = try await sender.exchange.sendGroup(.text("Hello all"), expected: sender.state().audience(for: group)) }
+        for phone in [a, b, c, a, b] { try await phone.sync() }
+
+        // Three from B, two from C and one in the group.
+        let state = try await a.state()
+        check(state, at: now, 6)
+        let snaps = state.history.values.filter { $0.conversation == .direct(b.id) && $0.isUnopenedSnap }
+        XCTAssertEqual(snaps.count, 2)
+        var next = state
+        for (index, snap) in snaps.enumerated() {
+            next.markSeen(snap.id, at: now)
+            check(next, at: now, 5 - index, "After opening a snap")
+        }
+        check(state, at: now + 172_800, 4, "Two snaps have ended, unopened")
+        next = state
+        next.contacts[b.id]?.changed = true
+        check(next, at: now, 2, "Nothing from someone in doubt, not in the group either")
+        next = state
+        next.contacts[c.id]?.isFriend = false
+        check(next, at: now, 4, "What a friend sent isn't shown once they are none")
+        next = state
+        try next.removeFriend(b.card, now: Int64(now.timeIntervalSince1970 * 1000))
+        XCTAssertFalse(next.history.values.contains { $0.conversation == .direct(b.id) })
+        check(next, at: now, 3, "What someone removed wrote in the group stays")
+
+        try await check(b.state(), at: now, 3)
+        try await b.service.leave(group)
+        let left = try await b.state()
+        XCTAssertEqual(left.groups[group]?.active, false)
+        check(left, at: now, 3, "It can still be read")
+        next = left
+        next.groups[group] = nil
+        check(next, at: now, 2)
     }
 
     /// The list has one word for whatever they have looked at. Inside the chat a text is "Read".
@@ -222,7 +293,7 @@ final class HistoryTests: XCTestCase {
                                         sender: author, owner: author)
         let other = UUID()
         var item = ChatItem(id: UUID(), peer: group.groupID, issuedAt: 1_000_000,
-                            content: .video(retention: .once, playback: .once, durationMS: 2_000),
+                            content: .video(retention: .replay, playback: .once, durationMS: 2_000),
                             policy: nil, temporaryExpiry: nil, status: .sent, group: group,
                             progress: GroupProgress(recipients: [peer: .sent, other: .sent]))
         XCTAssertEqual(ChatActivity([item])?.label, "Video sent")
@@ -244,7 +315,7 @@ final class HistoryTests: XCTestCase {
         let author = GroupMember(card: Card(id: me, identityKey: Data()), period: UUID())
         let group = GroupMessageContext(groupID: UUID(), revision: 1, messageID: UUID(), sender: author, owner: author)
         let people = [peer] + (1...4).map { _ in UUID() }
-        let photo = ChatItem.Content.photo(retention: .once, seconds: 5)
+        let photo = ChatItem.Content.photo(retention: .replay, seconds: 5)
         let video = ChatItem.Content.video(retention: .saved, playback: .once, durationMS: 2_000)
         func item(_ content: ChatItem.Content, opened: Int, inGroup: Bool = true) -> ChatItem {
             ChatItem(id: UUID(), peer: inGroup ? group.groupID : peer, issuedAt: 1_000_000, content: content, policy: nil,
@@ -297,13 +368,13 @@ final class HistoryTests: XCTestCase {
             return try XCTUnwrap(image.pngData())
         }
 
-        let photo = try sentMarker(.photo(retention: .once, seconds: 10))
+        let photo = try sentMarker(.photo(retention: .replay, seconds: 10))
         XCTAssertEqual(photo, try sentMarker(.photo(retention: .replay, seconds: nil)))
-        let video = try sentMarker(.video(retention: .once, playback: .once, durationMS: 8_000))
+        let video = try sentMarker(.video(retention: .replay, playback: .once, durationMS: 8_000))
         XCTAssertEqual(video, try sentMarker(.video(retention: .replay, playback: .loop, durationMS: 23_000)))
         XCTAssertNotEqual(photo, video)
-        XCTAssertNotEqual(photo, try sentMarker(.photo(retention: .once, seconds: 10), opened: true))
-        XCTAssertNotEqual(video, try sentMarker(.video(retention: .once, playback: .once, durationMS: 8_000),
+        XCTAssertNotEqual(photo, try sentMarker(.photo(retention: .replay, seconds: 10), opened: true))
+        XCTAssertNotEqual(video, try sentMarker(.video(retention: .replay, playback: .once, durationMS: 8_000),
                                                 opened: true))
     }
 

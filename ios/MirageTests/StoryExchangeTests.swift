@@ -1032,7 +1032,7 @@ extension StoryExchangeTests {
                                          in: phone.vault.videoFiles.staging, id: UUID())
         return try await phone.exchange.sendVideo(
             sealed, draft: VideoMetadata(quality: .hd30, durationMS: 2_345, hasAudio: true), to: .direct(peer),
-            playback: .once, retention: .once, expectedPolicy: .initial, audience: nil)
+            playback: .once, retention: .replay, expectedPolicy: .initial, audience: nil)
     }
 
     func testAFriendRemovedAfterTheCommitGetsNoRepeat() async throws {

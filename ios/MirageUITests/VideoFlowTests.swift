@@ -37,8 +37,7 @@ final class VideoFlowTests: XCTestCase {
         let app = camera()
         record(app)
         XCTAssertTrue(app.buttons["Discard video"].isHittable)
-        XCTAssertFalse(app.buttons["Send"].isEnabled)
-        XCTAssertTrue(app.buttons["View once"].isSelected)
+        XCTAssertTrue(app.buttons["Send To"].isEnabled)
         XCTAssertTrue(app.buttons["Loop"].exists)
         XCTAssertFalse(app.buttons["Timer"].exists)
         snapshot("Video4K")
@@ -82,7 +81,7 @@ final class VideoFlowTests: XCTestCase {
         XCTAssertTrue(app.buttons["Connected"].waitForExistence(timeout: 4))
         app.buttons["Camera"].tap()
         record(app)
-        let send = app.buttons["Send"]
+        let send = app.buttons["Send limited view to River"]
         XCTAssertTrue(send.wait(for: \.isEnabled, toEqual: true, timeout: 5))
         send.tap()
         XCTAssertTrue(app.staticTexts["Sent"].waitForExistence(timeout: 8))
@@ -127,7 +126,7 @@ final class VideoFlowTests: XCTestCase {
         snapshot("SilentCamera")
         record(app)
         XCTAssertFalse(app.buttons["No audio"].isEnabled)
-        XCTAssertTrue(app.buttons["Choose friend"].isHittable)
+        XCTAssertTrue(app.buttons["Send To"].isHittable)
         snapshot("VideoLargeReview")
     }
 
@@ -145,16 +144,15 @@ final class VideoFlowTests: XCTestCase {
     func testSendTimeLossOfSupportRequiresNewCheck() {
         let app = camera("videoSupportChanged")
         record(app)
-        app.buttons["Choose friend"].tap()
+        app.buttons["Send To"].tap()
         app.buttons["River"].tap()
-        let send = app.buttons["Send"]
+        let send = app.buttons["Send limited view to River"]
         XCTAssertTrue(send.wait(for: \.isEnabled, toEqual: true, timeout: 5))
         send.tap()
         let prompt = app.staticTexts["Ask River to update and open Mirage."]
         XCTAssertTrue(prompt.waitForExistence(timeout: 5))
         XCTAssertFalse(app.alerts.firstMatch.exists)
         XCTAssertFalse(send.isEnabled)
-        XCTAssertTrue(app.buttons["Discard video"].isHittable)
         XCTAssertTrue(prompt.exists)
         app.buttons["Check again"].tap()
         XCTAssertTrue(send.wait(for: \.isEnabled, toEqual: true, timeout: 5))
@@ -325,11 +323,9 @@ final class VideoFlowTests: XCTestCase {
         XCTAssertTrue(app.buttons["Play once"].exists)
         app.buttons["Play once"].tap()
         XCTAssertTrue(app.buttons["Loop"].exists)
-        app.buttons["Save in chat"].tap()
-        app.buttons["Choose friend"].tap()
+        app.buttons["Send To"].tap()
         app.buttons["River"].tap()
-        XCTAssertTrue(app.staticTexts["Chat timer · 24 hours"].exists)
-        let send = app.buttons["Send"]
+        let send = app.buttons["Send into chat with River"]
         XCTAssertTrue(send.wait(for: \.isEnabled, toEqual: true, timeout: 5))
         XCTAssertTrue((send.value as? String)?.contains("Muted") == true)
         send.tap()
@@ -350,18 +346,18 @@ final class VideoFlowTests: XCTestCase {
         let app = camera("replays")
         app.buttons["Chats"].tap()
         app.buttons["River"].tap()
-        app.buttons.matching(identifier: "Open replayable snap").firstMatch.tap()
+        app.buttons.matching(identifier: "Open photo").firstMatch.tap()
         app.buttons["Close"].tap()
         app.buttons["Replay"].tap()
         app.buttons["Close"].tap()
         XCTAssertTrue(app.staticTexts["Opened"].waitForExistence(timeout: 5))
         app.buttons["Camera"].tap()
         app.buttons["Take photo"].tap()
-        app.buttons["Send"].tap()
+        app.buttons["Send limited view to River"].tap()
         XCTAssertTrue(app.staticTexts["Sent"].waitForExistence(timeout: 5))
         app.buttons["Camera"].tap()
         record(app)
-        app.buttons["Send"].tap()
+        app.buttons["Send limited view to River"].tap()
         let sent = app.staticTexts.matching(identifier: "Sent")
         XCTAssertTrue(sent.element(boundBy: 1).waitForExistence(timeout: 8))
         XCTAssertEqual(sent.element(boundBy: 0).value as? String, "Photo")
@@ -377,13 +373,12 @@ final class VideoFlowTests: XCTestCase {
         app.buttons["Lake trip"].tap()
         app.buttons["Camera"].tap()
         record(app)
-        app.buttons["Allow one replay"].tap()
         app.buttons["2 recipients"].tap()
         XCTAssertTrue(app.staticTexts["Group members changed"].waitForExistence(timeout: 6))
         XCTAssertTrue(app.buttons["Confirm"].isHittable)
         snapshot("VideoRecipients")
         app.navigationBars["Recipients"].buttons["Cancel"].tap()
-        let send = app.buttons["Send to Lake trip"]
+        let send = app.buttons["Send limited view to Lake trip"]
         XCTAssertFalse(send.isEnabled)
         snapshot("VideoGroupChanged")
         app.buttons["1 recipient"].tap()
@@ -397,21 +392,21 @@ final class VideoFlowTests: XCTestCase {
     func testMissingCapabilityDisablesSend() {
         let app = camera("videoLegacy")
         record(app)
-        app.buttons["Choose friend"].tap()
+        app.buttons["Send To"].tap()
         app.buttons["River"].tap()
         XCTAssertTrue(app.staticTexts["Ask River to update and open Mirage."].waitForExistence(timeout: 6))
-        XCTAssertFalse(app.buttons["Send"].isEnabled)
+        XCTAssertFalse(app.buttons["Send limited view to River"].isEnabled)
+        XCTAssertFalse(app.buttons["Send into chat with River"].isEnabled)
         XCTAssertTrue(app.buttons["Check again"].isHittable)
         snapshot("VideoUpdate")
-        XCTAssertTrue(app.buttons["Discard video"].isHittable)
     }
 
     func testUploadRetryStaysInConversation() {
         let app = camera("videoRetry")
         record(app)
-        app.buttons["Choose friend"].tap()
+        app.buttons["Send To"].tap()
         app.buttons["River"].tap()
-        let send = app.buttons["Send"]
+        let send = app.buttons["Send limited view to River"]
         XCTAssertTrue(send.wait(for: \.isEnabled, toEqual: true, timeout: 5))
         send.tap()
         let paused = app.staticTexts["Upload paused. Mirage will retry automatically."]

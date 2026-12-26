@@ -18,7 +18,6 @@ extension ChatDuration {
 // Keep only presentation state here. Session owns the verified thread.
 @MainActor @Observable
 final class ThreadControls {
-    var timer = false
     var recipients = false
     var deletion: UUID?
     struct Menu {
@@ -41,8 +40,7 @@ final class ThreadControls {
     /// The message field has the keyboard, or should get it.
     var typing = false
     var covered: Bool {
-        timer || recipients || deletion != nil || menu != nil || picking != nil || reactors != nil
-            || details != nil
+        recipients || deletion != nil || menu != nil || picking != nil || reactors != nil || details != nil
     }
 
     /// Only the user's own scrolling changes whether to follow.
@@ -73,8 +71,8 @@ struct ConversationView: View {
 
     var body: some View {
         @Bindable var library = session.library
-        // Attached here because the thread itself goes away while the app is inactive. Control Center
-        // must not close the picker.
+        // Attached here because the thread itself goes away while its access is renewed, which must not close the
+        // picker.
         page.photosPicker(isPresented: $library.picking, selection: $chosen,
                           maxSelectionCount: max(1, LibraryTray.limit - library.items.count),
                           selectionBehavior: .ordered, matching: .images, preferredItemEncoding: .current)
@@ -127,6 +125,70 @@ struct ConversationView: View {
     }
 }
 
+/// A title that is shortened to its room in the bar. The bar gives a long one only the room that is left there, which
+/// depends on the iPhone, on iOS and on where Back is. SwiftUI draws all of it anyway, under Back and past the edge.
+/// So the whole title is there unseen, for the bar to make room for, and the one that shows is as wide as that room.
+private struct BarTitle<Title: View>: View {
+    @ViewBuilder let title: (_ room: CGFloat?) -> Title
+    @State private var room: CGFloat?
+    @State private var place = CGRect.zero
+
+    var body: some View {
+        ZStack {
+            title(nil).hidden()
+                .background(BarRoom(place: place, room: $room))
+                .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { place = $0 }
+            title(room)
+        }
+    }
+}
+
+/// Finds the narrowest view that the bar has put around a title that doesn't fit.
+private struct BarRoom: UIViewRepresentable {
+    /// Where the bar has the title. It looks again when that changes.
+    let place: CGRect
+    @Binding var room: CGFloat?
+
+    func makeUIView(context: Context) -> Probe {
+        let probe = Probe()
+        // The title over it takes the touches.
+        probe.isUserInteractionEnabled = false
+        return probe
+    }
+
+    func updateUIView(_ view: Probe, context: Context) {
+        view.found = { if room != $0 { room = $0 } }
+        view.look()
+    }
+
+    final class Probe: UIView {
+        var found: ((CGFloat?) -> Void)?
+
+        /// The room can have changed while another page was over the chat.
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            look()
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            look()
+        }
+
+        func look() {
+            DispatchQueue.main.async { [weak self] in // Once it is in the bar.
+                guard let self, window != nil else { return }
+                let around = sequence(first: self as UIView, next: \.superview).prefix { !($0 is UINavigationBar) }
+                let narrowest = around.map(\.bounds.width).min() ?? .infinity
+                // A view without a width hasn't been laid out. No title would be left in it.
+                guard narrowest > 0 else { return }
+                // One that fits is left alone. A room rounded to pixels could cut its last letter.
+                found?(narrowest < bounds.width - 1 ? narrowest : nil)
+            }
+        }
+    }
+}
+
 private struct ThreadView: View {
     enum Target {
         case friend(Friend)
@@ -143,7 +205,6 @@ private struct ThreadView: View {
     @Environment(Session.self) private var session
     let target: Target
     @State private var controls = ThreadControls()
-    @State private var titleWidth: CGFloat = 168
 
     var body: some View {
         @Bindable var controls = controls
@@ -185,60 +246,10 @@ private struct ThreadView: View {
             if let id = controls.details, !ids.contains(id) { controls.details = nil }
         }
         .environment(controls)
-        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
-            // Leave space for the timer on either side of a centered title.
-            titleWidth = max(100, width - 220)
-        }
         .toolbar {
             ToolbarItem(placement: .principal) {
-                switch target {
-                case .friend(let friend):
-                    Button {
-                        session.path.append(.profile(friend.id))
-                    } label: {
-                        HStack(spacing: 5) {
-                            Text(friend.name).font(.headline).foregroundStyle(Color.primary).lineLimit(1)
-                            Image(systemName: friend.verified ? "checkmark.seal.fill" : "info.circle")
-                                .font(.subheadline)
-                        }.frame(minHeight: 44)
-                    }
-                    .accessibilityLabel(friend.name)
-                    .accessibilityValue(friend.verified ? "Verified" : "")
-                    .accessibilityHint("Show details")
-                case .group(let summary, _):
-                    Button {
-                        session.path.append(.groupDetails(summary.id))
-                    } label: {
-                        HStack(spacing: 6) {
-                            if let emoji = summary.emoji { Text(verbatim: emoji).font(.headline) }
-                            else { Image(systemName: "person.2.fill").font(.subheadline) }
-                            Text(summary.title).font(.headline).foregroundStyle(Color.primary).lineLimit(1)
-                            Image(systemName: "chevron.right").font(.footnote.bold())
-                        }.frame(maxWidth: titleWidth, minHeight: 44)
-                    }
-                    .accessibilityLabel(summary.title)
-                    .accessibilityValue(summary.memberCount == 1 ? "1 member" : "\(summary.memberCount) members")
-                    .accessibilityHint("Show group details")
-                }
+                BarTitle { room in title(within: room) }
             }
-            ToolbarItem(placement: .topBarTrailing) {
-                let label = destination?.timerLabel ?? policy.duration.label
-                Button {
-                    controls.typing = false
-                    controls.menu = nil
-                    controls.timer = true
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "timer")
-                        Text(label).lineLimit(1).minimumScaleFactor(0.7)
-                    }.font(.subheadline.weight(.semibold)).frame(minHeight: 44)
-                }
-                .accessibilityLabel("Chat timer").accessibilityValue(label)
-                .disabled(destination.map { $0.timerAudience == nil } ?? false)
-            }
-        }
-        .sheet(isPresented: $controls.timer) {
-            ChatTimer(thread: target.id)
         }
         .sheet(isPresented: Binding(get: { controls.picking != nil }, set: { if !$0 { controls.picking = nil } })) {
             EmojiPanel(current: items.first { $0.id == controls.picking }?.reaction(of: session.inbox.card?.id)) { emoji in
@@ -262,7 +273,6 @@ private struct ThreadView: View {
             guard let screen = SyntheticScenario.opened else { return }
             try? await Task.sleep(for: .seconds(1))
             switch screen {
-            case "timer", "grouptimer": controls.timer = true
             case "grouprecipients": controls.recipients = true
             case "receipt": controls.details = items.last { $0.hasDetails }?.id
             case "menu": controls.menu = items.last { $0.canDelete }.map { .init(id: $0.id, support: .ready) }
@@ -316,6 +326,38 @@ private struct ThreadView: View {
         }
     }
 
+    @ViewBuilder private func title(within room: CGFloat?) -> some View {
+        switch target {
+        case .friend(let friend):
+            Button {
+                session.path.append(.profile(friend.id))
+            } label: {
+                HStack(spacing: 5) {
+                    Text(friend.name).font(.headline).foregroundStyle(Color.primary).lineLimit(1)
+                    Image(systemName: friend.verified ? "checkmark.seal.fill" : "info.circle")
+                        .font(.subheadline)
+                }.frame(maxWidth: room, minHeight: 44)
+            }
+            .accessibilityLabel(friend.name)
+            .accessibilityValue(friend.verified ? "Verified" : "")
+            .accessibilityHint("Show details")
+        case .group(let summary, _):
+            Button {
+                session.path.append(.groupDetails(summary.id))
+            } label: {
+                HStack(spacing: 6) {
+                    if let emoji = summary.emoji { Text(verbatim: emoji).font(.headline) }
+                    else { Image(systemName: "person.2.fill").font(.subheadline) }
+                    Text(summary.title).font(.headline).foregroundStyle(Color.primary).lineLimit(1)
+                    Image(systemName: "chevron.right").font(.footnote.bold())
+                }.frame(maxWidth: room, minHeight: 44)
+            }
+            .accessibilityLabel(summary.title)
+            .accessibilityValue(summary.memberCount == 1 ? "1 member" : "\(summary.memberCount) members")
+            .accessibilityHint("Show group details")
+        }
+    }
+
     @ViewBuilder private func groupStatus(_ summary: GroupSummary) -> some View {
         if !summary.active {
             Label("Archived Group", systemImage: "archivebox").foregroundStyle(Color.muted)
@@ -329,6 +371,22 @@ private struct ThreadView: View {
                 session.path.append(.groupDetails(summary.id))
             }
             .foregroundStyle(Color.caution).frame(minHeight: 44)
+        }
+        lostTimer(summary)
+    }
+
+    /// Nothing can be sent while a group's last timer couldn't be verified, and nothing else in the chat says why.
+    @ViewBuilder private func lostTimer(_ summary: GroupSummary) -> some View {
+        if let destination, destination.roster.unavailablePolicy != nil, !destination.changingTimer {
+            if destination.timerAudience != nil {
+                Button(destination.timerLabel, systemImage: "timer") { session.path.append(.groupDetails(summary.id)) }
+                    .foregroundStyle(Color.caution).frame(minHeight: 44)
+            } else if summary.pending == nil, summary.keyProblem == nil, summary.connecting.isEmpty {
+                // Whoever set it is still in the group. The others can set a new one.
+                Label(destination.timerLabel, systemImage: "timer").foregroundStyle(Color.muted)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("Chat timer").accessibilityValue(destination.timerLabel)
+            }
         }
     }
 
@@ -482,7 +540,6 @@ struct ChatTimer: View {
                 switch thread {
                 case .direct(let peer):
                     _ = try await session.exchange.setDuration(duration, for: peer)
-                    await session.refresh()
                     session.sync()
                 case .group:
                     guard let reviewed, let target = group, target.change(since: reviewed) == nil,

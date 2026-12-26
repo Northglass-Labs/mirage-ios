@@ -12,6 +12,8 @@ struct PushNames: Codable, Equatable {
         let media: Bool
         /// Missing from a relay that doesn't tell photos from videos.
         var video: Bool?
+        /// Only for a reaction to something this phone sent: a "snap" or something in the "chat".
+        var reaction: String?
     }
 
     /// Where a notification carries its sealed note.
@@ -34,22 +36,34 @@ struct PushNames: Codable, Equatable {
         return try? JSONDecoder().decode(Note.self, from: clear)
     }
 
-    /// Leaves the plain text of the relay where this phone knows no better. `first` is false while an
-    /// earlier notification from the same chat is still there.
+    /// Whether no earlier notification from the same chat is still there. A reaction isn't one: someone asked
+    /// can react in a group before they answer.
+    func isFirst(_ note: Note, among shown: [UNNotificationContent]) -> Bool {
+        let thread = (note.group ?? note.sender).uuidString
+        return !shown.contains {
+            $0.threadIdentifier == thread && self.note($0.userInfo[Self.field] as? String)?.reaction == nil
+        }
+    }
+
+    /// Leaves the plain text of the relay where this phone knows no better. `first` is what `isFirst` says.
     func describe(_ note: Note, first: Bool = true, in content: UNMutableNotificationContent) {
-        let what = !note.media ? "New message"
-            : note.video.map { $0 ? "Sent a video" : "Sent a photo" } ?? "Sent a photo or video"
+        let what = !note.media ? "a chat" : note.video.map { $0 ? "a video" : "a photo" } ?? "a photo or video"
         content.threadIdentifier = (note.group ?? note.sender).uuidString
-        if let group = note.group {
+        if let reaction = note.reaction {
+            // In a group it can come from someone who is only a member there. It is never a friend request.
+            guard let name = asked?[note.sender] ?? friends[note.sender] ?? members[note.sender] else { return }
+            content.title = name
+            content.body = reaction == "snap" ? "Reacted to your snap" : "Reacted to your message"
+        } else if let group = note.group {
             guard let title = groups[group] else { return }
             content.title = title
-            content.body = members[note.sender].map { "\($0): \(what)" } ?? what
+            content.body = members[note.sender].map { "\($0) sent \(what)" } ?? "Sent \(what)"
         } else if let name = asked?[note.sender] {
             content.title = name
-            content.body = first && !note.media ? "Accepted your friend request" : what
+            content.body = first && !note.media ? "Accepted your friend request" : "Sent \(what)"
         } else if let name = friends[note.sender] {
             content.title = name
-            content.body = what
+            content.body = "Sent \(what)"
         } else if !note.media {
             // Nobody else can write, so it is a friend request.
             if let name = members[note.sender] { content.title = name }

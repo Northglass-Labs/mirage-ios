@@ -141,11 +141,15 @@ struct FriendRequestsView: View {
         guard session.active, !busy else { return }
         busy = true
         deciding = approve ? reviewID : nil
-        Task {
+        session.work {
             defer { (busy, deciding) = (false, nil) }
-            do { try await session.pairing.decide(reviewID, approve: approve) }
-            catch { session.alert = "Couldn’t update this request. It may have expired." }
-            await session.refresh()
+            do {
+                try await session.pairing.decide(reviewID, approve: approve)
+                await session.apply(StoreChange(people: true))
+            } catch {
+                session.alert = "Couldn’t update this request. It may have expired."
+                await session.refresh()
+            }
             session.sync()
         }
     }

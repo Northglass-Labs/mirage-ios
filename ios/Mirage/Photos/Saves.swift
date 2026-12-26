@@ -12,31 +12,34 @@ final class Saves {
         case first(Request)
         /// iOS doesn't let Mirage add anything.
         case settings
-        /// The same, for a shot in review. Leaving Mirage discards it.
-        case settingsInReview(SavedKind)
+        /// The same, for a shot in review. It is kept while the user is in Settings.
+        case settingsInReview
 
         var title: String {
             if case .first = self { return "Save to camera roll?" }
-            return "Mirage can’t save to your camera roll"
+            return "Mirage doesn’t have access to save to your camera roll"
         }
-        var message: String {
+        var message: String? {
             switch self {
             case .first: "The copy leaves Mirage. Chat timers won’t delete it, and iCloud Photos may upload it."
-            case .settings: "Allow Mirage to add photos in Settings, then try again."
-            case .settingsInReview(let kind):
-                "Mirage can save once you allow it in Settings. Opening Settings discards this \(kind.rawValue). "
-                    + "To keep it, send it as Save in chat first."
+            case .settings, .settingsInReview: nil
             }
         }
     }
     enum Stop { case user, left, call, review, expired }
 
     @ObservationIgnored var library: PhotoLibrary = SystemPhotoLibrary()
+    /// Leaves for Mirage’s page in Settings. False if iOS didn’t open it.
+    @ObservationIgnored var showSettings: @MainActor () async -> Bool = {
+        await UIApplication.shared.open(URL(string: UIApplication.openSettingsURLString)!)
+    }
     var question: Question?
     /// How much of a video is copied. Nil if nothing shows progress, and 1 once Photos has the copy.
     fileprivate(set) var progress: Double?
     /// From the tap on Save until iOS has answered, and for a video until its progress shows.
     fileprivate(set) var waiting = false
+    /// From the tap on Open Settings until Mirage is left. The card stays, and takes no other tap.
+    fileprivate(set) var opensSettings = false
     /// Briefly after each save.
     fileprivate(set) var saved: UUID?
     /// What that save was of. Nil for the shot in review.
@@ -73,6 +76,7 @@ final class Saves {
 
     func leave() {
         question = nil
+        opensSettings = false
         stop(.left)
         waiting = false
         // iOS may answer its question much later, or never. A copy ends by itself.
@@ -91,7 +95,7 @@ final class Saves {
 
     /// At the end Photos has the copy, so it can't be taken back.
     func cancel() {
-        if question != nil { question = nil }
+        if question != nil { if !opensSettings { question = nil } }
         else if let progress, progress < 1 { stop(.user) }
     }
 
@@ -141,7 +145,7 @@ extension Session {
         canReviewPhoto && !captionDraft.typing && !drawingDraft.active && videoReview?.submission == nil && !saves.busy
     }
 
-    /// A photo or video that was sent as Save in chat.
+    /// A photo or video that was sent into a chat.
     func saveItem(_ id: UUID) async { await save(.item(id)) }
 
     /// The user has read what saving means. Ask only once.
@@ -160,9 +164,7 @@ extension Session {
         let name = member ?? author.flatMap(friend)?.name ?? "your friend"
         switch support {
         case .ready: return nil
-        case .needsUpdate:
-            return "This can’t be saved, because \(name)’s version of Mirage can’t show save notices yet. "
-                + "Once they update, you can save new photos and videos they send as Save in chat."
+        case .needsUpdate: return "This can’t be saved until \(name) updates Mirage."
         case .sentBeforeUpdate: return "This is from before you and \(name) had both updated Mirage, so it can’t be saved."
         case .openedTooLate: return "This wasn’t opened within 30 days of being sent, so it can’t be saved."
         case .unavailable: return Self.cannotSave
@@ -199,7 +201,7 @@ extension Session {
             let allowed = await saves.library.authorize()
             try await returnedToMirage()
             guard allowed else {
-                if case .review = request { saves.question = .settingsInReview(videoReview == nil ? .photo : .video) }
+                if case .review = request { saves.question = .settingsInReview }
                 else { saves.question = .settings }
                 return
             }
@@ -227,6 +229,26 @@ extension Session {
             }
         }
         saves.copying = false
+    }
+
+    /// What is in review is stored before Settings opens. If it can't be, Settings doesn't open, and the review and its card
+    /// stay. If the review has ended behind its card, there is nothing to store.
+    func openSettings() async {
+        guard active, let question = saves.question, !saves.opensSettings else { return }
+        saves.opensSettings = true
+        // If Settings doesn't open, the copy goes before the app is suspended.
+        submissions += 1
+        defer {
+            saves.opensSettings = false
+            submissions -= 1
+        }
+        let keeps = question == .settingsInReview
+        if keeps, await !keepShot() {
+            guard active, review == nil, saves.question == question else { return }
+        }
+        let opened = await saves.showSettings()
+        saves.question = nil
+        if keeps, !opened { await dropKeptShot() }
     }
 
     private func support(for request: Saves.Request) async throws -> (ChatItem?, SaveSupport, explained: Bool) {
@@ -283,14 +305,12 @@ extension Session {
             UIApplication.shared.isIdleTimerDisabled = true
         }
         saves.waiting = false
-        let background = BackgroundTime()
         _ = camera.calls // Starts listening.
         let calls = NotificationCenter.default.addObserver(forName: CallMonitor.began, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.saves.stop(.call) }
         }
         defer {
             NotificationCenter.default.removeObserver(calls)
-            background.end()
             if saves.progress != nil {
                 saves.progress = nil
                 UIApplication.shared.isIdleTimerDisabled = false
@@ -338,22 +358,6 @@ extension Session {
                 for outcome in outcomes { state.finishSave(outcome.notice, succeeded: outcome.saved, now: now) }
             }
         } catch { saves.unsettled = outcomes + saves.unsettled }
-    }
-}
-
-/// Lets Photos finish, and its answer be stored, if the app is left meanwhile.
-@MainActor
-private final class BackgroundTime {
-    private var id = UIBackgroundTaskIdentifier.invalid
-
-    init() {
-        id = UIApplication.shared.beginBackgroundTask(withName: "Save to camera roll") { [weak self] in self?.end() }
-    }
-
-    func end() {
-        guard id != .invalid else { return }
-        UIApplication.shared.endBackgroundTask(id)
-        id = .invalid
     }
 }
 
@@ -426,20 +430,18 @@ struct SaveStatus: View {
         VStack(spacing: 16) {
             if let question = session.saves.question {
                 Text(question.title).font(.headline).accessibilityAddTraits(.isHeader)
-                Text(question.message).font(.subheadline)
+                if let message = question.message { Text(message).font(.subheadline) }
                 HStack(spacing: 12) {
                     switch question {
                     case .first(let request):
                         cancel
                         choice("Save") { Task { await session.confirmFirstSave(request) } }.bold()
-                    case .settings:
+                    case .settings, .settingsInReview:
                         cancel
                         openSettings.bold()
-                    case .settingsInReview:
-                        cancel.bold()
-                        openSettings
                     }
                 }
+                .disabled(session.saves.opensSettings)
             } else if let progress = session.saves.progress {
                 Text("Saving to camera roll…").font(.headline)
                 ProgressView(value: progress).accessibilityLabel("Saving")
@@ -456,10 +458,7 @@ struct SaveStatus: View {
     private var cancel: some View { choice("Cancel") { session.saves.cancel() } }
 
     private var openSettings: some View {
-        choice("Open Settings") {
-            session.saves.question = nil
-            UIApplication.shared.open(URL(string: UIApplication.openSettingsURLString)!)
-        }
+        choice("Open Settings") { Task { await session.openSettings() } }
     }
 
     private func choice(_ title: String, action: @escaping () -> Void) -> some View {

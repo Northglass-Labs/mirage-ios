@@ -188,9 +188,8 @@ final class CapabilityTests: XCTestCase {
         let server = CapabilityRelay(), phones = try await phones(server), a = phones[0]
         let friends = Set(phones.dropFirst().map(\.id)), full = Mutex(false), answers = Mutex(0)
         await server.advertise(Array(friends), 3)
-        let vault = try Vault(namespace: a.namespace, replace: { source, target in
+        let vault = try Vault(namespace: a.namespace, beforeCommit: {
             if full.withLock({ $0 }) { throw CocoaError(.fileWriteOutOfSpace) }
-            guard rename(source.path, target.path) == 0 else { throw CocoaError(.fileWriteUnknown) }
         })
         let relay = try Relay(base: a.relay.base) { request in
             let answer = try await server.respond(request)
@@ -280,7 +279,7 @@ final class CapabilityTests: XCTestCase {
 
         do {
             _ = try await a.exchange.sendVideo(seal(a), draft: long, to: .direct(b.id), playback: .once,
-                                               retention: .once, expectedPolicy: nil, audience: nil)
+                                               retention: .replay, expectedPolicy: nil, audience: nil)
             XCTFail("Build 6 cannot play this")
         } catch VideoTransfer.Failure.unsupported {}
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: staging), [])
@@ -289,7 +288,7 @@ final class CapabilityTests: XCTestCase {
         let review = try await a.exchange.preflightVideo(to: .direct(b.id), audience: nil, needs: ultra.capability)
         do {
             _ = try await a.exchange.sendVideo(seal(a), draft: long, reviewed: review, playback: .once,
-                                               retention: .once, expectedPolicy: nil)
+                                               retention: .replay, expectedPolicy: nil)
             XCTFail("The recipient was checked for another format")
         } catch VideoTransfer.Failure.unsupported {}
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: staging), [])
@@ -297,10 +296,10 @@ final class CapabilityTests: XCTestCase {
         XCTAssertTrue(empty.videoOutbox.isEmpty && empty.history.isEmpty)
 
         _ = try await a.exchange.sendVideo(seal(a), draft: ultra, reviewed: review, playback: .once,
-                                           retention: .once, expectedPolicy: nil)
+                                           retention: .replay, expectedPolicy: nil)
         await server.advertise([b.id], 2)
         _ = try await a.exchange.sendVideo(seal(a), draft: long, to: .direct(b.id), playback: .once,
-                                           retention: .once, expectedPolicy: nil, audience: nil)
+                                           retention: .replay, expectedPolicy: nil, audience: nil)
         let queued = try await a.state()
         XCTAssertEqual(queued.videoOutbox.count, 2)
     }
@@ -316,19 +315,19 @@ final class CapabilityTests: XCTestCase {
         let review = try await a.exchange.preflightVideo(to: .direct(b.id), audience: nil, needs: plain.capability)
         do {
             _ = try await a.exchange.sendVideo(seal(a), draft: captioned, reviewed: review, playback: .once,
-                                               retention: .once, expectedPolicy: nil)
+                                               retention: .replay, expectedPolicy: nil)
             XCTFail("The recipient was checked without the text")
         } catch VideoTransfer.Failure.unsupported {}
         do {
             _ = try await a.exchange.sendVideo(seal(a), draft: captioned, to: .direct(b.id), playback: .once,
-                                               retention: .once, expectedPolicy: nil, audience: nil)
+                                               retention: .replay, expectedPolicy: nil, audience: nil)
             XCTFail("Build 6 would not show the text")
         } catch VideoTransfer.Failure.unsupported {}
         let empty = try await a.state()
         XCTAssertTrue(empty.videoOutbox.isEmpty && empty.history.isEmpty)
         await server.advertise([b.id], 2)
         _ = try await a.exchange.sendVideo(seal(a), draft: captioned, to: .direct(b.id), playback: .once,
-                                           retention: .once, expectedPolicy: nil, audience: nil)
+                                           retention: .replay, expectedPolicy: nil, audience: nil)
         let queued = try await a.state()
         XCTAssertEqual(queued.videoOutbox.values.map(\.needs), [.build7], "Asked again before the upload")
     }

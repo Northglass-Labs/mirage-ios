@@ -140,12 +140,14 @@ final class GroupViewerTests: XCTestCase {
         let message = UUID()
         let b = try await photo(first, from: alice, retention: .replay, message: message)
         let c = try await photo(second, from: alice, retention: .replay, message: message)
-        let once = try await photo(first, from: casey, retention: .once)
+        let other = try await photo(first, from: casey, retention: .replay)
         let left = try await session(first), right = try await session(second)
-        _ = try await left.viewer.open(once, now: wall)
+        _ = try await left.viewer.open(other, now: wall)
+        left.viewer.dismiss()
+        _ = try left.viewer.replay()
         left.viewer.dismiss()
         XCTAssertThrowsError(try left.viewer.replay())
-        let spent = try? await left.viewer.open(once, now: wall)
+        let spent = try? await left.viewer.open(other, now: wall)
         XCTAssertNil(spent)
         _ = try await left.viewer.open(b, now: wall)
         _ = try await right.viewer.open(c, now: wall)
@@ -174,7 +176,7 @@ final class GroupViewerTests: XCTestCase {
         let vault = try await seed(bob)
         let first = try await photo(vault, from: alice, retention: .replay)
         let second = try await photo(vault, from: casey, retention: .replay)
-        let personal = try await photo(vault, from: alice, retention: .once, direct: true)
+        let personal = try await photo(vault, from: alice, retention: .replay, direct: true)
         let app = try await session(vault)
         app.path = []
         app.viewer.tapDelay = .zero
@@ -236,9 +238,8 @@ final class GroupViewerTests: XCTestCase {
 
     func testFirstViewWriteFailuresAndInterruption() async throws {
         let failing = Mutex(false)
-        let vault = try await seed(bob, vault: Vault(namespace: namespaces[0], replace: { source, target in
+        let vault = try await seed(bob, vault: Vault(namespace: namespaces[0], beforeCommit: {
             if failing.withLock({ $0 }) { throw CocoaError(.fileWriteOutOfSpace) }
-            guard rename(source.path, target.path) == 0 else { throw CocoaError(.fileWriteUnknown) }
         }))
         let inline = try await photo(vault, from: casey)
         let timed = try await photo(vault, from: casey, seconds: 5)
@@ -269,6 +270,8 @@ final class GroupViewerTests: XCTestCase {
         XCTAssertEqual(app.viewer.replayID, temporary)
         app.setActive(false)
         XCTAssertThrowsError(try app.viewer.replay())
+        XCTAssertTrue(app.canReveal(item), "It was read before, and stays under the cover")
+        app.leave()
         XCTAssertFalse(app.canReveal(item))
     }
 
@@ -366,6 +369,7 @@ final class GroupViewerTests: XCTestCase {
         try await app.deleteItem(inline)
         let gone = try? await vault.read(inline)
         XCTAssertNil(gone)
+        for _ in 0..<500 where !app.inbox.blockedCopies(for: thread).isEmpty { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertTrue(app.inbox.blockedCopies(for: thread).isEmpty)
     }
 

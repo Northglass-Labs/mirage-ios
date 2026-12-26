@@ -19,6 +19,17 @@ final class VideoDraft: Sendable {
         self.picture = picture
     }
 
+    /// A clip that was sealed as it is, in the clear again.
+    convenience init(_ video: SealedVideo, _ clip: KeptShot.Clip, in files: VideoFiles) throws {
+        let clear = try files.newRecording(reserving: video.manifest.validate() + 10_000_000)
+        do { try files.unseal(video, to: clear) } catch {
+            try? FileManager.default.removeItem(at: clear)
+            throw error
+        }
+        self.init(files: files, url: clear, quality: clip.quality, hasAudio: clip.hasAudio, durationMS: clip.durationMS,
+                  picture: clip.picture)
+    }
+
     deinit { discard() }
 
     var metadata: VideoMetadata { VideoMetadata(quality: quality, durationMS: durationMS, hasAudio: hasAudio) }

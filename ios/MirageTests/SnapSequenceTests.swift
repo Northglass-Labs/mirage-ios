@@ -29,12 +29,11 @@ final class SnapSequenceTests: XCTestCase {
 
     override func setUp() async throws {
         let opening = opening
-        vault = try Vault(namespace: namespace, replace: { source, target in
+        vault = try Vault(namespace: namespace, beforeCommit: {
             // Creating the vault writes too, on the main thread.
             guard Thread.isMainThread || DispatchQueue.main.sync(execute: { MainActor.assumeIsolated { opening.reached() } }) else {
                 throw CocoaError(.fileWriteOutOfSpace)
             }
-            guard rename(source.path, target.path) == 0 else { throw CocoaError(.fileWriteUnknown) }
         })
         let ids = [friend, other], me = me
         try await vault.transaction { state in
@@ -61,7 +60,7 @@ final class SnapSequenceTests: XCTestCase {
         try? FileManager.default.removeItem(at: URL.applicationSupportDirectory.appending(path: namespace.uuidString))
     }
 
-    private func snap(_ retention: Retention = .once, at second: Int64, from sender: UUID? = nil,
+    private func snap(_ retention: Retention = .replay, at second: Int64, from sender: UUID? = nil,
                       seconds: Int? = nil) async throws -> UUID {
         let size = CGSize(width: 6, height: 6), id = UUID()
         let photo = try PhotoCodec.prepare(UIGraphicsImageRenderer(size: size).jpegData(withCompressionQuality: 1) {
@@ -268,7 +267,7 @@ final class SnapSequenceTests: XCTestCase {
                 $0.path = []
             }),
             ("another chat", { [other] in $0.path = [.conversation(other)] }),
-            ("inactive", { $0.setActive(false); $0.active = true; $0.viewer.setActive(true) }),
+            ("the background", { $0.setActive(false); $0.leave(); $0.active = true; $0.viewer.setActive(true) }),
             ("expiry", { [self] in
                 wall += 90_000
                 await $0.refresh()
@@ -286,10 +285,11 @@ final class SnapSequenceTests: XCTestCase {
         }
         // Snaps from another chat.
         _ = try await viewTwo()
-        _ = try await snap(at: 60, from: other)
+        let theirs = try await snap(at: 60, from: other)
         try await start(.direct(other))
         session.closeSnap()
-        XCTAssertEqual(session.viewer.replayIDs, [])
+        await session.refresh()
+        XCTAssertEqual(session.viewer.replayIDs, [theirs])
         // Lost trust.
         _ = try await viewTwo()
         let friend = friend
@@ -380,7 +380,7 @@ final class SnapSequenceTests: XCTestCase {
         XCTAssertNil(session.alert)
         session.path = [.conversation(chat)]
         await session.refresh()
-        XCTAssertEqual(session.viewer.replayIDs, [second])
+        XCTAssertEqual(session.viewer.replayIDs, [first, second])
     }
 
     func testAfterCloseTheSpentSnapIsTheLast() async throws {

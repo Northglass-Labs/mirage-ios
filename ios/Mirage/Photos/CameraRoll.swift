@@ -105,16 +105,9 @@ actor CameraRoll {
         let clear = try files.newRecording(reserving: Int(size) + 2 * copy + Self.spare)
         defer { Self.remove(clear) }
         try await withTaskCancellationHandler {
-            try ProtectedFiles.write(Data(), to: clear)
-            let file = try FileHandle(forWritingTo: clear)
-            defer { try? file.close() }
-            for start in stride(from: 0, to: size, by: VideoManifest.clearPartSize) {
+            try files.unseal(video, to: clear) { written in
+                report(0.1 * Double(written) / Double(size), to: progress)
                 try check()
-                let end = min(size, start + Int64(VideoManifest.clearPartSize))
-                try autoreleasepool {
-                    try file.write(contentsOf: VideoParts.read(start..<end, from: video, in: files.committed))
-                }
-                report(0.1 * Double(end) / Double(size), to: progress)
             }
         } onCancel: { Self.remove(clear) }
         try await save(clear, muted: false, marks: marks, progress: progress)

@@ -23,7 +23,7 @@ final class FriendLinkFlowTests: XCTestCase {
         let app = launch("friendOpen")
         let name = app.textFields["Your first name"]
         XCTAssertTrue(name.waitForExistence(timeout: 6))
-        XCTAssertFalse(app.buttons["Send"].exists)
+        XCTAssertFalse(app.buttons["Send To"].exists)
         XCTAssertFalse(app.buttons["Add"].isEnabled)
         XCTAssertFalse(app.staticTexts["Waiting for approval"].exists)
         snapshot("FriendReview")
@@ -40,7 +40,7 @@ final class FriendLinkFlowTests: XCTestCase {
         name.typeText("  Fern  ")
         app.buttons["Add"].doubleTap()
         XCTAssertTrue(app.staticTexts["Waiting for approval"].waitForExistence(timeout: 5))
-        XCTAssertFalse(app.buttons["Send"].exists)
+        XCTAssertFalse(app.buttons["Send To"].exists)
         XCTAssertFalse(app.buttons["Add"].exists)
         app.buttons["Back to Chats"].tap()
         XCTAssertTrue(app.staticTexts["Waiting for approval"].waitForExistence(timeout: 4))
@@ -120,7 +120,7 @@ final class FriendLinkFlowTests: XCTestCase {
         app.buttons["Chats"].tap()
         XCTAssertTrue(app.staticTexts["Lake trip"].waitForExistence(timeout: 4))
         XCTAssertEqual(app.staticTexts.matching(identifier: "River").count, 2)
-        XCTAssertFalse(app.buttons["Send"].exists)
+        XCTAssertFalse(app.buttons["Send To"].exists)
         XCTAssertFalse(app.buttons["Send photo to Friend · AB1200"].exists)
         snapshot("FriendRequests")
         let approve = app.buttons.matching(identifier: "Approve").matching(
@@ -268,7 +268,7 @@ final class FriendLinkFlowTests: XCTestCase {
         app.navigationBars.buttons.firstMatch.tap()
         app.buttons["Camera"].tap()
         app.buttons["Take photo"].tap()
-        app.buttons["Choose recipient"].tap()
+        app.buttons["Send To"].tap()
         XCTAssertTrue(app.buttons["River"].isEnabled)
     }
 }

@@ -35,6 +35,8 @@ final class VideoReview {
     private var access: ViewingAccess?
     var hasAccess: Bool { access?.isValid != false }
     var submission: Task<Void, Never>?
+    /// The app was left while this was being sent. The clip is gone then, unless it was queued in time.
+    @ObservationIgnored var isLost = false
 
     // Muting for export uses volume. isMuted is a permanent stop signal,
     // including while a seek is completing on another thread.

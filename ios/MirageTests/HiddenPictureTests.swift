@@ -139,14 +139,15 @@ final class HiddenPictureTests: XCTestCase {
             let tray: LibraryTray
             var body: some View { LibraryTrayView(tray: tray, items: tray.items).frame(width: 390) }
         }
-        let window = try show(corner(Holder(tray: tray)))
+        // iOS 27 keeps a touch on the topmost points of the screen for itself, and the tray is never there.
+        let top = 100.0, window = try show(corner(Holder(tray: tray).padding(.top, top)))
         // The first is 84 points wide, and its button lies in the corner at the top right. The second begins at 92.
         try await wait("both on the screen") {
-            let spots = [CGPoint(x: 42, y: 60), CGPoint(x: 134, y: 60), CGPoint(x: 42, y: 200)]
+            let spots = [CGPoint(x: 42, y: top + 60), CGPoint(x: 134, y: top + 60), CGPoint(x: 42, y: top + 200)]
             let found = try spots.map { try colors(in: CGRect(origin: $0, size: CGSize(width: 1, height: 1)), of: window) }
             return found[0] == found[1] && found[0] != found[2]
         }
-        try await Touches.tap(CGPoint(x: 72, y: 14), in: window)
+        try await Touches.tap(CGPoint(x: 72, y: top + 14), in: window)
         try await wait("a removed photo") { tray.items.count < 2 }
         XCTAssertEqual(tray.items.map(\.id), [second])
     }

@@ -28,7 +28,7 @@ struct StoryAudienceView: View {
         }
         .listPage()
         .overlay { if people.isEmpty { ContentUnavailableView("No Friends Yet", systemImage: "person.2") } }
-        .navigationTitle("Who Can See My Story").navigationBarTitleDisplayMode(.inline)
+        .navigationTitle("Visibility").navigationBarTitleDisplayMode(.inline)
     }
 
     private func row(_ friend: Friend, _ access: StoryAccess) -> some View {

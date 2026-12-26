@@ -97,7 +97,7 @@ final class SavesTests: XCTestCase {
         XCTAssertEqual(counts, [asked, added], line: line)
     }
 
-    // MARK: Received and sent as Save in chat
+    // MARK: Received and sent into the chat
 
     func testFirstSaveIsExplainedOnceAndEachSaveIsTold() async throws {
         let (a, b) = try await friends()
@@ -159,8 +159,7 @@ final class SavesTests: XCTestCase {
         let session = try await session(b, explained: false, chat: a.id)
         let name = try XCTUnwrap(session.friend(a.id)?.name)
         await session.saveItem(id)
-        XCTAssertEqual(session.alert, "This can’t be saved, because \(name)’s version of Mirage can’t show save notices yet. "
-                       + "Once they update, you can save new photos and videos they send as Save in chat.")
+        XCTAssertEqual(session.alert, "This can’t be saved until \(name) updates Mirage.")
         XCTAssertNil(session.saves.question)
         await expect(asked: 0, added: 0)
     }
@@ -186,8 +185,7 @@ final class SavesTests: XCTestCase {
         let session = try await session(b, explained: false, chat: a.id)
         let name = try XCTUnwrap(session.friend(a.id)?.name)
         await session.saveItem(id)
-        XCTAssertEqual(session.alert, "This can’t be saved, because \(name)’s version of Mirage can’t show save notices yet. "
-                       + "Once they update, you can save new photos and videos they send as Save in chat.")
+        XCTAssertEqual(session.alert, "This can’t be saved until \(name) updates Mirage.")
         session.alert = nil
         try await b.vault.transaction { $0.build7Peers = [a.id] }
         await session.saveItem(id)
@@ -238,28 +236,25 @@ final class SavesTests: XCTestCase {
         XCTAssertTrue(waiting.isEmpty, "A's phone confirmed it")
     }
 
-    func testViewOnceAndReplayableSnapsAreNeverSaved() async throws {
+    func testLimitedSnapsAreNeverSaved() async throws {
         let (a, b) = try await friends()
-        for retention in [Retention.once, .replay] {
-            let message = try await a.exchange.send(photo(), to: b.id, seconds: nil, retention: retention, expectedPolicy: .initial)
-            for phone in [a, b] { try await phone.sync() }
-            for phone in [a, b] {
-                let id = try await item(message, on: phone)
-                let session = try await session(phone, chat: phone.id == a.id ? b.id : a.id)
-                await session.saveItem(id)
-                XCTAssertEqual(session.alert, "This can’t be saved any more.")
-                guard phone.id == b.id else { continue }
-                _ = try await session.viewer.open(id, now: Date())
-                XCTAssertTrue(session.viewer.isPresenting)
-                XCTAssertNil(session.viewer.savedItem)
-                session.viewer.dismiss()
-                guard retention == .replay else { continue }
-                _ = try session.viewer.replay(id)
-                XCTAssertTrue(session.viewer.isPresenting)
-                XCTAssertNil(session.viewer.savedItem)
-                await session.saveItem(id)
-                session.viewer.dismiss()
-            }
+        let message = try await a.exchange.send(photo(), to: b.id, seconds: nil, retention: .replay, expectedPolicy: .initial)
+        for phone in [a, b] { try await phone.sync() }
+        for phone in [a, b] {
+            let id = try await item(message, on: phone)
+            let session = try await session(phone, chat: phone.id == a.id ? b.id : a.id)
+            await session.saveItem(id)
+            XCTAssertEqual(session.alert, "This can’t be saved any more.")
+            guard phone.id == b.id else { continue }
+            _ = try await session.viewer.open(id, now: Date())
+            XCTAssertTrue(session.viewer.isPresenting)
+            XCTAssertNil(session.viewer.savedItem)
+            session.viewer.dismiss()
+            _ = try session.viewer.replay(id)
+            XCTAssertTrue(session.viewer.isPresenting)
+            XCTAssertNil(session.viewer.savedItem)
+            await session.saveItem(id)
+            session.viewer.dismiss()
         }
         await expect(asked: 0, added: 0)
     }
@@ -288,7 +283,7 @@ final class SavesTests: XCTestCase {
     func testNoSnapFollowsBehindAQuestion() async throws {
         let (a, b) = try await friends()
         let saved = try await send(photo(), from: a, to: b)
-        let once = try await send(photo(0.2), .once, from: a, to: b)
+        let limited = try await send(photo(0.2), .replay, from: a, to: b)
         let session = try await session(b, explained: false)
         session.page = .chats
         session.viewer.tapDelay = .zero
@@ -300,7 +295,7 @@ final class SavesTests: XCTestCase {
         session.viewer.tap()
         try await wait("the end") { !session.showsSnaps }
         let state = try await b.state()
-        XCTAssertEqual(state.history[once]?.isUnread, true)
+        XCTAssertEqual(state.history[limited]?.isUnread, true)
     }
 
     // MARK: Interruptions
@@ -357,7 +352,6 @@ final class SavesTests: XCTestCase {
                 await library.whileAsking(nil)
                 _ = try await reviewVideo(session)
             }
-            let caption = session.captionDraft.caption
             let new = Task {
                 if copying { await session.saveReview() } else { await session.saveItem(id) }
             }
@@ -400,9 +394,8 @@ final class SavesTests: XCTestCase {
     func testWhatPhotosDidIsStoredOnceTheVaultCanBe() async throws {
         let (a, b) = try await friends()
         let id = try await send(photo(), from: a, to: b), locked = Shared(false)
-        let vault = try Vault(namespace: b.namespace, writeFile: { data, url, options in
+        let vault = try Vault(namespace: b.namespace, beforeCommit: {
             if locked.value { throw CocoaError(.fileWriteNoPermission) }
-            try data.write(to: url, options: options)
         })
         let session = try await session(b, vault: vault, chat: a.id)
         await library.whileAdding { locked.value = true }
@@ -461,7 +454,7 @@ final class SavesTests: XCTestCase {
         let state = try await a.state()
         XCTAssertTrue(state.pendingEvents?.isEmpty != false)
         XCTAssertTrue(state.history.isEmpty)
-        await session.sendPhoto(to: b.id, seconds: nil, retention: .once, expectedPolicy: nil)
+        await session.sendPhoto(to: b.id, seconds: nil, retention: .replay, expectedPolicy: nil)
         XCTAssertNil(session.draft)
         XCTAssertNil(session.alert)
     }
@@ -503,7 +496,7 @@ final class SavesTests: XCTestCase {
             await session.refresh()
             session.alert = nil
             let clip = try await reviewVideo(session)
-            let caption = try XCTUnwrap(session.captionDraft.caption)
+            XCTAssertNotNil(session.captionDraft.caption)
             let save = Task { await session.saveReview() }
             try await wait(name) { (session.saves.progress ?? 0) > 0.2 }
             XCTAssertTrue(session.saves.covers)
@@ -525,7 +518,7 @@ final class SavesTests: XCTestCase {
 
     // MARK: Videos in a chat
 
-    /// B holds a video that A sent as Save in chat. Their relay takes videos and photos.
+    /// B holds a video that A sent into the chat. Their relay takes videos and photos.
     private func sendVideo(_ caption: SnapCaption?, playback: VideoPlayback = .once,
                            frames: Int = 60) async throws -> (GroupPhone, GroupPhone, sent: UUID, received: UUID) {
         let mailbox = VideoMailbox()
@@ -645,7 +638,7 @@ final class SavesTests: XCTestCase {
     func testATapUntilIOSAnswersOpensNothing() async throws {
         let (a, b) = try await friends()
         let saved = try await send(photo(), from: a, to: b)
-        let once = try await send(photo(0.2), .once, from: a, to: b)
+        let limited = try await send(photo(0.2), .replay, from: a, to: b)
         let session = try await session(b, explained: false)
         try await openFromChats(session, a.id, showing: saved)
         await session.saveItem(saved)
@@ -661,12 +654,12 @@ final class SavesTests: XCTestCase {
         XCTAssertFalse(session.saves.covers)
         await expect(asked: 1, added: 1)
         let state = try await b.state()
-        XCTAssertEqual(state.history[once]?.isUnread, true)
+        XCTAssertEqual(state.history[limited]?.isUnread, true)
     }
 
     func testAVideoThatEndsUntilIOSAnswersOpensNothing() async throws {
         let (a, b, _, saved) = try await sendVideo(nil, frames: 90)
-        let once = try await send(photo(0.2), .once, from: a, to: b)
+        let limited = try await send(photo(0.2), .replay, from: a, to: b)
         let session = try await session(b, explained: false)
         let window = try mount(session)
         defer { window.isHidden = true }
@@ -683,12 +676,12 @@ final class SavesTests: XCTestCase {
         XCTAssertFalse(session.showsSnaps)
         await expect(asked: 1, added: 1)
         let state = try await b.state()
-        XCTAssertEqual(state.history[once]?.isUnread, true)
+        XCTAssertEqual(state.history[limited]?.isUnread, true)
     }
 
     func testATapBeforeAVideoShowsItsProgressOpensNothing() async throws {
         let (a, b, _, saved) = try await sendVideo(nil, frames: 90)
-        let once = try await send(photo(0.2), .once, from: a, to: b)
+        let limited = try await send(photo(0.2), .replay, from: a, to: b)
         let session = try await session(b)
         let window = try mount(session)
         defer { window.isHidden = true }
@@ -704,29 +697,27 @@ final class SavesTests: XCTestCase {
         XCTAssertFalse(session.showsSnaps)
         await expect(asked: 1, added: 1)
         let state = try await b.state()
-        XCTAssertEqual(state.history[once]?.isUnread, true)
+        XCTAssertEqual(state.history[limited]?.isUnread, true)
     }
 
     // MARK: Keeping the shot
 
-    func testDeniedAccessWarnsThatSettingsDiscardsTheReview() async throws {
+    func testDeniedAccessLeavesTheReviewOnTheScreen() async throws {
         let (_, b) = try await friends()
         let session = try await session(b)
         await library.deny()
         let photo = try photo()
         session.draft = Draft(photo: photo, image: try PhotoCodec.render(photo))
         await session.saveReview()
-        XCTAssertEqual(session.saves.question, .settingsInReview(.photo))
-        XCTAssertEqual(session.saves.question?.title, "Mirage can’t save to your camera roll")
-        XCTAssertEqual(session.saves.question?.message.hasSuffix(
-            "Opening Settings discards this photo. To keep it, send it as Save in chat first."), true)
+        XCTAssertEqual(session.saves.question, .settingsInReview)
         XCTAssertNotNil(session.draft)
-        session.saves.question = nil
+        session.saves.cancel()
+        XCTAssertNil(session.saves.question)
         session.discardReview()
         _ = try await reviewVideo(session)
         await session.saveReview()
-        XCTAssertEqual(session.saves.question?.message.hasSuffix(
-            "Opening Settings discards this video. To keep it, send it as Save in chat first."), true)
+        XCTAssertEqual(session.saves.question, .settingsInReview)
+        XCTAssertNotNil(session.videoReview)
         await expect(asked: 2, added: 0)
     }
 
@@ -736,7 +727,7 @@ final class SavesTests: XCTestCase {
         let photo = try photo()
         session.draft = Draft(photo: photo, image: try PhotoCodec.render(photo))
         await library.whileAsking {
-            await session.sendPhoto(to: b.id, seconds: nil, retention: .once, expectedPolicy: nil)
+            await session.sendPhoto(to: b.id, seconds: nil, retention: .replay, expectedPolicy: nil)
         }
         await session.saveReview()
         XCTAssertNotNil(session.draft)
@@ -744,7 +735,7 @@ final class SavesTests: XCTestCase {
         session.discardReview()
         let clip = try await reviewVideo(session)
         await library.whileAsking {
-            await session.sendVideo(playback: .once, retention: .once, to: .direct(b.id), audience: nil, policy: nil)
+            await session.sendVideo(playback: .once, retention: .replay, to: .direct(b.id), audience: nil, policy: nil)
         }
         await session.saveReview()
         XCTAssertTrue(session.videoReview?.draft === clip)
@@ -839,7 +830,6 @@ final class SavesTests: XCTestCase {
         for inReview in [true, false] {
             session.alert = nil
             if inReview { _ = try await reviewVideo(session) }
-            let caption = session.captionDraft.caption
             let save = Task {
                 if inReview { await session.saveReview() } else { await session.saveItem(id) }
             }

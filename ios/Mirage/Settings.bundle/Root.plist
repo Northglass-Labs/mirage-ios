@@ -32,6 +32,34 @@
             <key>Type</key>
             <string>PSGroupSpecifier</string>
             <key>FooterText</key>
+            <string>Mirage uses GRDB.swift 5.26.0-signal.3, copyright 2015–2020 Gwendal Roué, licensed under the MIT License.</string>
+        </dict>
+        <dict>
+            <key>Type</key>
+            <string>PSChildPaneSpecifier</string>
+            <key>Title</key>
+            <string>GRDB.swift license</string>
+            <key>File</key>
+            <string>GRDB</string>
+        </dict>
+        <dict>
+            <key>Type</key>
+            <string>PSGroupSpecifier</string>
+            <key>FooterText</key>
+            <string>Mirage uses SQLCipher 4.22.0-signal.1, copyright 2025 ZETETIC LLC, licensed under a BSD-style license.</string>
+        </dict>
+        <dict>
+            <key>Type</key>
+            <string>PSChildPaneSpecifier</string>
+            <key>Title</key>
+            <string>SQLCipher license</string>
+            <key>File</key>
+            <string>SQLCipher</string>
+        </dict>
+        <dict>
+            <key>Type</key>
+            <string>PSGroupSpecifier</string>
+            <key>FooterText</key>
             <string>The emoji list uses data from Unicode Emoji 17.0 and CLDR 48, copyright 1991–2026 Unicode, Inc., licensed under the Unicode License v3.</string>
         </dict>
         <dict>

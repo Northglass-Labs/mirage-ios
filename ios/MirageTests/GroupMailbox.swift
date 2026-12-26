@@ -310,7 +310,12 @@ actor GroupMailbox {
                 receipt["verificationPeer"] = actor == receipt["verificationPeer"] as? String ? UUID().uuidString.lowercased() : actor
                 message["group"] = receipt
             }
+            // For a phone that fetches the picture on its own.
+            if body["content"] as? Bool == false { message["ciphertext"] = nil }
             return try json(message)
+        case "/v1/fetch-content":
+            guard let picture = deliveries[try XCTUnwrap(deliveryID)]?["ciphertext"] as? String else { return (404, Data()) }
+            return (200, try XCTUnwrap(Data(base64Encoded: picture)))
         case "/v1/ack":
             if faults.remove("ack") != nil { throw URLError(.timedOut) }
             acknowledged.append(try XCTUnwrap(deliveryID))

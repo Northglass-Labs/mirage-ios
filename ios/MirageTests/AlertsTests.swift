@@ -1,5 +1,7 @@
+import CryptoKit
 import SignalKit
 import Synchronization
+import UIKit
 import UserNotifications
 import XCTest
 @testable import Mirage
@@ -35,14 +37,17 @@ final class AlertsTests: XCTestCase {
         XCTAssertEqual(PushNames().key.count, 32)
     }
 
+    /// The title, the text and the thread of a notification, which the relay sends with a plain text.
+    private func shown(_ note: PushNames.Note, by names: PushNames, first: Bool = true) -> [String] {
+        let content = UNMutableNotificationContent()
+        (content.title, content.body) = ("Mirage", "New message")
+        names.describe(note, first: first, in: content)
+        return [content.title, content.body, content.threadIdentifier]
+    }
+
     func testNotificationsSayWhoAndWhereWithoutTheMessage() throws {
         var names = PushNames(key: Data(0..<32))
-        func shown(_ note: PushNames.Note, first: Bool = true) -> [String] {
-            let content = UNMutableNotificationContent()
-            (content.title, content.body) = ("Mirage", "New message")
-            names.describe(note, first: first, in: content)
-            return [content.title, content.body, content.threadIdentifier]
-        }
+        func shown(_ note: PushNames.Note, first: Bool = true) -> [String] { self.shown(note, by: names, first: first) }
         let text = PushNames.Note(sender: sender, media: false), photo = PushNames.Note(sender: sender, media: true)
         let post = PushNames.Note(sender: sender, group: group, media: false)
         // Someone this phone doesn't know can only be asking to connect.
@@ -54,12 +59,12 @@ final class AlertsTests: XCTestCase {
         names.members = [:]
         names.asked = [sender: "Avery"]
         XCTAssertEqual(shown(text), ["Avery", "Accepted your friend request", sender.uuidString])
-        XCTAssertEqual(shown(text, first: false), ["Avery", "New message", sender.uuidString])
+        XCTAssertEqual(shown(text, first: false), ["Avery", "Sent a chat", sender.uuidString])
         XCTAssertEqual(shown(photo), ["Avery", "Sent a photo or video", sender.uuidString])
         names.asked = nil
         names.friends = [sender: "Avery"]
         names.groups = [group: "Trip"]
-        XCTAssertEqual(shown(text), ["Avery", "New message", sender.uuidString])
+        XCTAssertEqual(shown(text), ["Avery", "Sent a chat", sender.uuidString])
         XCTAssertEqual(shown(photo), ["Avery", "Sent a photo or video", sender.uuidString])
         for (video, words) in [(false, "Sent a photo"), (true, "Sent a video")] {
             let note = try JSONDecoder().decode(PushNames.Note.self, from: Data("""
@@ -67,9 +72,17 @@ final class AlertsTests: XCTestCase {
             """.utf8))
             XCTAssertEqual(shown(note), ["Avery", words, sender.uuidString])
         }
-        XCTAssertEqual(shown(post), ["Trip", "New message", group.uuidString])
+        XCTAssertEqual(shown(post), ["Trip", "Sent a chat", group.uuidString])
         names.members = [sender: "Avery"]
-        XCTAssertEqual(shown(post), ["Trip", "Avery: New message", group.uuidString])
+        XCTAssertEqual(shown(post), ["Trip", "Avery sent a chat", group.uuidString])
+        for (video, words) in [(false, "a photo"), (true, "a video"), (nil, "a photo or video")] {
+            let note = PushNames.Note(sender: sender, group: group, media: true, video: video)
+            names.members = [sender: "Avery"]
+            XCTAssertEqual(shown(note), ["Trip", "Avery sent \(words)", group.uuidString])
+            names.members = [:]
+            XCTAssertEqual(shown(note), ["Trip", "Sent \(words)", group.uuidString])
+        }
+        names.members = [sender: "Avery"]
 
         try names.save(to: file)
         XCTAssertEqual(PushNames.load(from: file), names)
@@ -77,6 +90,53 @@ final class AlertsTests: XCTestCase {
         try Data(#"{"key":"AAAA","friends":[],"members":[],"groups":[],"approved":["\#(sender.uuidString)"]}"#.utf8).write(to: file)
         XCTAssertEqual(PushNames.load(from: file)?.key, Data(count: 3))
         XCTAssertEqual(try file.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup, true)
+    }
+
+    func testAReactionsNotificationSaysWhoReactedAndToWhat() throws {
+        for (kind, words) in [("snap", "Reacted to your snap"), ("chat", "Reacted to your message")] {
+            let note = try JSONDecoder().decode(PushNames.Note.self, from: Data("""
+            {"sender":"\(sender.uuidString.lowercased())","media":false,"reaction":"\(kind)"}
+            """.utf8))
+            var names = PushNames()
+            // Nobody this phone can name. It is still no friend request.
+            XCTAssertEqual(shown(note, by: names), ["Mirage", "New message", sender.uuidString])
+            names.friends = [sender: "Avery"]
+            XCTAssertEqual(shown(note, by: names), ["Avery", words, sender.uuidString])
+            names.friends = [:]
+            names.asked = [sender: "Avery"]
+            for first in [true, false] {
+                XCTAssertEqual(shown(note, by: names, first: first), ["Avery", words, sender.uuidString], "Not an answer")
+            }
+            names.asked = nil
+            names.members = [sender: "Avery"]
+            XCTAssertEqual(shown(note, by: names), ["Avery", words, sender.uuidString], "Someone from a group")
+        }
+    }
+
+    /// The first thing that someone asked sends is their yes, unless it is a reaction in a group.
+    func testAReactionStillShownIsNoAnswer() throws {
+        let names = PushNames()
+        func shown(_ note: PushNames.Note?, in thread: UUID) throws -> UNNotificationContent {
+            let content = UNMutableNotificationContent()
+            content.threadIdentifier = thread.uuidString
+            let clear = try note.map { try JSONEncoder().encode($0) }
+            let box = try clear.map { try AES.GCM.seal($0, using: SymmetricKey(data: names.key)).combined }
+            content.userInfo[PushNames.field] = box??.base64EncodedString() ?? "?"
+            return content
+        }
+        let text = PushNames.Note(sender: sender, media: false), post = PushNames.Note(sender: sender, group: group, media: false)
+        let reactions = try ["snap", "chat"].map {
+            try shown(PushNames.Note(sender: sender, media: false, reaction: $0), in: sender)
+        }
+        XCTAssertNotNil(names.note(reactions[0].userInfo[PushNames.field] as? String)?.reaction)
+        XCTAssertTrue(names.isFirst(text, among: []))
+        XCTAssertTrue(names.isFirst(text, among: reactions))
+        XCTAssertFalse(names.isFirst(text, among: [try shown(text, in: sender)]))
+        XCTAssertFalse(names.isFirst(text, among: reactions + [try shown(text, in: sender)]))
+        XCTAssertFalse(names.isFirst(text, among: [try shown(nil, in: sender)]), "It may have been their answer")
+        // What they wrote in a group is in another thread.
+        XCTAssertTrue(names.isFirst(text, among: [try shown(post, in: group)]))
+        XCTAssertFalse(names.isFirst(post, among: [try shown(post, in: group)]))
     }
 
     func testRegistrationHasExactlyTheFieldsTheRelayTakes() throws {
@@ -146,10 +206,219 @@ final class AlertsTests: XCTestCase {
         XCTAssertEqual(session.path, [])
     }
 
+    func testAReactionsNotificationOpensTheChatTheReactionIsIn() async throws {
+        let mail = ReactionRelay(), all = try await mail.groups.phones(namespaces)
+        let phones = try [all.0, all.1, all.2].map { phone in
+            GroupPhone(namespace: phone.namespace, card: phone.card, vault: phone.vault,
+                       relay: try Relay(base: phone.relay.base) { try await mail.respond($0) })
+        }
+        let (a, b, c) = (phones[0], phones[1], phones[2])
+        let group = try await a.service.create(title: "Trip", peers: [b.id, c.id])
+        for phone in [b, c] { try await phone.service.refresh() }
+        try await b.verify(c, in: group)
+        try await c.verify(b, in: group)
+        for phone in [b, c, b, a] { try await phone.sync() }
+        let text = try await a.exchange.sendText("Hi", to: b.id, expectedPolicy: .initial)
+        let post = try await a.exchange.sendGroup(.text("Hello all"), expected: a.state().audience(for: group))
+        for phone in [a, b, c, a] { try await phone.sync() }
+
+        let session = Session(vault: a.vault, relay: a.relay, camera: Camera())
+        session.active = true
+        await session.refresh()
+        // Nobody refreshes. The session hears of it from its store.
+        func react(_ phone: GroupPhone, _ emoji: String = "👍", to message: UUID, in chat: ConversationID) async throws {
+            let now = Int64(Date().timeIntervalSince1970 * 1000)
+            try await phone.vault.transaction { state in
+                let item = try XCTUnwrap(state.history.values.first { $0.reference?.message == message })
+                try state.react(emoji, to: item.id, now: now)
+            }
+            for phone in [phone, a] { try await phone.sync() }
+            try await wait("heard where they reacted") { session.inbox.reactionChats[phone.id] == chat }
+        }
+        func open(_ note: PushNames.Note) async -> [Screen] {
+            session.open(note)
+            await session.syncing?.value
+            return session.path
+        }
+        let reaction = PushNames.Note(sender: b.id, media: false, reaction: "chat")
+        let message = PushNames.Note(sender: b.id, media: false)
+        let banner: UNNotificationPresentationOptions = [.banner, .list, .sound]
+        // Before the reaction itself is here.
+        var path = await open(reaction)
+        XCTAssertEqual(path, [.conversation(.direct(b.id))])
+
+        try await react(b, to: post, in: .group(group))
+        path = await open(reaction)
+        XCTAssertEqual(path, [.conversation(.group(group))])
+        XCTAssertEqual(session.presentation(of: reaction), [])
+        XCTAssertEqual(session.presentation(of: message), banner, "The group is open, not the chat with them")
+        path = await open(message)
+        XCTAssertEqual(path, [.conversation(.direct(b.id))])
+        XCTAssertEqual(session.presentation(of: message), [])
+        XCTAssertEqual(session.presentation(of: reaction), banner)
+
+        // Each person's by itself, and only the last one counts.
+        try await react(c, to: post, in: .group(group))
+        try await react(b, to: text, in: .direct(b.id))
+        XCTAssertEqual(session.presentation(of: reaction), [])
+        let other = PushNames.Note(sender: c.id, media: false, reaction: "chat")
+        path = await open(other)
+        XCTAssertEqual(path, [.conversation(.group(group))])
+        XCTAssertEqual(session.presentation(of: reaction), banner)
+        path = await open(reaction)
+        XCTAssertEqual(path, [.conversation(.direct(b.id))])
+        // Nobody this phone knows.
+        path = await open(PushNames.Note(sender: UUID(), media: false, reaction: "snap"))
+        XCTAssertEqual(path, [])
+        XCTAssertEqual(session.page, .chats)
+
+        // A new reaction can't be in a group that one of the two has left, so it is in the chat between them.
+        try await react(b, "🔥", to: post, in: .group(group))
+        try await c.service.leave(group)
+        try await a.service.refresh()
+        await session.refresh()
+        var known = try await a.state().reactionChats
+        XCTAssertEqual(known?[c.id], "group.\(group)")
+        path = await open(other)
+        XCTAssertEqual(path, [.conversation(.direct(c.id))])
+        path = await open(reaction)
+        XCTAssertEqual(path, [.conversation(.group(group))])
+        // Whether or not the entry has gone with it.
+        var closed = try await a.state()
+        XCTAssertEqual(Inbox(closed).groups(with: b.id).map(\.id), [group])
+        closed.groups[group]?.archive()
+        XCTAssertEqual(Inbox(closed).groups(with: b.id).map(\.id), [])
+        try await a.service.close(group)
+        await session.refresh()
+        XCTAssertEqual(session.inbox.groups.map(\.active), [false], "It can still be read")
+        path = await open(reaction)
+        XCTAssertEqual(path, [.conversation(.direct(b.id))])
+        known = try await a.state().reactionChats
+        XCTAssertEqual(known, [:])
+    }
+
+    // MARK: The icon
+
+    /// Stands in for iOS: the number on the icon, and what the person was asked for.
+    @MainActor
+    final class HomeScreen {
+        var status = UNAuthorizationStatus.notDetermined
+        /// What the person says to iOS's question.
+        var allows = false
+        private(set) var asked: [UNAuthorizationOptions] = []
+        /// Every number that the app gave the icon, one after the other.
+        var badges: [Int] = []
+
+        var center: AlertCenter {
+            AlertCenter { self.status } ask: { [self] in
+                asked.append($0)
+                if status == .notDetermined, allows { status = .authorized }
+                return status == .authorized
+            } setBadge: { self.badges.append($0) } clear: {}
+        }
+    }
+
+    func testTheIconGoesDownWithEverySnapAndTextThatIsOpened() async throws {
+        let (a, b, session) = try await friends(VideoMailbox(), Gate()), home = HomeScreen()
+        session.alerts = Alerts(center: home.center, file: file)
+        await session.refresh()
+        XCTAssertEqual(home.badges, [1])
+        let size = CGSize(width: 6, height: 6)
+        let photo = try PhotoCodec.prepare(UIGraphicsImageRenderer(size: size).jpegData(withCompressionQuality: 1) {
+            $0.fill(CGRect(origin: .zero, size: size))
+        })
+        for _ in 0..<2 { _ = try await a.exchange.send(photo, to: b.id, seconds: nil, retention: .replay, expectedPolicy: .initial) }
+        try await a.sync()
+        session.sync()
+        try await wait("counted the snaps") { home.badges.last == 3 }
+        await session.syncing?.value
+
+        session.path = [.conversation(a.id)]
+        try await wait("opened the chat") { session.thread(for: a.id).count == 3 }
+        let snaps = session.thread(for: a.id).filter(\.isUnopenedSnap)
+        let text = try XCTUnwrap(session.thread(for: a.id).first { $0.content == .text("Hi") })
+        _ = try await session.viewer.open(snaps[0].id, now: .now)
+        try await wait("counted the first one as opened") { home.badges.last == 2 }
+        XCTAssertTrue(session.viewer.isPresenting, "It doesn't wait for the snap to be closed")
+        session.viewer.dismiss()
+        await session.markSeen(text.id)
+        XCTAssertEqual(home.badges.last, 1)
+        _ = try await session.viewer.open(snaps[1].id, now: .now)
+        try await wait("took the number away") { home.badges.last == 0 }
+        session.viewer.dismiss()
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(Array(home.badges.suffix(4)), [3, 2, 1, 0], "\(home.badges)")
+        XCTAssertEqual(session.inbox.unread, 0)
+    }
+
+    func testTheBadgeIsAskedForWithTheRestAndOncePerLaunchAfterThat() async throws {
+        let (a, b, _, _) = try await GroupMailbox().phones(namespaces)
+        try await b.vault.transaction {
+            $0.record(.text("Hi"), id: UUID(), peer: a.id, issuedAt: 1_000, outgoing: false, policy: .initial)
+        }
+        let relay = try Relay(base: b.relay.base) { _ in throw URLError(.notConnectedToInternet) }
+        let everything: UNAuthorizationOptions = [.alert, .sound, .badge]
+        func launch(_ home: HomeScreen) async -> Session {
+            let session = Session(vault: b.vault, relay: relay, camera: Camera()), alerts = Alerts(center: home.center, file: file)
+            // Or it would ask iOS for one.
+            alerts.received(Data([1]))
+            session.alerts = alerts
+            session.active = true
+            await session.refresh()
+            return session
+        }
+        /// Mirage is opened again and again, and nothing more comes of it.
+        func assertNothingMore(_ session: Session, _ home: HomeScreen, line: UInt = #line) async throws {
+            let asked = home.asked
+            for _ in 0..<3 {
+                try await Task.sleep(for: .milliseconds(50))
+                session.alerts?.opened()
+                await session.refresh()
+            }
+            try await Task.sleep(for: .milliseconds(50))
+            XCTAssertEqual(home.asked, asked, line: line)
+        }
+
+        // They said yes before there was a badge. iOS has no question for them, so it can be done over the camera.
+        let before = HomeScreen()
+        before.status = .authorized
+        for launches in 1...2 {
+            before.badges = []
+            let session = await launch(before)
+            XCTAssertEqual(session.page, .camera)
+            try await wait("asked for the badge") { before.asked.count == launches }
+            // iOS refused the number until then.
+            try await wait("gave the number again") { before.badges == [1, 1] }
+            try await assertNothingMore(session, before)
+            XCTAssertEqual(before.asked, Array(repeating: everything, count: launches))
+        }
+
+        // iOS has a question for these.
+        for allows in [true, false] {
+            let new = HomeScreen()
+            new.allows = allows
+            let session = await launch(new)
+            try await assertNothingMore(session, new)
+            XCTAssertEqual(new.asked, [], "Not over the camera")
+            session.page = .chats
+            await session.refresh()
+            try await wait("asked") { !new.asked.isEmpty }
+            XCTAssertEqual(new.asked.first, everything)
+            if allows { try await assertNothingMore(session, new) }
+        }
+
+        let never = HomeScreen()
+        never.status = .denied
+        let session = await launch(never)
+        session.page = .chats
+        try await assertNothingMore(session, never)
+        XCTAssertEqual(never.asked, [])
+    }
+
     // MARK: What arrived
 
     /// Holds back what the relay answers to one route, until the test lets it go.
-    private final class Gate: Sendable {
+    final class Gate: Sendable {
         private struct State {
             var held: Set<String> = []
             var waiting: [(String, CheckedContinuation<Void, Never>)] = []
@@ -241,7 +510,8 @@ final class AlertsTests: XCTestCase {
         XCTAssertNotNil(session.syncing)
         XCTAssertTrue(gate.waits(at: "video-read"))
         XCTAssertEqual(session.inbox.activity[a.id]?.unread, 2)
-        XCTAssertEqual(session.shelf.friends.count, 1, "The ring is there too")
+        try await wait("showed the ring too") { session.shelf.friends.count == 1 }
+        XCTAssertTrue(gate.waits(at: "video-read"))
         gate.release("video-read")
         await session.syncing?.value
         XCTAssertFalse(session.offline)
@@ -285,7 +555,7 @@ final class AlertsTests: XCTestCase {
         XCTAssertLessThan(reads.count, 4, "It didn't wait for the other videos")
         gate.release("video-read")
         await session.syncing?.value
-        XCTAssertEqual(texts(session, from: a.id).count, 6)
+        try await wait("showed the rest") { texts(session, from: a.id).count == 6 }
     }
 
     /// A sync that moves videos can go on long after something else in it has failed.
@@ -410,22 +680,23 @@ final class AlertsTests: XCTestCase {
         session.setActive(false)
     }
 
-    func testASyncTellsOnceAboutTheInboxAndOnceAboutStrangers() async throws {
+    /// What it stored, the vault says itself, also what comes after that.
+    func testASyncTellsOnceThatItHasTheInbox() async throws {
         let mail = VideoMailbox(), phones = try await mail.groups.phones(namespaces)
         let (a, b, c) = try (connected(phones.0, to: mail), connected(phones.1, to: mail), connected(phones.2, to: mail))
-        func told() async throws -> [Bool] {
-            let heard = Mutex<[Bool]>([])
-            _ = try await Exchange.$taken.withValue({ stored, _ in heard.withLock { $0.append(stored) } }) {
+        func told() async throws -> [Bool?] {
+            let heard = Mutex<[Bool?]>([])
+            _ = try await Exchange.$taken.withValue({ failed in heard.withLock { $0.append(failed) } }) {
                 try await b.exchange.syncAll(now: Date())
             }
             return heard.withLock { $0 }
         }
         var heard = try await told()
-        XCTAssertEqual(heard, [false])
+        XCTAssertEqual(heard, [nil])
         for text in ["One", "Two", "Three"] { _ = try await a.exchange.sendText(text, to: b.id, expectedPolicy: .initial) }
         try await a.sync()
         heard = try await told()
-        XCTAssertEqual(heard, [true])
+        XCTAssertEqual(heard, [nil])
 
         // Someone who has a link of theirs. What strangers send is looked at last.
         let now = Int64(Date().timeIntervalSince1970 * 1000)
@@ -434,8 +705,18 @@ final class AlertsTests: XCTestCase {
         let asking = Pairing(vault: c.vault, relay: c.relay)
         try await asking.request(asking.previewLink(link, now: now))
         try await c.sync()
+        let changes = b.vault.changes(), last = UUID()
         heard = try await told()
-        XCTAssertEqual(heard, [false, true])
+        XCTAssertEqual(heard, [nil])
+        try await b.vault.transaction {
+            $0.record(.text("The last one"), id: UUID(), peer: last, issuedAt: 1_000, outgoing: false, policy: .initial)
+        }
+        var said = StoreChange()
+        for await change in changes {
+            if change.chats.contains(.direct(last)) { break }
+            said.formUnion(change)
+        }
+        XCTAssertTrue(said.people)
         let asked = try await b.state().pendingFriendRequests?.count
         XCTAssertEqual(asked, 1)
     }
@@ -501,7 +782,11 @@ final class AlertsTests: XCTestCase {
 
         let closed = expectation(description: "closed")
         second?.onTermination = { _ in closed.fulfill() }
+        // Control Center doesn't close it. Leaving does.
         session.setActive(false)
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertTrue(session.live)
+        session.leave()
         await fulfillment(of: [closed], timeout: 2)
         XCTAssertFalse(session.live)
         try await Task.sleep(for: .milliseconds(50))

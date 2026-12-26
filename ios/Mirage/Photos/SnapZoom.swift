@@ -20,8 +20,10 @@ final class SnapZoom {
         let image: CGImage
         let isVideo: Bool
         let shape: Corners
-        /// Wherever the chat has moved it since.
-        fileprivate(set) var thumbnail: Spot
+        /// Where a finger let go of it.
+        let drag: CGSize
+        /// Wherever the chat has moved it since. Without one it shrinks and fades.
+        fileprivate(set) var thumbnail: Spot?
     }
 
     /// How many seconds the way out takes, and the way back.
@@ -37,6 +39,10 @@ final class SnapZoom {
     private(set) var shape = Corners()
     /// A video's first frame, from its thumbnail. The viewer shows it until the player has one.
     private(set) var still: CGImage?
+    /// Where a finger has what is open, from its place in the viewer.
+    var drag = CGSize.zero { didSet { if isDragged != (drag != .zero) { isDragged.toggle() } } }
+    /// The screen behind shows through.
+    private(set) var isDragged = false
     @ObservationIgnored private var spots: [UUID: Spot] = [:]
     @ObservationIgnored private var arrival: Task<Void, Never>?
 
@@ -67,8 +73,20 @@ final class SnapZoom {
 
     /// `image` is nil if it may not be shown any more. Then nothing of it stays, however it ended.
     func closed(by reason: Viewer.Ending, image: CGImage?) {
+        let drag = drag
+        self.drag = .zero
         guard let lifted, let image, let spot = spots[lifted], reason == .finished || reason == .closed else { return drop() }
-        leaving = Departure(id: lifted, image: image, isVideo: still != nil, shape: shape, thumbnail: spot)
+        depart(Departure(id: lifted, image: image, isVideo: still != nil, shape: shape, drag: drag, thumbnail: spot))
+    }
+
+    /// Someone dragged it away, and it has no thumbnail to go back to.
+    func fade(_ id: UUID, image: CGImage, isVideo: Bool, from drag: CGSize) {
+        drop()
+        depart(Departure(id: id, image: image, isVideo: isVideo, shape: Corners(), drag: drag))
+    }
+
+    private func depart(_ copy: Departure) {
+        leaving = copy
         arrival = Task { [flight] in
             do { try await Task.sleep(for: .seconds(flight)) } catch { return }
             drop()
@@ -81,7 +99,7 @@ final class SnapZoom {
     /// Lets go of every picture at once.
     func drop() {
         arrival?.cancel()
-        guard lifted != nil else { return }
+        guard lifted != nil || leaving != nil else { return }
         lifted = nil
         leaving = nil
         still = nil
@@ -120,13 +138,15 @@ struct Zoomed: ViewModifier, Animatable {
     let shape: Corners
     let picture: CGSize
     let isVideo: Bool
+    /// Where a finger has it, if it isn't in its place.
+    var drag = CGSize.zero
     /// The message whose marks leave with the picture.
     var item: ChatItem?
     var showsMarks = false
 
-    nonisolated var animatableData: Double {
-        get { progress }
-        set { progress = newValue }
+    nonisolated var animatableData: AnimatablePair<Double, CGSize.AnimatableData> {
+        get { AnimatablePair(progress, drag.animatableData) }
+        set { (progress, drag.animatableData) = (newValue.first, newValue.second) }
     }
 
     func body(content: Content) -> some View {
@@ -135,7 +155,7 @@ struct Zoomed: ViewModifier, Animatable {
             // A portrait video covers the screen, and what hangs over is outside it.
             let fills = isVideo && VideoFraming.gravity(for: picture) == .resizeAspectFill
             let place = SnapZoom.rect(for: picture, in: room, fill: fills)
-            let end = fills ? room : place
+            let end = DragToClose.frame(fills ? room : place, draggedBy: drag)
             let frame = SnapZoom.frame(from: thumbnail.frame, to: end, progress: progress)
             let window = SnapZoom.window(from: thumbnail, to: end, progress: progress)
             let drawn = SnapZoom.rect(for: picture, in: frame, fill: true)
@@ -197,7 +217,7 @@ struct ReturningPicture: View {
 
     var body: some View {
         ZStack {
-            Color.black.ignoresSafeArea().opacity(progress)
+            Color.black.ignoresSafeArea().opacity(progress * DragToClose.backdrop(copy.drag))
             if copy.isVideo { picture.ignoresSafeArea() } else { picture }
         }
         .allowsHitTesting(false).accessibilityHidden(true)
@@ -207,11 +227,18 @@ struct ReturningPicture: View {
         }
     }
 
-    private var picture: some View {
-        StillPicture(image: copy.image, isVideo: copy.isVideo)
-            .modifier(Zoomed(progress: reduceMotion ? 1 : progress, thumbnail: copy.thumbnail, shape: copy.shape,
-                             picture: CGSize(width: copy.image.width, height: copy.image.height), isVideo: copy.isVideo))
-            .opacity(reduceMotion ? progress : 1)
+    @ViewBuilder private var picture: some View {
+        let still = StillPicture(image: copy.image, isVideo: copy.isVideo)
+        if let thumbnail = copy.thumbnail {
+            still.modifier(Zoomed(progress: reduceMotion ? 1 : progress, thumbnail: thumbnail, shape: copy.shape,
+                                  picture: CGSize(width: copy.image.width, height: copy.image.height), isVideo: copy.isVideo,
+                                  drag: copy.drag))
+                .opacity(reduceMotion ? progress : 1)
+        } else {
+            // One that fills the screen is larger than its room, and would push the chat aside.
+            Color.clear.overlay { still.scaleEffect(reduceMotion ? 1 : 0.7 + 0.3 * progress).dragged(by: copy.drag) }
+                .opacity(progress)
+        }
     }
 }
 

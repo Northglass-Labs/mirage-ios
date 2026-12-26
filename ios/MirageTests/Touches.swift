@@ -17,16 +17,31 @@ enum Touches {
         }
     }
 
-    /// One path for each finger. They move together.
-    static func drag(_ paths: [(from: CGPoint, to: CGPoint)], in window: UIWindow) async throws {
-        try send(paths.map(\.from), .began, in: window)
-        for step in 1...12 {
+    /// One path for each finger. They move together. `held` runs at the end of it, while they are still down.
+    static func drag(_ paths: [(from: CGPoint, to: CGPoint)], steps: Int = 12, fromEdge: Bool = false, in window: UIWindow,
+                     held: () async throws -> Void = {}) async throws {
+        try send(paths.map(\.from), .began, fromEdge: fromEdge, in: window)
+        for step in 1...steps {
             try await Task.sleep(for: .milliseconds(16))
-            let part = CGFloat(step) / 12
+            let part = CGFloat(step) / CGFloat(steps)
             try send(paths.map { CGPoint(x: $0.from.x + ($0.to.x - $0.from.x) * part, y: $0.from.y + ($0.to.y - $0.from.y) * part) },
-                     .moved, in: window)
+                     .moved, fromEdge: fromEdge, in: window)
         }
-        try send(paths.map(\.to), .ended, in: window)
+        try await held()
+        try send(paths.map(\.to), .ended, fromEdge: fromEdge, in: window)
+    }
+
+    /// One finger from point to point. `reached` runs at each of them, while it is still down.
+    static func drag(along points: [CGPoint], in window: UIWindow,
+                     reached: (CGPoint) async throws -> Void = { _ in }) async throws {
+        guard let first = points.first, let last = points.last else { return }
+        try send([first], .began, in: window)
+        for point in points.dropFirst() {
+            try await Task.sleep(for: .milliseconds(16))
+            try send([point], .moved, in: window)
+            try await reached(point)
+        }
+        try send([last], .ended, in: window)
     }
 
     private static func function<T>(_ name: String, in library: String, as type: T.Type) throws -> T {
@@ -34,7 +49,7 @@ enum Touches {
         return unsafeBitCast(found, to: type)
     }
 
-    private static func send(_ points: [CGPoint], _ phase: Phase, in window: UIWindow) throws {
+    private static func send(_ points: [CGPoint], _ phase: Phase, fromEdge: Bool = false, in window: UIWindow) throws {
         typealias Hand = @convention(c) (CFAllocator?, UInt64, UInt32, UInt32, UInt32, UInt32, UInt32,
                                          Double, Double, Double, Double, Double, Bool, Bool, UInt32) -> Unmanaged<CFTypeRef>
         typealias Finger = @convention(c) (CFAllocator?, UInt64, UInt32, UInt32, UInt32,
@@ -48,13 +63,15 @@ enum Touches {
         let integrated: UInt32 = 0xB0019 // On the display itself, not on a trackpad.
         let time = mach_absolute_time(), down = phase != .ended
         let change: UInt32 = phase == .moved ? 4 : 3 // The position, or whether it touches.
+        // The display itself says that a finger came in over its edge. On iOS 18 only such a finger can swipe back.
+        let origin: UInt32 = fromEdge ? 0x800 : 0
 
         let hand = try function("IOHIDEventCreateDigitizerEvent", in: kit, as: Hand.self)(
             nil, time, 3, 0, 0, change, 0, 0, 0, 0, 0, 0, false, down, 0).takeRetainedValue()
         setInteger(hand, integrated, 1)
         for (index, point) in points.enumerated() {
             let finger = try function("IOHIDEventCreateDigitizerFingerEvent", in: kit, as: Finger.self)(
-                nil, time, UInt32(index + 1), UInt32(index + 2), change, point.x, point.y, 0, down ? 1 : 0, 0,
+                nil, time, UInt32(index + 1), UInt32(index + 2), change | origin, point.x, point.y, 0, down ? 1 : 0, 0,
                 down, down, 0).takeRetainedValue()
             setInteger(finger, integrated, 1)
             try function("IOHIDEventAppendEvent", in: kit, as: Append.self)(hand, finger, 0)
